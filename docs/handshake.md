@@ -696,6 +696,8 @@ The transcript hash is the whole output of the negotiated digest, 32 to 64 bytes
 | HPKE | The hello `ContentInfo` DER, the `ServerHandshake` DER that the reply signs, and the DER of the reply's `certificates` field |
 | CMS  | The opening DER, the security accept, the transport accept, the server ephemeral, and the DER of the `certificates` field    |
 
+Each CMS attribute leg is the DER of its OID followed by the DER of its value, so an absent accept cannot read as the leg after it.
+
 ### Bytes as they traveled
 
 The sender hashes the bytes it encoded, and the receiver hashes the bytes as they arrived (CWE-345):

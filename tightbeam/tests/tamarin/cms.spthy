@@ -7,7 +7,7 @@ begin
  * The model follows flow/cms.rs: the client seals the base secret and R to the
  * pinned key-agreement key, the server signs the transcript under its signing
  * key, and both derive the handshake secret from ee and base, salted with the
- * transcript hash.
+ * transcript hash. Its labels stand for the distinct labels of constants.rs.
  *
  * A server holds two keys of one name, and each leaks on its own. Client
  * ephemerals leak on their own too, which is how the model reaches an observer
@@ -19,13 +19,21 @@ begin
  *   UNBOUND_FINISHED    the client Finished signs no transcript
  *   NO_BASE             the handshake secret takes ee alone
  *   NO_EE               the handshake secret takes base alone
- *   UNBOUND_OFFER       neither the seal nor the transcript covers the offer
+ *   UNBOUND_OFFER       neither the seal nor the transcript covers the
+ *                       security offer
+ *   UNBOUND_TRANSPORT   neither the seal nor the transcript covers the
+ *                       transport offer
+ *   UNBOUND_TERMS       the transcript leaves out the profile and the
+ *                       transport accept that the server chose
+ *   REPLAYED_REPLY      the server adds no fresh share to the transcript or
+ *                       the key, so a replayed opening gets the same session
  *
- * FOCUS drops the rules an attack on authentication does not need, and adds
- * that attack as a lemma of its own, because the search on the full rule set
- * passes the time limit. ACCEPT_ONLY also drops every rule past the moment a
- * client accepts. Every trace of a smaller rule set is a trace of the full one,
- * so an attack there falsifies the lemma it names here.
+ * FOCUS drops the rules an attack on authentication or on the negotiation does
+ * not need, because the search on the full rule set passes the time limit. An
+ * attack on authentication also gets a lemma of its own. ACCEPT_ONLY also
+ * drops every rule past the moment a client accepts. Every trace of a smaller
+ * rule set is a trace of the full one, so an attack there falsifies the lemma
+ * it names here.
  */
 
 builtins: diffie-hellman, signing, hashing, symmetric-encryption
@@ -57,9 +65,27 @@ macros: ee_input(ee) = ee
 #endif
 
 #ifdef UNBOUND_OFFER
-macros: sealed_offer(offers) = 'absent', opening_leg(enc, sealed, offers) = <enc, sealed>
+macros: sealed_offer(offers) = 'absent', offer_leg(offers) = 'absent'
 #else
-macros: sealed_offer(offers) = offers, opening_leg(enc, sealed, offers) = <enc, sealed, offers>
+macros: sealed_offer(offers) = offers, offer_leg(offers) = offers
+#endif
+
+#ifdef REPLAYED_REPLY
+macros: share_leg(E) = 'absent', share_input(ee) = 'absent'
+#else
+macros: share_leg(E) = E, share_input(ee) = ee
+#endif
+
+#ifdef UNBOUND_TERMS
+macros: terms_leg(terms) = 'absent'
+#else
+macros: terms_leg(terms) = terms
+#endif
+
+#ifdef UNBOUND_TRANSPORT
+macros: sealed_transport(transport) = 'absent', transport_leg(transport) = 'absent'
+#else
+macros: sealed_transport(transport) = transport, transport_leg(transport) = transport
 #endif
 
 restriction Equality:
@@ -116,41 +142,41 @@ rule Client_Open:
   let R = 'g'^~r
       kek = kdf(pkKa^~x, 'kem', 'kek')
       offers = <$first, $second>
-      sealed = senc(<'opening', ~base, R, sealed_offer(offers)>, kek)
-      leg = opening_leg('g'^~x, sealed, offers)
+      sealed = senc(<'opening', ~base, R, sealed_offer(offers), sealed_transport($transport)>, kek)
+      leg = <'g'^~x, sealed, offer_leg(offers), transport_leg($transport)>
   in
     [ Fr(~r), Fr(~x), Fr(~base), !ServerPins(S, pkS, pkKa) ]
   --[ Opening(S, ~base) ]->
-    [ St_Client_Sent(S, pkS, ~r, ~base, offers, leg),
+    [ St_Client_Sent(S, pkS, ~r, ~base, offers, $transport, leg),
       !ClientEphemeral(R, ~r),
-      Out(<'g'^~x, sealed, offers>) ]
+      Out(<'g'^~x, sealed, offers, $transport>) ]
 
 rule Server_Reply:
   let kek = kdf(enc^ka, 'kem', 'kek')
-      sealed = senc(<'opening', base, R, sealed_offer(offers)>, kek)
+      sealed = senc(<'opening', base, R, sealed_offer(offers), sealed_transport(transport)>, kek)
       E = 'g'^~e
       certs = <$S, pk(ltk)>
-      th = h(<opening_leg(enc, sealed, offers), $selected, E, certs>)
-      hs = kdf(<ee_input(R^~e), base_input(base)>, th, 'session')
+      th = h(<<enc, sealed, offer_leg(offers), transport_leg(transport)>, terms_leg(<$selected, $accept>), share_leg(E), certs>)
+      hs = kdf(<ee_input(share_input(R^~e)), base_input(base)>, th, 'session')
       sig = sign(server_signed(th), ltk)
       server_tag = mac(kdf(hs, th, 'finished_server'), <th, sig>)
   in
-    [ In(<enc, sealed, offers>), Fr(~e), !Ltk($S, ltk), !Ka($S, ka) ]
+    [ In(<enc, sealed, offers, transport>), Fr(~e), !Ltk($S, ltk), !Ka($S, ka) ]
   --[ ServerReplied($S, th, hs),
       Selected($selected, offers),
-      ServerNegotiated($S, offers, $selected) ]->
-    [ St_Server_Sent($S, R, th, hs), Out(<$selected, E, certs, sig, server_tag>) ]
+      ServerNegotiated($S, <offers, transport>, <$selected, $accept>) ]->
+    [ St_Server_Sent($S, R, th, hs), Out(<$selected, $accept, E, certs, sig, server_tag>) ]
 
 rule Client_Accept_Reply:
   let certs = <S, pkS>
-      th = h(<leg, selected, E, certs>)
-      hs = kdf(<ee_input(E^~r), base_input(base)>, th, 'session')
+      th = h(<leg, terms_leg(<selected, accept>), share_leg(E), certs>)
+      hs = kdf(<ee_input(share_input(E^~r)), base_input(base)>, th, 'session')
       server_tag = mac(kdf(hs, th, 'finished_server'), <th, sig>)
   in
-    [ St_Client_Sent(S, pkS, ~r, base, offers, leg), In(<selected, E, certs, sig, server_tag>) ]
+    [ St_Client_Sent(S, pkS, ~r, base, offers, transport, leg), In(<selected, accept, E, certs, sig, server_tag>) ]
   --[ Eq(verify(sig, server_signed(th), pkS), true),
       Selected(selected, offers),
-      ClientNegotiated(S, offers, selected),
+      ClientNegotiated(S, <offers, transport>, <selected, accept>),
       ClientAccepts(S, th, hs) ]->
     [ St_Client_Agreed(S, 'g'^~r, th, hs) ]
 
@@ -204,8 +230,9 @@ lemma client_authenticates_server:
      ==> (Ex #j. ServerReplied(S, th, hs) @ j & #j < #i)
        | (Ex #a #b. Compromised(S) @ a & KaCompromised(S) @ b & #a < #i & #b < #i)"
 
-// Downgrade: the offer sits under the seal and in the transcript, so a client
-// that accepts agrees with that server on the offer and on the selection.
+// Downgrade: both offers sit under the seal and in the transcript, so a client
+// that accepts agrees with that server on both offers, on the profile, and on
+// the transport accept.
 lemma client_agrees_on_negotiation:
   "All S offers selected #i.
      ClientNegotiated(S, offers, selected) @ i
@@ -271,6 +298,18 @@ lemma attack_on_client_authentication: exists-trace
      ServerAcceptsClient(S, C, th, hs) @ i
      & not (Ex #j. ClientClosed(C, S, th, hs) @ j & #j < #i)
      & not (Ex #r. Compromised(C) @ r)"
+
+#endif
+
+#ifdef REPLAYED_REPLY
+
+// With REPLAYED_REPLY, this falsifies server_accepts_a_closing_once.
+lemma attack_on_closing_once: exists-trace
+  "Ex S C th hs #i #j.
+     ServerAcceptsClient(S, C, th, hs) @ i & ServerAcceptsClient(S, C, th, hs) @ j
+     & not (#i = #j)
+     & not (Ex A #r. Compromised(A) @ r)
+     & not (Ex A #r. KaCompromised(A) @ r)"
 
 #endif
 

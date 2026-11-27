@@ -2,7 +2,9 @@ theory TightbeamRekey
 begin
 
 /*
- * The rekey exchange of transport/rekey.rs.
+ * The rekey exchange of transport/rekey.rs, over the rekey packages of
+ * transport/envelopes.rs. Its labels stand for the distinct labels of
+ * constants.rs.
  *
  * A session starts from a handshake the model takes as done: both sides hold
  * one epoch secret and one chain hash, and each knows the signing key of the
@@ -10,8 +12,8 @@ begin
  * same step. The epoch secret may leak at any time, and the legs travel in
  * clear, which is what a holder of the epoch secret reads.
  *
- * Each signature carries the role of its signer, as RECEIPT_ROLE does in
- * receipt.rs.
+ * Each signature carries the role of its signer, as the RECEIPT_ROLE of
+ * oids.rs does in receipt.rs.
  *
  * Each control removes one protection, and each must give an attack:
  *

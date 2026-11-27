@@ -95,16 +95,28 @@ if [ "${1:-}" = all ]; then
 	control hpke.spthy forward_secrecy_client "$ATTACK" --defines=STATIC_SERVER_KEY
 	control hpke.spthy server_authenticates_client "$ATTACK" --defines=UNBOUND_FINISHED
 	control hpke.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_OFFER
+	control hpke.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TRANSPORT
+	control hpke.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TERMS
+	control hpke.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY
+	control hpke.spthy closing_stays_secret "$ATTACK" --defines=STATIC_SERVER_KEY
+	control hpke.spthy forward_secrecy_server "$ATTACK" --defines=STATIC_SERVER_KEY
 
 	control cms.spthy attack_on_server_authentication verified --defines=UNBOUND_SIGNATURE --defines=FOCUS --defines=ACCEPT_ONLY
 	control cms.spthy attack_on_client_authentication verified --defines=UNBOUND_FINISHED --defines=FOCUS
 	control cms.spthy attack_on_forward_secrecy verified --defines=NO_EE --defines=FOCUS
 	control cms.spthy client_key_needs_both_secrets "$ATTACK" --defines=NO_BASE
-	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_OFFER
+	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_OFFER --defines=FOCUS
+	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TRANSPORT --defines=FOCUS
+	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TERMS
+	control cms.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY
+	control cms.spthy server_key_needs_both_secrets "$ATTACK" --defines=NO_BASE
+	control cms.spthy closing_stays_secret "$ATTACK" --defines=NO_BASE
 
 	control rekey.spthy next_epoch_secret_at_client "$ATTACK" --defines=NO_FRESH_EXCHANGE
 	control rekey.spthy next_epoch_secret_at_client "$ATTACK" --defines=UNPINNED_SHARE
 	control rekey.spthy server_agrees_with_client "$ATTACK" --defines=NO_ROLE_TAG
+	control rekey.spthy next_epoch_secret_at_server "$ATTACK" --defines=NO_FRESH_EXCHANGE
+	control rekey.spthy client_agrees_with_server "$ATTACK" --defines=UNPINNED_SHARE
 
 	echo "$FAILED failed, total ${SECONDS}s"
 	[ "$FAILED" -eq 0 ]

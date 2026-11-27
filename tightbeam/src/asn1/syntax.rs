@@ -11,6 +11,7 @@ use crate::cms::enveloped_data::{
 use crate::der::asn1::OctetString;
 use crate::der::Sequence;
 use crate::spki::AlgorithmIdentifierOwned;
+use crate::wire::wire_sequence;
 
 #[cfg(feature = "aead")]
 use crate::der::asn1::{AnyRef, OctetStringRef};
@@ -172,31 +173,57 @@ pub struct CmsOriForKemOtherInfo {
 /// ```
 ///
 /// DER omits a value equal to its default, so `aes-ICVlen` encodes when it is
-/// 16 and is absent when it is 12.
+/// 16 and is absent when it is 12. The decoder refuses it present at 12.
 ///
 /// [rfc5084-3.2]: https://datatracker.ietf.org/doc/html/rfc5084#section-3.2
-#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GcmParameters {
 	/// The nonce of the one encryption.
 	pub aes_nonce: OctetString,
 	/// The length of the authentication tag in octets.
-	#[asn1(default = "default_icv_len")]
 	pub aes_icv_len: u8,
 }
+
+wire_sequence!(GcmParameters { aes_nonce: plain, aes_icv_len: default(DEFAULT_ICV_LEN) });
 
 /// [`GcmParameters`] with the nonce borrowed, which a seal encodes from the
 /// nonce it drew and an open reads in place, with no copy of the nonce.
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Sequence)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GcmParametersRef<'a> {
 	/// The nonce of the one encryption.
 	pub(crate) aes_nonce: OctetStringRef<'a>,
 	/// The length of the authentication tag in octets.
-	#[asn1(default = "default_icv_len")]
 	pub(crate) aes_icv_len: u8,
 }
 
+#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+wire_sequence!(GcmParametersRef<'a> { aes_nonce: plain, aes_icv_len: default(DEFAULT_ICV_LEN) });
+
 /// The default `aes-ICVlen` of RFC 5084 §3.2.
-fn default_icv_len() -> u8 {
-	12
+const DEFAULT_ICV_LEN: u8 = 12;
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::asn1::admission::fixtures::{der_refusal, tlv};
+	use crate::der::{Decode, ErrorKind, Tag};
+
+	/// The DER of `GCMParameters` that writes the default tag length of 12 as
+	/// a field.
+	fn with_a_present_default_tag_length() -> Vec<u8> {
+		let fields = [tlv(Tag::OctetString, &[0x00; 12]), tlv(Tag::Integer, &[12])];
+		tlv(Tag::Sequence, &fields.concat())
+	}
+
+	/// A present default tag length is refused as non-canonical, by the owned
+	/// parameters and by the borrowed form that an open reads.
+	#[test]
+	fn a_present_default_tag_length_is_refused_as_noncanonical() {
+		let explicit = with_a_present_default_tag_length();
+		let noncanonical = Some(ErrorKind::Noncanonical { tag: Tag::Integer });
+		assert_eq!(der_refusal(GcmParameters::from_der(&explicit)), noncanonical);
+		#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+		assert_eq!(der_refusal(GcmParametersRef::from_der(&explicit)), noncanonical);
+	}
 }

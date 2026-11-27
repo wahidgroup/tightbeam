@@ -35,10 +35,10 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use crate::der::asn1::{ContextSpecific, OctetString, OctetStringRef};
-use crate::der::{Decode, Reader, Result, Tag, TagNumber};
+use crate::der::{Decode, ErrorKind, FixedTag, Reader, Result, Tag, TagNumber};
 
-#[cfg(feature = "colony-wire")]
-use crate::der::{ErrorKind, FixedTag};
+#[cfg(all(feature = "transport", feature = "preview-pqc"))]
+use crate::der::DecodeValue;
 
 /// Decode one field through its own [`Decode`] impl, so a macro expansion
 /// compiles whatever traits its call site imports.
@@ -46,31 +46,55 @@ pub(crate) fn decode_plain<'a, R: Reader<'a>, T: Decode<'a>>(reader: &mut R) -> 
 	reader.decode()
 }
 
-/// Decode an optional EXPLICIT `[number]` field, the `ctx` kind.
+/// Refuse a context field numbered below `number` ahead of the field
+/// `number`, whose tag is constructed when `constructed` holds.
 ///
 /// `der` 0.7 skips a context field numbered below `number` while it looks for
 /// `number`, so a repeated field, or one out of schema order, would decode as
 /// if it were absent. DER encodes each field of a SEQUENCE once, in the order
-/// of the definition, so this decoder refuses a context field numbered below
-/// `number` ahead of it.
+/// of the definition, so the context-field decoders refuse it.
 ///
 /// # Sources
 ///
 /// - ITU-T X.690 (02/2021) § 8.9.2, the order of sequence components:
 ///   <https://www.itu.int/rec/dologin_pub.asp?id=T-REC-X.690-202102-I%21%21PDF-E&lang=e&type=items#page=18>
-pub(crate) fn decode_ctx_explicit<'a, R: Reader<'a>, T: Decode<'a>>(
-	reader: &mut R,
-	number: TagNumber,
-) -> Result<Option<T>> {
+fn refuse_lower_context<'a, R: Reader<'a>>(reader: &mut R, number: TagNumber, constructed: bool) -> Result<()> {
 	if let Some(octet) = reader.peek_byte() {
 		let next = Tag::try_from(octet)?;
 		if next.is_context_specific() && next.number() < number {
-			let expected = Tag::ContextSpecific { constructed: true, number };
+			let expected = Tag::ContextSpecific { constructed, number };
 			return Err(next.unexpected_error(Some(expected)));
 		}
 	}
 
+	Ok(())
+}
+
+/// Decode an optional EXPLICIT `[number]` field, the `ctx` kind. It refuses
+/// a context field numbered below `number` ahead of it.
+pub(crate) fn decode_ctx_explicit<'a, R: Reader<'a>, T: Decode<'a>>(
+	reader: &mut R,
+	number: TagNumber,
+) -> Result<Option<T>> {
+	refuse_lower_context(reader, number, true)?;
+
 	let field = ContextSpecific::<T>::decode_explicit(reader, number)?;
+	Ok(field.map(|field| field.value))
+}
+
+/// Decode an optional IMPLICIT `[number]` field, the `implicit` kind. It
+/// refuses a context field numbered below `number` ahead of it.
+///
+/// It sits behind the `transport` and `preview-pqc` gates of its only
+/// consumer, the prekey identifiers, so a minimal build omits it.
+#[cfg(all(feature = "transport", feature = "preview-pqc"))]
+pub(crate) fn decode_ctx_implicit<'a, R: Reader<'a>, T: DecodeValue<'a> + FixedTag>(
+	reader: &mut R,
+	number: TagNumber,
+) -> Result<Option<T>> {
+	refuse_lower_context(reader, number, T::TAG.is_constructed())?;
+
+	let field = ContextSpecific::<T>::decode_implicit(reader, number)?;
 	Ok(field.map(|field| field.value))
 }
 
@@ -80,15 +104,11 @@ pub(crate) fn decode_ctx_explicit<'a, R: Reader<'a>, T: Decode<'a>>(
 /// A present field equal to the default is refused as non-canonical.
 /// Accepting both forms would give one value two distinct signed encodings.
 ///
-/// It sits behind the `colony-wire` gate of its only consumers, the colony
-/// message codecs, so a minimal build omits it.
-///
 /// # Sources
 ///
 /// - ITU-T X.690 (02/2021) § 11.5, set and sequence components with default
 ///   value:
 ///   <https://www.itu.int/rec/dologin_pub.asp?id=T-REC-X.690-202102-I%21%21PDF-E&lang=e&type=items#page=29>
-#[cfg(feature = "colony-wire")]
 pub(crate) fn decode_or_default<'a, R: Reader<'a>, T>(reader: &mut R, default: T) -> Result<T>
 where
 	T: Decode<'a> + FixedTag + PartialEq,
@@ -108,15 +128,11 @@ where
 /// Encode a `DEFAULT` field, which DER omits when its value equals the
 /// schema default.
 ///
-/// It sits behind the `colony-wire` gate of its only consumers, the colony
-/// message codecs, so a minimal build omits it.
-///
 /// # Sources
 ///
 /// - ITU-T X.690 (02/2021) § 11.5, set and sequence components with default
 ///   value:
 ///   <https://www.itu.int/rec/dologin_pub.asp?id=T-REC-X.690-202102-I%21%21PDF-E&lang=e&type=items#page=29>
-#[cfg(feature = "colony-wire")]
 pub(crate) fn default_field<T: Copy + PartialEq>(value: &T, default: T) -> Option<T> {
 	if *value == default {
 		return None;
@@ -179,14 +195,16 @@ pub(crate) fn octets_seq_refs(list: &(impl AsRef<[Vec<u8>]> + ?Sized)) -> Result
 /// Implements [`der::Sequence`] with `OCTET STRING` wire encoding for byte
 /// fields while the public field types remain `Vec<u8>` and `Vec<Vec<u8>>`.
 ///
-/// The generated impls match `#[derive(der::Sequence)]` field for field.
-/// Only the byte-field codec differs. Field kinds:
+/// The generated impls follow `#[derive(der::Sequence)]` field for field.
+/// The byte-field codecs differ, and the `ctx`, `implicit`, and `default`
+/// kinds refuse the non-canonical forms that the derive accepts. Field kinds:
 ///
 /// - `plain`: delegate to the field type's `Decode`/`Encode` impls (including plain `Option<T>` fields).
 /// - `octets`: `Vec<u8>` as `OCTET STRING`.
 /// - `octets_opt`: `Option<Vec<u8>>` as `OCTET STRING OPTIONAL`.
 /// - `octets_seq`: `Vec<Vec<u8>>` as `SEQUENCE OF OCTET STRING`.
 /// - `ctx($tag)`: `Option<T>` as EXPLICIT `[$tag] T OPTIONAL`.
+/// - `implicit($tag)`: `Option<T>` as IMPLICIT `[$tag] T OPTIONAL`.
 /// - `default($value)`: trailing `T DEFAULT $value` for `Copy` scalars.
 ///   The field is omitted when equal to `$value`.
 ///
@@ -223,6 +241,9 @@ macro_rules! wire_sequence {
 	(@decode $reader:ident, ctx($tag:expr)) => {
 		$crate::wire::decode_ctx_explicit($reader, $tag)?
 	};
+	(@decode $reader:ident, implicit($tag:expr)) => {
+		$crate::wire::decode_ctx_implicit($reader, $tag)?
+	};
 	(@decode $reader:ident, default($value:expr)) => {
 		$crate::wire::decode_or_default($reader, $value)?
 	};
@@ -245,12 +266,28 @@ macro_rules! wire_sequence {
 			value,
 		})
 	};
+	(@encodable $self:ident, $field:ident, implicit($tag:expr)) => {
+		&$self.$field.as_ref().map(|value| ::der::asn1::ContextSpecificRef {
+			tag_number: $tag,
+			tag_mode: ::der::TagMode::Implicit,
+			value,
+		})
+	};
 	(@encodable $self:ident, $field:ident, default($value:expr)) => {
 		&$crate::wire::default_field(&$self.$field, $value)
 	};
-	($name:ident { $($field:ident : $kind:tt $(($tag:expr))?),+ $(,)? } $(where $check:path)?) => {
-		impl<'wire> ::der::DecodeValue<'wire> for $name {
-			fn decode_value<R: ::der::Reader<'wire>>(
+	($name:ident { $($fields:tt)+ } $(where $check:path)?) => {
+		wire_sequence!(@impl ['wire] [] [$name] { $($fields)+ } $(where $check)?);
+	};
+	($name:ident<$lt:lifetime> { $($fields:tt)+ } $(where $check:path)?) => {
+		wire_sequence!(@impl [$lt] [<$lt>] [$name<$lt>] { $($fields)+ } $(where $check)?);
+	};
+	(
+		@impl [$lt:lifetime] [$($generics:tt)*] [$($ty:tt)+]
+		{ $($field:ident : $kind:tt $(($tag:expr))?),+ $(,)? } $(where $check:path)?
+	) => {
+		impl<$lt> ::der::DecodeValue<$lt> for $($ty)+ {
+			fn decode_value<R: ::der::Reader<$lt>>(
 				reader: &mut R,
 				header: ::der::Header,
 			) -> ::der::Result<Self> {
@@ -264,7 +301,7 @@ macro_rules! wire_sequence {
 			}
 		}
 
-		impl ::der::EncodeValue for $name {
+		impl $($generics)* ::der::EncodeValue for $($ty)+ {
 			fn value_len(&self) -> ::der::Result<::der::Length> {
 				use ::der::Encode as _;
 
@@ -283,7 +320,7 @@ macro_rules! wire_sequence {
 			}
 		}
 
-		impl<'wire> ::der::Sequence<'wire> for $name {}
+		impl<$lt> ::der::Sequence<$lt> for $($ty)+ {}
 	};
 }
 
@@ -291,18 +328,16 @@ pub(crate) use wire_sequence;
 
 #[cfg(test)]
 mod tests {
+	use crate::asn1::admission::fixtures::der_refusal;
 	use crate::der::Encode;
 	use crate::testing::fixtures::der_round_trip;
 	use crate::testing::TestResult;
 
-	#[cfg(feature = "colony-wire")]
-	use crate::asn1::admission::fixtures::der_refusal;
 	#[cfg(feature = "colony")]
 	use crate::der::TagNumber;
 	#[cfg(feature = "colony")]
 	use crate::DigestInfo;
 
-	#[cfg(feature = "colony-wire")]
 	use super::*;
 
 	#[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,21 +406,17 @@ mod tests {
 		}
 	}
 
-	#[cfg(feature = "colony-wire")]
 	#[derive(Debug, Clone, PartialEq, Eq)]
 	struct BudgetProbe {
 		budget: u8,
 	}
 
-	#[cfg(feature = "colony-wire")]
 	const BUDGET_DEFAULT: u8 = 7;
 
-	#[cfg(feature = "colony-wire")]
 	wire_sequence!(BudgetProbe { budget: default(BUDGET_DEFAULT) });
 
 	/// A field equal to its default is omitted from the wire, and the decode
 	/// restores the default.
-	#[cfg(feature = "colony-wire")]
 	#[test]
 	fn default_field_is_omitted_on_the_wire() -> TestResult {
 		let encoded = BudgetProbe { budget: BUDGET_DEFAULT }.to_der()?;
@@ -397,7 +428,6 @@ mod tests {
 
 	/// A field that differs from its default travels on the wire and decodes
 	/// back.
-	#[cfg(feature = "colony-wire")]
 	#[test]
 	fn non_default_field_round_trips() {
 		let original = BudgetProbe { budget: 5 };
@@ -406,7 +436,6 @@ mod tests {
 
 	/// A field present with the value of its default is refused as
 	/// non-canonical.
-	#[cfg(feature = "colony-wire")]
 	#[test]
 	fn present_default_value_is_refused_as_noncanonical() {
 		// SEQUENCE { INTEGER 7 }: an encoder that breaks ITU-T X.690 § 11.5

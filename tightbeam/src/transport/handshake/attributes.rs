@@ -296,22 +296,27 @@ impl HandshakeAttribute {
 		Ok(self.value.decode_as()?)
 	}
 
-	/// Returns the bytes that the value of this attribute arrived as.
+	/// Returns the transcript leg of this attribute: the DER of its OID, then
+	/// its value as it arrived.
 	///
 	/// A receiver binds what the peer sent. `der` sorts a `SET OF` before it
 	/// validates the set, so a re-encoding would hash a reordered set the same
-	/// as the well-ordered one and let it pass unseen (CWE-345).
+	/// as the well-ordered one and let it pass unseen (CWE-345). The OID keeps
+	/// an absent attribute from reading as the leg after it.
 	///
 	/// # Errors
 	///
-	/// - [`HandshakeError::DerError`] -- the value fails to encode.
+	/// - [`HandshakeError::DerError`] -- the OID or the value fails to encode.
 	pub fn received_bytes(&self) -> Result<Vec<u8>, HandshakeError> {
 		use crate::der::Encode;
 
-		Ok(self.value.to_der()?)
+		let attr_type = self.attr_type.to_der()?;
+		let value = self.value.to_der()?;
+		Ok([attr_type, value].concat())
 	}
 
-	/// Returns the canonical DER bytes of `payload` for transcript binding.
+	/// Returns the transcript leg of `payload`: the DER of its OID, then its
+	/// canonical DER.
 	///
 	/// The sender calls this, and the receiver calls [`Self::received_bytes`].
 	/// Both hash the transmitted bytes, so a tampered attribute makes the two
@@ -319,14 +324,16 @@ impl HandshakeAttribute {
 	///
 	/// # Errors
 	///
-	/// - [`HandshakeError::DerError`] -- `payload` fails to encode.
+	/// - [`HandshakeError::DerError`] -- the OID or `payload` fails to encode.
 	pub fn transcript_bytes<T>(payload: &T) -> Result<Vec<u8>, HandshakeError>
 	where
 		T: AttributePayload + Tagged + crate::der::EncodeValue,
 	{
 		use crate::der::Encode;
 
-		Ok(Any::encode_from(payload)?.to_der()?)
+		let attr_type = T::OID.to_der()?;
+		let value = Any::encode_from(payload)?.to_der()?;
+		Ok([attr_type, value].concat())
 	}
 }
 
@@ -540,15 +547,31 @@ mod tests {
 	/// decode, so a re-encoding would erase tamper evidence (CWE-345).
 	#[test]
 	fn the_transcript_binds_the_bytes_an_attribute_arrived_as() -> TestResult {
-		use crate::der::Decode;
+		use crate::der::{Decode, Encode};
 
 		// The members of this SET OF are out of DER order, so a decode into a
 		// SET OF would sort them into a value that differs from what was sent.
 		const ARRIVED: [u8; 8] = [0x31, 0x06, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01];
+
 		let attribute = HandshakeAttribute::new(HANDSHAKE_SECURITY_ACCEPT, Any::from_der(&ARRIVED)?);
 
+		let leg = [HANDSHAKE_SECURITY_ACCEPT.to_der()?, ARRIVED.to_vec()].concat();
 		let bound = attribute.received_bytes()?;
-		assert_eq!(bound, ARRIVED);
+		assert_eq!(bound, leg);
+		Ok(())
+	}
+
+	/// One value under the two accept OIDs gives two transcript legs, so an
+	/// absent security accept cannot read as a transport accept.
+	#[test]
+	fn the_transcript_leg_of_an_attribute_names_its_type() -> TestResult {
+		use crate::der::Decode;
+
+		let value = Any::from_der(&[0x30, 0x03, 0x02, 0x01, 0x01])?;
+
+		let security = HandshakeAttribute::new(HANDSHAKE_SECURITY_ACCEPT, value.clone());
+		let transport = HandshakeAttribute::new(HANDSHAKE_TRANSPORT_ACCEPT, value);
+		assert_ne!(security.received_bytes()?, transport.received_bytes()?);
 		Ok(())
 	}
 

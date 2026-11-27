@@ -343,7 +343,7 @@ required-features = ["std", "testing-fuzz"]
 [[bin]]
 name = "fuzz_envelope_der"
 path = "fuzz/envelope_der.rs"
-required-features = ["std", "testing-fuzz", "transport"]
+required-features = ["std", "testing-fuzz", "transport", "transport-multiplex"]
 
 [[bin]]
 name = "fuzz_handshake"
