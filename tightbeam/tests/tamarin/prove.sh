@@ -109,7 +109,7 @@ if [ "${1:-}" = all ]; then
 	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TRANSPORT --defines=FOCUS
 	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TERMS
 	control cms.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY
-	control cms.spthy server_key_needs_both_secrets "$ATTACK" --defines=NO_BASE
+	control cms.spthy attack_on_server_key verified --defines=NO_BASE
 	control cms.spthy closing_stays_secret "$ATTACK" --defines=NO_BASE
 
 	control rekey.spthy next_epoch_secret_at_client "$ATTACK" --defines=NO_FRESH_EXCHANGE

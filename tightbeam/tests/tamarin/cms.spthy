@@ -301,6 +301,18 @@ lemma attack_on_client_authentication: exists-trace
 
 #endif
 
+#ifdef NO_BASE
+
+// With NO_BASE, this falsifies server_key_needs_both_secrets: a revealed
+// client ephemeral alone recovers the key of a server session.
+lemma attack_on_server_key: exists-trace
+  "Ex S C R k #i #j.
+     ServerKey(S, C, R, k) @ i & K(k) @ j
+     & not (Ex A #r. Compromised(A) @ r)
+     & not (Ex A #r. KaCompromised(A) @ r)"
+
+#endif
+
 #ifdef REPLAYED_REPLY
 
 // With REPLAYED_REPLY, this falsifies server_accepts_a_closing_once.
