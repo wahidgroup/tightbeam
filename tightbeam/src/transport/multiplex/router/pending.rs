@@ -36,6 +36,17 @@ enum Admission {
 	Closed,
 }
 
+impl Admission {
+	/// The admission after a GoAway: an open table drains, and a draining or
+	/// closed one keeps its admission, so admission only moves forward.
+	fn drained(self) -> Self {
+		match self {
+			Self::Open => Self::Draining,
+			Self::Draining | Self::Closed => self,
+		}
+	}
+}
+
 /// Locally-initiated streams and local pings, each held until its answer
 /// arrives or its caller gives it up.
 ///
@@ -167,9 +178,7 @@ impl PendingReplies {
 	///
 	/// The open streams stay. A table already closed stays closed.
 	pub fn drain(&mut self) {
-		if self.admission == Admission::Open {
-			self.admission = Admission::Draining;
-		}
+		self.admission = self.admission.drained();
 
 		for (_, mut reserved) in core::mem::take(&mut self.reserved) {
 			// A dropped receiver is a duplex, whose reply travels through its
@@ -242,6 +251,19 @@ mod tests {
 		let mut pending = PendingReplies::default();
 		pending.close();
 		pending
+	}
+
+	// A GoAway drains an open table and leaves a draining or closed one as it
+	// is, so admission only moves forward.
+	crate::tb_cases! {
+		fn a_goaway_moves_admission_forward((admission, drained): (Admission, Admission)) {
+			assert!(admission.drained() == drained);
+		}
+		cases {
+			open_drains => (Admission::Open, Admission::Draining),
+			draining_stays_draining => (Admission::Draining, Admission::Draining),
+			closed_stays_closed => (Admission::Closed, Admission::Closed),
+		}
 	}
 
 	fn draining() -> PendingReplies {

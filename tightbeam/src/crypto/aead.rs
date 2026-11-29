@@ -789,6 +789,55 @@ struct Progress {
 	opened_bytes: u64,
 }
 
+#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+impl Progress {
+	/// The progress after a record at `sequence` of `record_bytes` ciphertext
+	/// bytes, when this key may open it. The receiver moves to it once the
+	/// record's tag passes.
+	///
+	/// # Errors
+	///
+	/// - [`RecordRefusal::Bound`] -- `sequence` meets the record bound, or the bytes pass the volume bound.
+	/// - [`RecordRefusal::Replayed`] -- `sequence` is another number than the next.
+	fn admit(self, sequence: u64, record_bytes: u64) -> Result<Self, RecordRefusal> {
+		if sequence >= DEFAULT_REKEY_RECORD_LIMIT {
+			return Err(RecordRefusal::Bound);
+		}
+
+		if sequence != self.counter {
+			return Err(RecordRefusal::Replayed { carried: sequence, expected: self.counter });
+		}
+
+		let opened_bytes = self.opened_bytes.saturating_add(record_bytes);
+		if opened_bytes > RENEWAL_VOLUME_BYTES {
+			return Err(RecordRefusal::Bound);
+		}
+
+		Ok(Self { counter: sequence.saturating_add(1), opened_bytes })
+	}
+}
+
+/// Why a receive key refuses a record before it opens the record.
+#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordRefusal {
+	/// The record meets the record bound, or its bytes pass the volume bound.
+	Bound,
+	/// The record carries the sequence number `carried`, and the key expects
+	/// `expected`.
+	Replayed { carried: u64, expected: u64 },
+}
+
+#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+impl From<RecordRefusal> for TightBeamError {
+	fn from(refusal: RecordRefusal) -> Self {
+		match refusal {
+			RecordRefusal::Bound => Self::RenewalBoundExceeded,
+			RecordRefusal::Replayed { carried, expected } => Self::NonceReplayed((carried, expected).into()),
+		}
+	}
+}
+
 // AES wipes its round keys on drop under the `zeroize` feature of the `aes`
 // crate alone (CWE-226), so a feature graph that leaves it off fails here.
 #[cfg(feature = "aes-gcm")]
@@ -871,23 +920,10 @@ impl RecvCipher {
 			return Err(TightBeamError::RecordEpoch((carried.epoch, self.epoch).into()));
 		}
 
-		// 2. Refuse at the crate's renewal bounds, by record count and by the bytes this key has opened.
-		let counter = carried.sequence;
-		if counter >= DEFAULT_REKEY_RECORD_LIMIT {
-			return Err(TightBeamError::RenewalBoundExceeded);
-		}
-
-		// This check lets only plausible records reach the key.
-		let progress = self.progress;
-		if counter != progress.counter {
-			return Err(TightBeamError::NonceReplayed((counter, progress.counter).into()));
-		}
-
+		// 2. Hold the position to the next sequence number under both renewal
+		//    bounds, so only plausible records reach the key.
 		let record_bytes = u64::try_from(record.content_len()).unwrap_or(u64::MAX);
-		let opened_bytes = progress.opened_bytes.saturating_add(record_bytes);
-		if opened_bytes > RENEWAL_VOLUME_BYTES {
-			return Err(TightBeamError::RenewalBoundExceeded);
-		}
+		let next = self.progress.admit(carried.sequence, record_bytes)?;
 
 		// 3. Open the content in place. The tag covers the position, so a
 		//    record that opens carries the position checked above, and the
@@ -896,7 +932,7 @@ impl RecvCipher {
 
 		// Advance only after the tag passes, because a forged record could
 		// otherwise block every later legitimate one.
-		self.progress = Progress { counter: counter.saturating_add(1), opened_bytes };
+		self.progress = next;
 		Ok(opened)
 	}
 
@@ -1822,5 +1858,48 @@ mod tests {
 		let samples = [("record", TestEnvelope::content_info(AUTH_ENVELOPED_DATA, &record))];
 		write_interop_samples(&samples, &[("record", &opening)], &[]);
 		Ok(())
+	}
+}
+
+/// Code proofs of the receive key's position, which `cargo kani` runs over
+/// every position, sequence number, and record size. They cover
+/// `Progress::admit`. `open` checks the epoch first, and it commits the
+/// position only after the tag passes.
+#[cfg(all(kani, feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+mod proofs {
+	use super::*;
+
+	/// A record is admitted exactly at the next sequence number under both
+	/// bounds, and the admitted position reads one record further and counts
+	/// its bytes. A refused record names the first refusal of these:
+	///
+	/// 1. A sequence number at the record bound.
+	/// 2. A sequence number other than the next.
+	/// 3. Bytes past the volume.
+	#[kani::proof]
+	fn a_record_is_admitted_at_the_next_sequence_alone() {
+		let progress = Progress { counter: kani::any(), opened_bytes: kani::any() };
+		let sequence: u64 = kani::any();
+		let record_bytes: u64 = kani::any();
+		let opened = progress.opened_bytes.checked_add(record_bytes);
+		let within_volume = opened.is_some_and(|bytes| bytes <= RENEWAL_VOLUME_BYTES);
+		let refusal = if sequence >= DEFAULT_REKEY_RECORD_LIMIT {
+			Some(RecordRefusal::Bound)
+		} else if sequence != progress.counter {
+			Some(RecordRefusal::Replayed { carried: sequence, expected: progress.counter })
+		} else if !within_volume {
+			Some(RecordRefusal::Bound)
+		} else {
+			None
+		};
+
+		match progress.admit(sequence, record_bytes) {
+			Err(refused) => assert!(refusal == Some(refused)),
+			Ok(next) => {
+				assert!(refusal.is_none());
+				assert!(next.counter == sequence + 1);
+				assert!(next.opened_bytes == progress.opened_bytes + record_bytes);
+			}
+		}
 	}
 }

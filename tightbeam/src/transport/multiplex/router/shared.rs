@@ -220,6 +220,50 @@ pub enum RekeyPhase {
 	AwaitingDone,
 }
 
+/// What moves a client-side renewal to its next phase.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RekeyEvent {
+	/// The writer opened a `RekeyRequest`.
+	Request,
+	/// The reader admitted the server's `RekeyResponse`.
+	Response,
+	/// The writer wrote the `RekeyAck`.
+	Ack,
+	/// The reader admitted the server's `RekeyDone`.
+	Done,
+}
+
+impl RekeyPhase {
+	/// Whether a renewal is in flight, from its request to its `RekeyDone`.
+	pub(crate) fn in_flight(self) -> bool {
+		self != Self::Idle
+	}
+
+	/// Whether the writer holds the `RekeyAck` back while owed chunks flush.
+	fn holds_ack(self) -> bool {
+		self == Self::FlushingAck
+	}
+}
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl RekeyPhase {
+	/// The phase after `event`, or `None` when this phase refuses it.
+	///
+	/// It is the table of the renewal's steps, so each step moves on from the
+	/// phase before it alone. An abandoned renewal returns to `Idle` from any
+	/// phase, and that write reads no phase.
+	fn after(self, event: RekeyEvent) -> Option<Self> {
+		match (self, event) {
+			(Self::Idle, RekeyEvent::Request) => Some(Self::AwaitingResponse),
+			(Self::AwaitingResponse, RekeyEvent::Response) => Some(Self::FlushingAck),
+			(Self::FlushingAck, RekeyEvent::Ack) => Some(Self::AwaitingDone),
+			(Self::AwaitingDone, RekeyEvent::Done) => Some(Self::Idle),
+			_ => None,
+		}
+	}
+}
+
 /// The disposition of a stream that the peer initiates.
 pub enum PeerStream {
 	/// The endpoint accepts and processes the stream.
@@ -350,11 +394,11 @@ impl MuxState {
 		self.next_stream_id.ok_or(TransportError::Draining)
 	}
 
-	/// Whether a renewal may open in this state: the phase is
-	/// [`RekeyPhase::Idle`], and the connection admits work.
+	/// Whether a renewal may open in this state: the rekey table admits a
+	/// request, and the connection admits work.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	fn admits_renewal(&self) -> bool {
-		self.rekey == RekeyPhase::Idle && self.pending.refusal().is_none()
+		self.rekey.after(RekeyEvent::Request).is_some() && self.pending.refusal().is_none()
 	}
 }
 
@@ -606,25 +650,22 @@ impl MuxShared {
 		}
 	}
 
-	/// Moves the rekey phase from `from` to `to`, and reports whether the move
-	/// happened.
-	///
-	/// The precondition and the write live together, so the phase moves only
-	/// from `from` and the rekey sequence stays ordered.
+	/// Moves the rekey phase on `event`, and reports whether the table of
+	/// [`RekeyPhase::after`] admitted it.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	fn advance_rekey(state: &mut MuxState, from: RekeyPhase, to: RekeyPhase) -> bool {
-		if state.rekey != from {
+	fn advance_rekey(state: &mut MuxState, event: RekeyEvent) -> bool {
+		let Some(next) = state.rekey.after(event) else {
 			return false;
-		}
+		};
 
-		state.rekey = to;
+		state.rekey = next;
 		true
 	}
 
 	/// Wakes the writer once owed chunks quiesce while it holds a `RekeyAck`
 	/// back, because the ack trails every old-epoch chunk.
 	fn wake_on_quiesce(state: &mut MuxState) {
-		if state.unsent_chunks == 0 && state.rekey == RekeyPhase::FlushingAck {
+		if state.unsent_chunks == 0 && state.rekey.holds_ack() {
 			state.wake_rekey_waiters();
 		}
 	}
@@ -836,7 +877,7 @@ impl MuxShared {
 	) -> Poll<TransportResult<BudgetStanding>> {
 		let mut state = self.lock();
 		let draining = state.pending.is_draining();
-		let renewing = state.opens_renewals && state.rekey != RekeyPhase::Idle;
+		let renewing = state.opens_renewals && state.rekey.in_flight();
 		if renewing && !draining {
 			park_waker(&mut state.rekey_wakers, cx);
 			return Poll::Pending;
@@ -960,8 +1001,7 @@ impl MuxShared {
 		}
 
 		let request = open()?;
-		Self::advance_rekey(&mut state, RekeyPhase::Idle, RekeyPhase::AwaitingResponse);
-		Some(request)
+		Self::advance_rekey(&mut state, RekeyEvent::Request).then_some(request)
 	}
 
 	/// Whether owed c2s chunks have quiesced: the registered and flushed counts
@@ -988,7 +1028,7 @@ impl MuxShared {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn admit_rekey_response(&self) -> bool {
 		let mut state = self.lock();
-		if !Self::advance_rekey(&mut state, RekeyPhase::AwaitingResponse, RekeyPhase::FlushingAck) {
+		if !Self::advance_rekey(&mut state, RekeyEvent::Response) {
 			return false;
 		}
 
@@ -1003,7 +1043,7 @@ impl MuxShared {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn mark_ack_written(&self) {
 		let mut state = self.lock();
-		if !Self::advance_rekey(&mut state, RekeyPhase::FlushingAck, RekeyPhase::AwaitingDone) {
+		if !Self::advance_rekey(&mut state, RekeyEvent::Ack) {
 			return;
 		}
 
@@ -1021,7 +1061,7 @@ impl MuxShared {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn complete_renewal(&self, receipt: StoredReceipt) -> bool {
 		let mut state = self.lock();
-		if !Self::advance_rekey(&mut state, RekeyPhase::AwaitingDone, RekeyPhase::Idle) {
+		if !Self::advance_rekey(&mut state, RekeyEvent::Done) {
 			return false;
 		}
 
@@ -1069,7 +1109,7 @@ impl MuxShared {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn park_hard_floor(&self) -> bool {
 		let mut state = self.lock();
-		if state.rekey == RekeyPhase::Idle {
+		if !state.rekey.in_flight() {
 			return false;
 		}
 
@@ -1734,6 +1774,47 @@ mod tests {
 
 	/// The stream cap of a [`link_in`] link.
 	const LINK_CAP: u32 = 2;
+
+	// The cases check every renewal event from every renewal phase, so the
+	// table admits each step from the phase before it alone.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	crate::tb_cases! {
+		fn the_rekey_table((phase, event, after): (RekeyPhase, RekeyEvent, Option<RekeyPhase>)) {
+			assert_eq!(phase.after(event), after);
+		}
+		cases {
+			idle_requests => (RekeyPhase::Idle, RekeyEvent::Request, Some(RekeyPhase::AwaitingResponse)),
+			idle_refuses_response => (RekeyPhase::Idle, RekeyEvent::Response, None),
+			idle_refuses_ack => (RekeyPhase::Idle, RekeyEvent::Ack, None),
+			idle_refuses_done => (RekeyPhase::Idle, RekeyEvent::Done, None),
+			awaiting_response_refuses_request => (RekeyPhase::AwaitingResponse, RekeyEvent::Request, None),
+			awaiting_response_admits_response => (RekeyPhase::AwaitingResponse, RekeyEvent::Response, Some(RekeyPhase::FlushingAck)),
+			awaiting_response_refuses_ack => (RekeyPhase::AwaitingResponse, RekeyEvent::Ack, None),
+			awaiting_response_refuses_done => (RekeyPhase::AwaitingResponse, RekeyEvent::Done, None),
+			flushing_ack_refuses_request => (RekeyPhase::FlushingAck, RekeyEvent::Request, None),
+			flushing_ack_refuses_response => (RekeyPhase::FlushingAck, RekeyEvent::Response, None),
+			flushing_ack_writes_ack => (RekeyPhase::FlushingAck, RekeyEvent::Ack, Some(RekeyPhase::AwaitingDone)),
+			flushing_ack_refuses_done => (RekeyPhase::FlushingAck, RekeyEvent::Done, None),
+			awaiting_done_refuses_request => (RekeyPhase::AwaitingDone, RekeyEvent::Request, None),
+			awaiting_done_refuses_response => (RekeyPhase::AwaitingDone, RekeyEvent::Response, None),
+			awaiting_done_refuses_ack => (RekeyPhase::AwaitingDone, RekeyEvent::Ack, None),
+			awaiting_done_completes => (RekeyPhase::AwaitingDone, RekeyEvent::Done, Some(RekeyPhase::Idle)),
+		}
+	}
+
+	// A renewal is in flight off `Idle`, and the writer holds the ack back in
+	// `FlushingAck` alone.
+	crate::tb_cases! {
+		fn a_rekey_phase_names_its_state((phase, in_flight, holds_ack): (RekeyPhase, bool, bool)) {
+			assert_eq!((phase.in_flight(), phase.holds_ack()), (in_flight, holds_ack));
+		}
+		cases {
+			idle => (RekeyPhase::Idle, false, false),
+			awaiting_response => (RekeyPhase::AwaitingResponse, true, false),
+			flushing_ack => (RekeyPhase::FlushingAck, true, true),
+			awaiting_done => (RekeyPhase::AwaitingDone, true, false),
+		}
+	}
 
 	/// Receives the peer's GoAway of `reason` above `last_stream_id` on
 	/// `shared`, whose trace injects no fault.
