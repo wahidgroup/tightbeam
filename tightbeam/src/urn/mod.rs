@@ -86,6 +86,7 @@ use crate::der::{DecodeValue, EncodeValue, FixedTag, Tag};
 ///   with the hex digits of each percent-encoded triplet in upper case. The
 ///   optional components take no part.
 /// - The display form and the DER encoding are the parsed text, "urn:nid:nss" with its optional components.
+/// - Both write the scheme as `urn`. Text parsing reads it in any case, and DER decoding refuses others.
 ///
 /// # Examples
 ///
@@ -794,7 +795,17 @@ impl<'a> DecodeValue<'a> for Urn<'static> {
 	) -> crate::der::Result<Self> {
 		let tag = Tag::Utf8String;
 		let utf8_str = String::decode_value(reader, _header)?;
-		utf8_str.parse().map_err(|_| crate::der::ErrorKind::Value { tag }.into())
+		let urn = utf8_str
+			.parse()
+			.map_err(|_| crate::der::Error::from(crate::der::ErrorKind::Value { tag }))?;
+
+		// The encoder writes the scheme as `urn:`, and text parsing reads it in
+		// any case, so DER admits the one spelling the encoder writes.
+		if !utf8_str.starts_with("urn:") {
+			return Err(crate::der::ErrorKind::Noncanonical { tag }.into());
+		}
+
+		Ok(urn)
 	}
 }
 
@@ -802,6 +813,9 @@ impl<'a> DecodeValue<'a> for Urn<'static> {
 mod tests {
 	use std::collections::HashSet;
 
+	use crate::asn1::admission::fixtures::der_refusal;
+	use crate::der::asn1::Utf8StringRef;
+	use crate::der::{Decode, Encode, ErrorKind};
 	use crate::testing::fixtures::der_round_trip;
 	use crate::testing::TestResult;
 
@@ -1087,6 +1101,21 @@ mod tests {
 		assert_eq!(parts, ("example", "a123,z456"));
 		assert_eq!(components, (Some("r/1"), Some("q?2"), Some("f/3?")));
 		Ok(())
+	}
+
+	// The encoder writes the scheme as `urn:`, so another spelling of it would
+	// decode to a value that re-encodes to other octets.
+	crate::tb_cases! {
+		fn a_der_scheme_in_another_case_is_refused_as_noncanonical(text: &str) -> TestResult {
+			let der = Utf8StringRef::new(text)?.to_der()?;
+			let refused = Urn::from_der(&der);
+			assert_eq!(der_refusal(refused), Some(ErrorKind::Noncanonical { tag: Tag::Utf8String }));
+			Ok(())
+		}
+		cases {
+			upper => "URN:example:a123",
+			mixed => "uRn:example:a123",
+		}
 	}
 
 	// Each case is (an address, the NSS text that the colony writes of it).
