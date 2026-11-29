@@ -10,6 +10,9 @@ on:
       - .github/workflows/tamarin.yml
       - docs/handshake.md
       - tightbeam/tests/tamarin/**
+      - tightbeam/src/constants.rs
+      - tightbeam/src/oids.rs
+      - tightbeam/src/transport/envelopes.rs
       - tightbeam/src/transport/handshake/**
       - tightbeam/src/transport/rekey.rs
   pull_request:
@@ -17,6 +20,9 @@ on:
       - .github/workflows/tamarin.yml
       - docs/handshake.md
       - tightbeam/tests/tamarin/**
+      - tightbeam/src/constants.rs
+      - tightbeam/src/oids.rs
+      - tightbeam/src/transport/envelopes.rs
       - tightbeam/src/transport/handshake/**
       - tightbeam/src/transport/rekey.rs
 

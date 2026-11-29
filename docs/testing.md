@@ -690,17 +690,7 @@ With `testing-fuzz-ijon` under `--cfg fuzzing`, each step reports `afl::ijon_set
 
 ### Fuzz targets
 
-Each target is a `[[bin]]` of `tightbeam/Cargo.toml`, and `make fuzz-build` builds each one with its own features:
-
-| Target                  | Source                     | Required features                           |
-| ----------------------- | -------------------------- | ------------------------------------------- |
-| `fuzz_simple_workflow`  | `fuzz/simple_workflow.rs`  | `std`, `testing-fuzz`                       |
-| `fuzz_complex_workflow` | `fuzz/complex_workflow.rs` | `std`, `testing-fuzz`                       |
-| `fuzz_chess`            | `fuzz/chess/mod.rs`        | `full`, `testing-fuzz`                      |
-| `fuzz_frame_der`        | `fuzz/frame_der.rs`        | `std`, `testing-fuzz`                       |
-| `fuzz_envelope_der`     | `fuzz/envelope_der.rs`     | `std`, `testing-fuzz`, `transport`          |
-| `fuzz_handshake`        | `fuzz/handshake.rs`        | `full`, `testing-fuzz`                      |
-| `fuzz_colony`           | `fuzz/colony/mod.rs`       | `full`, `testing-fuzz`, `testing-fuzz-ijon` |
+Each target is a `fuzz_*` `[[bin]]` of `tightbeam/Cargo.toml`, and its `required-features` are the features it builds with. `make fuzz-build` builds every target that the manifest declares.
 
 CI builds each target and runs it for a short time on every pull request, which proves that AFL starts it. Nightly runs the campaign. A target with a corpus starts from `fuzz/<name>/seeds`.
 
@@ -708,13 +698,7 @@ CI builds each target and runs it for a short time on every pull request, which 
 
 ## Protocol models
 
-`tightbeam/tests/tamarin/` holds [Tamarin](https://tamarin-prover.com/) models of the handshake and the rekey exchange. Each model states a claim of [docs/handshake.md](handshake.md) as a lemma, and Tamarin checks that lemma against an attacker that holds the network and may leak keys:
-
-| Model         | Follows                                                                                    |
-| ------------- | ------------------------------------------------------------------------------------------ |
-| `hpke.spthy`  | The HPKE flow, and the negotiation of its profile                                          |
-| `cms.spthy`   | The CMS flow, with the signing key, the key-agreement key, and `R` each free to leak       |
-| `rekey.spthy` | One renewal from an epoch secret the attacker may hold, which each step of a chain repeats |
+`tightbeam/tests/tamarin/` holds [Tamarin](https://tamarin-prover.com/) models of the HPKE flow, the CMS flow, and the rekey exchange, and the header of each model names the code it follows. Each model states a claim of [docs/handshake.md](handshake.md) as a lemma, and Tamarin checks that lemma against an attacker that holds the network and may leak keys.
 
 `tightbeam/tests/tamarin/prove.sh all` runs every model in a container with no network. It holds two kinds of run, and Tamarin exits 0 on a failed lemma, so the script reads each summary:
 
@@ -723,7 +707,7 @@ CI builds each target and runs it for a short time on every pull request, which 
 
 `tightbeam/tests/tamarin/prove.sh trace <model> --prove=<lemma>` prints the attack on a lemma.
 
-The `Tamarin` workflow runs when a model, `docs/handshake.md`, the handshake source, or `transport/rekey.rs` changes. It runs beside CI, and no CI job waits for it.
+The `Tamarin` workflow runs beside CI when a model or the code it reads changes, and no CI job waits for it. `.github/workflows/tamarin.yml` names those paths.
 
 A proof holds for the model, and the model is a reading of the code. A change to the handshake that leaves the model behind still passes, so a reviewer of that change compares the two. The models leave these parts out, and fuzzing and the tests hold them alone:
 
