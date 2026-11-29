@@ -32,6 +32,7 @@ cargo-semver-checks = "0.50.0"
 typos-cli = "1.49.0"
 cargo-afl = "0.18.2"
 cargo-llvm-cov = "0.9.1"
+kani-verifier = "0.68.0"
 
 [workspace.lints.rust]
 # Catch dead imports under cfg-gated paths that `--all-features` never compiles.
@@ -42,9 +43,7 @@ unused_imports = "deny"
 # reader can tell it from a deep copy.
 clone_on_ref_ptr = "deny"
 # Zero-panic: these lints deny an index or an integer operation that can
-# panic in production code. Test code is exempt: `lib.rs` allows both under
-# `cfg(test)`, `testing/mod.rs` allows both for the fixture surface, and a test
-# or fuzz target that indexes allows both at its root.
+# panic in production code.
 indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
 

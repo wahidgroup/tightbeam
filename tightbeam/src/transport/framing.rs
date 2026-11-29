@@ -33,26 +33,23 @@ enum LengthForm {
 	Long(usize),
 }
 
-impl TryFrom<u8> for LengthForm {
-	type Error = TransportError;
-
-	/// # Errors
-	///
-	/// - [`TransportError::InvalidMessage`] -- the octet names the BER
-	///   indefinite form, or more length octets than a `usize` holds.
-	fn try_from(first_byte: u8) -> TransportResult<Self> {
+impl LengthForm {
+	/// The form of the length field whose first octet is `first_byte`, or
+	/// `None` for the BER indefinite form and for more length octets than a
+	/// `usize` holds.
+	fn of(first_byte: u8) -> Option<Self> {
 		if first_byte & 0x80 == 0 {
-			return Ok(Self::Short(usize::from(first_byte)));
+			return Some(Self::Short(usize::from(first_byte)));
 		}
 
 		// A first octet of 0x80 is the BER indefinite-length marker, which DER
 		// forbids.
 		let count = usize::from(first_byte & 0x7F);
 		if count == 0 || count > mem::size_of::<usize>() {
-			return Err(TransportError::InvalidMessage);
+			return None;
 		}
 
-		Ok(Self::Long(count))
+		Some(Self::Long(count))
 	}
 }
 
@@ -62,9 +59,7 @@ impl TryFrom<u8> for LengthForm {
 /// non-canonical encoding.
 fn parse_der_length(first_byte: u8, length_octets: impl AsRef<[u8]>) -> Option<usize> {
 	let length_octets = length_octets.as_ref();
-	// The parse answers every refusal as `None`, the refusal of the first
-	// octet among them.
-	let octet_count = match LengthForm::try_from(first_byte).ok()? {
+	let octet_count = match LengthForm::of(first_byte)? {
 		LengthForm::Short(length) => return Some(length),
 		LengthForm::Long(count) => count,
 	};
@@ -118,7 +113,10 @@ impl FrameHeader {
 	/// - [`TransportError::InvalidMessage`] -- the length field is
 	///   non-canonical or uses the BER indefinite form.
 	fn parse(length_first: u8, length_octets: impl AsRef<[u8]>) -> TransportResult<Self> {
-		let declared_len = parse_der_length(length_first, length_octets).ok_or(TransportError::InvalidMessage)?;
+		let Some(declared_len) = parse_der_length(length_first, length_octets) else {
+			return Err(TransportError::InvalidMessage);
+		};
+
 		Ok(Self { declared_len })
 	}
 
@@ -235,10 +233,16 @@ impl FrameAssembler {
 
 		let next = match &self.stage {
 			Stage::Prefix => Stage::Length,
-			Stage::Length => match LengthForm::try_from(self.length_first()?)? {
-				LengthForm::Short(_) => self.admitted()?,
-				LengthForm::Long(octets) => Stage::LongLength { octets },
-			},
+			Stage::Length => {
+				let Some(form) = LengthForm::of(self.length_first()?) else {
+					return Err(TransportError::InvalidMessage);
+				};
+
+				match form {
+					LengthForm::Short(_) => self.admitted()?,
+					LengthForm::Long(octets) => Stage::LongLength { octets },
+				}
+			}
 			Stage::LongLength { .. } => self.admitted()?,
 			Stage::Content { .. } => {
 				let frame = mem::take(&mut self.frame);
@@ -351,7 +355,7 @@ mod tests {
 	// Each case is (first length octet, content length).
 	crate::tb_cases! {
 		fn length_form_classifies_a_short_first_octet((first, length): (u8, usize)) {
-			assert!(matches!(LengthForm::try_from(first), Ok(LengthForm::Short(len)) if len == length));
+			assert!(matches!(LengthForm::of(first), Some(LengthForm::Short(len)) if len == length));
 		}
 		cases {
 			zero => (0x00, 0),
@@ -363,7 +367,7 @@ mod tests {
 	// widest long form counts as many octets as a `usize` holds.
 	crate::tb_cases! {
 		fn length_form_classifies_a_long_first_octet((first, count): (u8, usize)) {
-			assert!(matches!(LengthForm::try_from(first), Ok(LengthForm::Long(len)) if len == count));
+			assert!(matches!(LengthForm::of(first), Some(LengthForm::Long(len)) if len == count));
 		}
 		cases {
 			one_octet => (0x81, 1),
@@ -376,7 +380,7 @@ mod tests {
 	// takes: the BER indefinite form, or one wider than any `usize`.
 	crate::tb_cases! {
 		fn length_form_refuses_a_first_octet_it_cannot_read(first: u8) {
-			assert!(matches!(LengthForm::try_from(first), Err(TransportError::InvalidMessage)));
+			assert!(LengthForm::of(first).is_none());
 		}
 		cases {
 			indefinite => 0x80,
@@ -531,5 +535,61 @@ mod tests {
 		let truncated = assembler.classify(TransportError::ConnectionClosed);
 		assert!(matches!(truncated, TransportError::InvalidMessage));
 		Ok(())
+	}
+}
+
+/// Code proofs of the framing, which `cargo kani` runs. Each harness names the
+/// bound of the input it builds.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// Every first octet with up to the longest length field a `usize` holds
+	/// parses to `None`, to the first octet itself in the short form, or to
+	/// the length whose one minimal long form it is.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn a_parsed_length_is_its_one_minimal_encoding() {
+		let first: u8 = kani::any();
+		let field: [u8; 8] = kani::any();
+		let count: usize = kani::any_where(|count: &usize| *count <= field.len());
+		let Some(octets) = field.get(..count) else {
+			return;
+		};
+
+		let Some(length) = parse_der_length(first, octets) else {
+			return;
+		};
+		if first < 0x80 {
+			assert!(length == usize::from(first));
+			return;
+		}
+
+		let big_endian = length.to_be_bytes();
+		let leading_zeros = big_endian.iter().take_while(|&&octet| octet == 0).count();
+		assert!(length >= 0x80);
+		assert!(usize::from(first & 0x7F) == octets.len());
+		assert!(big_endian.get(leading_zeros..) == Some(octets));
+	}
+
+	/// Every length parses from its one minimal DER encoding, so the parse
+	/// refuses no length that a DER encoder writes.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn every_length_parses_from_its_minimal_encoding() {
+		let length: usize = kani::any();
+		let big_endian = length.to_be_bytes();
+		let leading_zeros = big_endian.iter().take_while(|&&octet| octet == 0).count();
+		let short: &[u8] = &[];
+		let (first, octets) = if length < 0x80 {
+			(length as u8, short)
+		} else {
+			let Some(octets) = big_endian.get(leading_zeros..) else {
+				return;
+			};
+			(0x80 | octets.len() as u8, octets)
+		};
+
+		assert!(parse_der_length(first, octets) == Some(length));
 	}
 }

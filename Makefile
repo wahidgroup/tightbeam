@@ -1,4 +1,4 @@
-.PHONY: all help help-body help-ref version setup check build clean test lint doc test-all coverage miri loom bench fuzz-build fuzz-test analyze-fuzz clean-fuzz release release-derive check-yanked check-semver audit interop ci
+.PHONY: all help help-body help-ref version setup check build clean test lint doc test-all coverage miri loom proofs bench fuzz-build fuzz-test analyze-fuzz clean-fuzz release release-derive check-yanked check-semver audit interop ci
 
 .NOTPARALLEL: ci
 
@@ -54,6 +54,7 @@ help-body:
 	@printf '    coverage        Report the line coverage of the workspace tests (cargo-llvm-cov, HTML)\n'
 	@printf '    miri            Run the decode and zeroize unit tests under Miri (nightly toolchain)\n'
 	@printf '    loom            Run the loom models of the multiplexer atomics\n'
+	@printf '    proofs          Run the Kani code proofs and the Tamarin protocol models\n'
 	@printf '    bench           Run the benches of the record, the frame, and the replay guard\n'
 	@printf '    fuzz-build      Build AFL-instrumented fuzz targets (cargo-afl via setup)\n'
 	@printf '    fuzz-test       Build and fuzz every target (seconds=N, default 60)\n'
@@ -154,6 +155,15 @@ miri:
 loom:
 	@echo "Running the loom models..."
 	RUSTFLAGS="--cfg tightbeam_loom" cargo test --package tightbeam-rs --lib --release --target-dir target/loom -- loom_models::
+
+# The code proofs build with the TCP framing and one handshake protocol. The
+# protocol models run in the container of their script.
+PROOF_FEATURES := tcp,transport-hpke
+
+proofs: setup
+	@echo "Running the code proofs and the protocol models..."
+	cargo kani --lib --package tightbeam-rs --no-default-features --features "$(PROOF_FEATURES)"
+	tightbeam/tests/tamarin/prove.sh all
 
 bench:
 	@echo "Running the benches..."
