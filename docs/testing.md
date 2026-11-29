@@ -699,7 +699,7 @@ CI builds each target and runs it for a short time on every pull request, which 
 
 ## Code proofs
 
-[Kani](https://model-checking.github.io/kani/) proves the deciders of the crate where they live, such as the DER length rule and the version gate. Each proof is a `#[kani::proof]` harness in a `#[cfg(kani)] mod proofs` beside the code it proves, and `make proofs` runs every harness and every protocol model:
+[Kani](https://model-checking.github.io/kani/) proves the deciders of the crate where they live, such as the DER length rule, the record position, and the version gate. Each proof is a `#[kani::proof]` harness in a `#[cfg(kani)] mod proofs` beside the code it proves, and `make proofs` runs every harness and every protocol model:
 
 - A harness covers every value of its inputs, up to the octet bound it names.
 - A proof holds under the Kani model of Rust and the bounds its harness states.

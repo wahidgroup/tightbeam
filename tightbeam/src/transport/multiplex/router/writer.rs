@@ -26,8 +26,6 @@ use crate::transport::TransportResult;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use super::flow::renewal_floor;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use super::shared::RekeyPhase;
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::clock::{Lapse, MonotonicInstant, Timer};
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::constants::DEFAULT_REKEY_DEADLINE_SECS;
@@ -249,7 +247,7 @@ where
 	/// past every instant the clock can return never arrives, so it is `None`.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	fn renewal_deadline(&mut self) -> Option<MonotonicInstant> {
-		if self.exchange.is_none() || self.shared.rekey_phase() == RekeyPhase::Idle {
+		if self.exchange.is_none() || !self.shared.rekey_phase().in_flight() {
 			self.renewal_started = None;
 			return None;
 		}
