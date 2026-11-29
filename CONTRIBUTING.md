@@ -41,6 +41,7 @@ make bench                             # record, frame, and replay-guard benches
 make coverage                          # line coverage report in target/coverage/html
 make miri                              # decode and zeroize tests under Miri (nightly)
 make loom                              # loom models of the multiplexer atomics
+make proofs                            # Kani code proofs and Tamarin protocol models
 make check-semver baseline=master      # public API against a git ref
 make release version=v0.9.1            # see make help
 ```

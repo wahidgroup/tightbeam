@@ -34,6 +34,7 @@ pub(crate) use syntax::KemRecipientInfoRef;
 /// ```
 #[repr(u8)]
 #[derive(Enumerated, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Version {
 	V0 = 0,
 	V1 = 1,

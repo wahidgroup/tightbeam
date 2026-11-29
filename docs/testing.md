@@ -19,6 +19,7 @@ It drills down from [README §12](../README.md#12-testing-framework) for enginee
 - [Fault injection](#fault-injection)
 - [Scenarios](#scenarios)
 - [Fuzz harness](#fuzz-harness)
+- [Code proofs](#code-proofs)
 - [Protocol models](#protocol-models)
 - [FMEA reports](#fmea-reports)
 - [Sources](#sources)
@@ -695,6 +696,16 @@ Each target is a `fuzz_*` `[[bin]]` of `tightbeam/Cargo.toml`, and its `required
 CI builds each target and runs it for a short time on every pull request, which proves that AFL starts it. Nightly runs the campaign. A target with a corpus starts from `fuzz/<name>/seeds`.
 
 `fuzz_frame_der`, `fuzz_envelope_der`, and `fuzz_handshake` hold a decoder to `testing::fuzz::assert_one_encoding`: a value that decodes re-encodes to the octets it came from. `fuzz_handshake` plays a hostile message at both endpoints of both flows, and a client or a server that accepts a message with no valid signature or seal is a crash.
+
+## Code proofs
+
+[Kani](https://model-checking.github.io/kani/) proves the deciders of the crate where they live, such as the DER length rule and the version gate. Each proof is a `#[kani::proof]` harness in a `#[cfg(kani)] mod proofs` beside the code it proves, and `make proofs` runs every harness and every protocol model:
+
+- A harness covers every value of its inputs, up to the octet bound it names.
+- A proof holds under the Kani model of Rust and the bounds its harness states.
+- Kani needs more memory than a CI runner holds for a typed decode or for a decision that builds the crate error, so the fuzz targets and their tests cover the decoders. A proved decider that refuses with a crate error returns a refusal type of its own, and its caller turns it into the crate error.
+
+The `proofs` target of the Makefile names the features the harnesses build with, and the Nightly `Proofs` job runs it. `make setup` installs the pinned `kani-verifier`, and its first run fetches the Kani release bundle and toolchain of that version from GitHub over HTTPS, with no checksum that this repository holds.
 
 ## Protocol models
 

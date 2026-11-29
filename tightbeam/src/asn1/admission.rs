@@ -660,3 +660,27 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the admission walk, which `cargo kani` runs.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// A universal SET of two one-octet OCTET STRING values is admitted
+	/// exactly when the first value sorts below the second, under either rule,
+	/// so the walk refuses every reordered or repeated pair.
+	#[kani::proof]
+	#[kani::unwind(8)]
+	fn a_set_of_two_is_admitted_in_ascending_order_alone() {
+		let first: u8 = kani::any();
+		let second: u8 = kani::any();
+		let rules = if kani::any() {
+			DerAdmission::SetOrder
+		} else {
+			DerAdmission::Cms
+		};
+
+		let set = [0x31, 0x06, 0x04, 0x01, first, 0x04, 0x01, second];
+		assert!(rules.admit(set).is_ok() == (first < second));
+	}
+}
