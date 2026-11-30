@@ -21,6 +21,7 @@ It drills down from [README §12](../README.md#12-testing-framework) for enginee
 - [Fuzz harness](#fuzz-harness)
 - [Code proofs](#code-proofs)
 - [Protocol models](#protocol-models)
+- [Connection model](#connection-model)
 - [FMEA reports](#fmea-reports)
 - [Sources](#sources)
 
@@ -280,7 +281,7 @@ The macro emits a unit struct with `Default` and `CompositionSpec`:
 | Field              | Type                          | Default | Feature         | Meaning                                                              |
 | ------------------ | ----------------------------- | ------- | --------------- | -------------------------------------------------------------------- |
 | `seeds`            | `u32`                         | 64      | `testing-fdr`   | The number of exploration seeds, each of which runs another schedule |
-| `max_depth`        | `usize`                       | 128     | `testing-fdr`   | The longest trace, in observable events, that exploration follows    |
+| `max_depth`        | `usize`                       | 128     | `testing-fdr`   | The longest trace, in observable events, that a walk follows         |
 | `max_internal_run` | `usize`                       | 32      | `testing-fdr`   | The most hidden events in one run. A longer run is a divergence      |
 | `timeout_ms`       | `u64`                         | 5000    | `testing-fdr`   | The time budget of each search of the refinement checker             |
 | `specs`            | `Vec<Process>`                | empty   | `testing-fdr`   | The specs that the subject must refine                               |
@@ -289,7 +290,14 @@ The macro emits a unit struct with `Default` and `CompositionSpec`:
 | `fault_model`      | `Option<FaultModel>`          | `None`  | `testing-fault` | The faults that exploration injects                                  |
 | `fmea_config`      | `Option<FmeaConfig>`          | `None`  | `testing-fmea`  | The FMEA that a run with injected faults reports                     |
 
-The time budget covers the trace, failure, and divergence searches of a process, and the search of a spec for the traces of the subject. A search that spends it stops, and a check it cut short decides `Unknown`. A walk of one seed stops at 16,384 states, and a run with such a walk leaves each freedom that no seed refuted at `Unknown`. With `fail_fast` off, a pass checks every spec, and the verdict keeps the witness of the last violation.
+Each check and walk has its own bounds:
+
+- A refinement check searches the product of the subject and the normalized spec, so it reads no `max_depth` and decides finite processes.
+- `timeout_ms` is the time budget of each check. A check that spends it, or meets a limit of the search, decides `Unknown`.
+- A walk of one seed stops at 16,384 states.
+- A search of every reached state decides deadlock freedom and freedom from hidden cycles, so a cut walk leaves them decided. `max_internal_run` bounds walked runs alone. A subject with timing constraints keeps the decision of its walks, and a cut walk then leaves them `Unknown`.
+- A refinement check reads the untimed processes, so a timed transition is a step whatever the clocks read.
+- With `fail_fast` off, a pass checks every spec, and the verdict keeps the witness of the last violation.
 
 The specs and the fault model select the exploration:
 
@@ -357,25 +365,25 @@ A scenario with a CSP process and FDR specs runs both: the process answers diver
 
 `outcome()` folds the six decisions, and the firmest one wins. The rest of the verdict is evidence:
 
-| Field                           | Type                          | Content                                                                       |
-| ------------------------------- | ----------------------------- | ----------------------------------------------------------------------------- |
-| `is_deterministic`              | `bool`                        | Whether the structural proof of determinism holds                             |
-| `determinism_witness`           | `Option<(State, Event)>`      | The first pair with a hidden action or more than one target                   |
-| `trace_refinement_witness`      | `Option<Trace>`               | A trace of the subject that the spec lacks                                    |
-| `failures_refinement_witness`   | `Option<Failure>`             | A trace and a refusal set that the spec does not allow                        |
-| `divergence_refinement_witness` | `Option<Trace>`               | A divergent trace of the subject that the spec lacks                          |
-| `divergence_witness`            | `Option<(u64, Vec<Event>)>`   | The seed and the hidden events of a run that diverges                         |
-| `deadlock_witness`              | `Option<(u64, Trace, State)>` | The seed, the trace, and the state of a deadlock                              |
-| `unmodelled_events`             | `Vec<Event>`                  | The events of the subject that no spec models, which refinement projects away |
-| `traces_explored`               | `usize`                       | The traces that the seeds explored                                            |
-| `states_visited`                | `usize`                       | The distinct states of the runs that the verdict judges                       |
-| `seeds_completed`               | `u32`                         | The seeds that ended with neither a deadlock nor a divergence                 |
-| `failing_seed`                  | `Option<u64>`                 | The seed of the last deadlock or divergence                                   |
-| `timing_pruned`                 | `usize`                       | The branches that exploration pruned for a timing violation                   |
-| `faults_injected`               | `Vec<InjectedFaultRecord>`    | The faults that exploration injected (`testing-fault`)                        |
-| `error_recovery_successful`     | `usize`                       | The seeds that ran to their end after a fault (`testing-fault`)               |
-| `error_recovery_failed`         | `usize`                       | The seeds that deadlocked or diverged after a fault (`testing-fault`)         |
-| `fmea_report`                   | `Option<FmeaReport>`          | The FMEA report of a run that injected a fault (`testing-fmea`)               |
+| Field                           | Type                                  | Content                                                                                  |
+| ------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `is_deterministic`              | `bool`                                | Whether the structural proof of determinism holds                                        |
+| `determinism_witness`           | `Option<(State, Event)>`              | The first pair with a hidden action or more than one target                              |
+| `trace_refinement_witness`      | `Option<Trace>`                       | A trace of the subject that the spec lacks                                               |
+| `failures_refinement_witness`   | `Option<Failure>`                     | A trace and a refusal set that the spec does not allow, empty for a trace the spec lacks |
+| `divergence_refinement_witness` | `Option<Trace>`                       | A divergent trace of the subject that the spec lacks                                     |
+| `divergence_witness`            | `Option<(Option<u64>, Vec<Event>)>`   | The hidden events of a run that diverges, with its seed or none                          |
+| `deadlock_witness`              | `Option<(Option<u64>, Trace, State)>` | The trace and the state of a deadlock, with its seed or none                             |
+| `unmodelled_events`             | `Vec<Event>`                          | The events of the subject that no spec models, which trace refinement projects away      |
+| `traces_explored`               | `usize`                               | The traces that the seeds explored                                                       |
+| `states_visited`                | `usize`                               | The distinct states of the runs that the verdict judges                                  |
+| `seeds_completed`               | `u32`                                 | The seeds that ended with neither a deadlock nor a divergence                            |
+| `failing_seed`                  | `Option<u64>`                         | The seed of the last deadlock or divergence a seed found                                 |
+| `timing_pruned`                 | `usize`                               | The branches that exploration pruned for a timing violation                              |
+| `faults_injected`               | `Vec<InjectedFaultRecord>`            | The faults that exploration injected (`testing-fault`)                                   |
+| `error_recovery_successful`     | `usize`                               | The seeds that ran to their end after a fault (`testing-fault`)                          |
+| `error_recovery_failed`         | `usize`                               | The seeds that deadlocked or diverged after a fault (`testing-fault`)                    |
+| `fmea_report`                   | `Option<FmeaReport>`                  | The FMEA report of a run that injected a fault (`testing-fmea`)                          |
 
 `Trace` is `Vec<Event>`, `RefusalSet` and `AcceptanceSet` are `HashSet<Event>`, and `Failure` is `(Trace, RefusalSet)`.
 
@@ -727,6 +735,16 @@ A proof holds for the model, and the model is a reading of the code. A change to
 - Receipts and settlement in the handshake.
 - A leak of a server ephemeral, and a rekey chain past one renewal.
 - The post-quantum preview.
+
+## Connection model
+
+The model in `tightbeam/tests/transport/multiplex/model.rs` checks the client side of a multiplexed connection with the [refinement checker](#refinement-checking). The code makes its states and edges: a search calls each step that the reader, the writer, or a caller takes on the shared connection state, the budget admission of a caller among them. A step that parks a party waits for its waker, so a lost wake shows as a stall. The peer sends its renewal records, a credit grant, a reply, and its GoAway, in any order. The model holds these properties over every state that the search reaches:
+
+- Each renewal ends.
+- Each stream resolves, before and after a GoAway.
+- A GoAway leaves no reservation unresolved.
+
+The first two are refinements over the steps that complete work, with no deadline, failure, or cancel. The search drives two streams, each of an Open record and one owed chunk, and runs in the integration suite under `testing-fdr`. The writer queue, the record counters, the responder side, the wire, and the cryptography stay outside the model.
 
 ## FMEA reports
 

@@ -15,16 +15,93 @@ use crate::testing::fdr::explorer::{CacheKey, MemoizationCache, RefinementChecke
 use crate::testing::fdr::verdict::{Failure, Trace};
 use crate::testing::specs::csp::{Action, Event, Process, State};
 
-/// The result of a search for a single trace in a specification.
-///
-/// It distinguishes a definitive absence from a search cut short by a timeout
-/// or a resource limit, so a bounded search reports `Inconclusive` instead of a
-/// counterexample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TraceSearch {
-	Found,
-	Absent,
-	Inconclusive,
+/// What a check makes of one pair that the product search reaches.
+enum PairVerdict<V> {
+	/// The pair satisfies the relation, and the search goes on from it.
+	Continue,
+	/// The spec allows every behaviour past this pair.
+	Prune,
+	/// The pair breaks the relation, with what its witness holds beside the
+	/// trace.
+	Violated(V),
+}
+
+/// The traces of a product search, each as its last event and the trace before
+/// it, so the search holds one entry per step and no copy of a trace.
+#[derive(Default)]
+struct TraceArena {
+	/// The trace before and the last event of each trace after the empty one.
+	nodes: Vec<(TraceId, Event)>,
+}
+
+/// A trace of a [`TraceArena`]: the empty one, or the node at an index.
+#[derive(Clone, Copy, Default)]
+struct TraceId(Option<usize>);
+
+impl TraceArena {
+	/// The trace that `event` extends `before` to.
+	fn extend(&mut self, before: TraceId, event: Event) -> TraceId {
+		self.nodes.push((before, event));
+		TraceId(self.nodes.len().checked_sub(1))
+	}
+
+	/// The events of `trace`, first event first.
+	fn events(&self, trace: TraceId) -> Trace {
+		let node = |id: TraceId| id.0.and_then(|index| self.nodes.get(index));
+		let mut events: Trace = core::iter::successors(node(trace), |(before, _)| node(*before))
+			.map(|(_, event)| *event)
+			.collect();
+		events.reverse();
+		events
+	}
+}
+
+/// What the product search makes of an implementation event that the spec does
+/// not observe.
+#[derive(Clone, Copy)]
+enum Unmodelled {
+	/// The event hides, as the projection of the traces model does.
+	Hidden,
+	/// The spec cannot take the event, so no spec state follows it.
+	Refused,
+}
+
+/// A spec under normalization, which pairs a trace with every spec state that
+/// the trace can reach (Roscoe 2010, §16.1).
+struct Normalized<'s> {
+	spec: &'s Process,
+}
+
+impl Normalized<'_> {
+	/// Whether the spec observes `event`.
+	fn observes(&self, event: Event) -> bool {
+		self.spec.observable.contains(&event)
+	}
+
+	/// The spec states before the first event.
+	fn initial(&self) -> Vec<State> {
+		self.closed(vec![self.spec.initial])
+	}
+
+	/// The spec states after `event`, from the states `before` it. An event
+	/// that the spec does not observe reaches none.
+	fn after(&self, before: &[State], event: Event) -> Vec<State> {
+		if !self.observes(event) {
+			return Vec::new();
+		}
+
+		let stepped = before.iter().flat_map(|state| self.spec.step(*state, &event));
+		self.closed(stepped.collect())
+	}
+
+	/// `states` with every state that hidden steps reach from them, sorted and
+	/// without repeats, so one set has one form.
+	fn closed(&self, states: Vec<State>) -> Vec<State> {
+		let mut closed = self.spec.tau_closure(states);
+		closed.sort_unstable();
+		closed.dedup();
+		closed
+	}
 }
 
 /// The time budget of one search, measured from its start instant.
@@ -45,12 +122,19 @@ impl TimeoutChecker {
 }
 
 /// The default [`RefinementChecker`], which explores a [`Process`]
-/// breadth-first under the configured bounds.
+/// breadth-first.
+///
+/// - Each refinement check searches the product of the implementation and the normalized spec, so it
+///   decides the relation on finite processes with no depth bound.
+/// - A check reads the untimed processes: a timed transition is a step whatever the clocks read, as
+///   [`Process::step`] takes it.
+/// - Each computation of a set reads the traces up to its depth bound.
+/// - A check or a computation that meets its time budget or a resource limit answers as incomplete.
 pub struct DefaultRefinementChecker<'a, M>
 where
 	M: MemoizationCache,
 {
-	/// The search configuration, which sets the depth bound and the timeout.
+	/// The search configuration, which sets the timeout.
 	config: Arc<FdrConfig>,
 	/// The process under verification.
 	process: &'a Process,
@@ -91,10 +175,15 @@ where
 		<Self as RefinementChecker>::MAX_VISITED
 	}
 
+	/// Returns whether the queue or the visited set has reached its bound.
+	fn at_a_limit(queue_len: usize, visited_len: usize) -> bool {
+		queue_len >= Self::max_queue_size() || visited_len >= Self::max_visited()
+	}
+
 	/// Returns whether the queue, the visited set, or the trace set has reached
 	/// its bound.
 	fn check_limits(queue_len: usize, visited_len: usize, traces_count: usize) -> bool {
-		queue_len >= Self::max_queue_size() || visited_len >= Self::max_visited() || traces_count >= Self::max_traces()
+		Self::at_a_limit(queue_len, visited_len) || traces_count >= Self::max_traces()
 	}
 
 	/// Applies one step to a trace. A hidden step leaves the trace as it is,
@@ -137,8 +226,7 @@ where
 		queue.push_back((process.initial, Vec::new()));
 
 		while let Some((state, trace)) = queue.pop_front() {
-			let at_a_limit = queue.len() >= Self::max_queue_size() || visited.len() >= Self::max_visited();
-			if at_a_limit || timeout_checker.is_expired() {
+			if Self::at_a_limit(queue.len(), visited.len()) || timeout_checker.is_expired() {
 				complete = false;
 				break;
 			}
@@ -168,82 +256,67 @@ where
 		(data, complete)
 	}
 
-	/// Returns whether the specification failures hold a failure with the trace
-	/// `impl_trace` whose refusal set contains `impl_refusal` (impl_refusal ⊆
-	/// spec_refusal).
-	fn failure_exists_in_spec(
-		spec_failures: impl AsRef<[Failure]>,
-		impl_trace: &Trace,
-		impl_refusal: &HashSet<Event>,
-	) -> bool {
-		let spec_failures = spec_failures.as_ref();
-		for (spec_trace, spec_refusal) in spec_failures {
-			if spec_trace == impl_trace && impl_refusal.is_subset(spec_refusal) {
-				return true;
-			}
-		}
-		false
-	}
-
-	/// Searches for one trace in a spec, which costs less than a computation
-	/// of every trace of the spec.
+	/// Searches the product of `impl_process` with the normalized `spec`, and
+	/// asks `judge` about each pair of an implementation state with every spec
+	/// state that its trace can reach.
 	///
-	/// The search is a BFS over `(state, matched-prefix-length)` pairs:
-	///
-	/// - An observable action that matches the next target event advances the prefix.
-	/// - A hidden (τ) action advances the state and leaves the prefix as it is.
-	///
-	/// The shared visited set is the only bound on τ exploration. A timeout or
-	/// a resource limit yields `Inconclusive` instead of `Absent`, because a
-	/// bounded search that runs out of budget is not a counterexample.
-	fn trace_exists_in_spec(
-		spec: &Process,
-		target_trace: &Trace,
-		max_depth: usize,
-		max_queue_size: usize,
-		max_visited: usize,
-		timeout_checker: &TimeoutChecker,
-	) -> TraceSearch {
-		if target_trace.len() > max_depth {
-			return TraceSearch::Absent;
-		}
-
+	/// - The search visits each pair once, so it ends on finite processes whatever their trace lengths.
+	/// - A hidden step goes to the front of the queue, so the search finds each pair by a shortest trace.
+	/// - A violation comes with that trace, and the search holds when it reaches every pair.
+	/// - A timeout or the visited limit leaves it inconclusive. The queue holds at most the steps of the
+	///   visited pairs.
+	fn search_product<V>(
+		&self,
+		spec: &Normalized<'_>,
+		impl_process: &Process,
+		unmodelled: Unmodelled,
+		mut judge: impl FnMut(State, &[State]) -> PairVerdict<V>,
+	) -> RefinementOutcome<(Trace, V)> {
+		let timeout_checker = TimeoutChecker::new(self.config.timeout_ms);
+		let mut traces = TraceArena::default();
 		let mut queue = VecDeque::new();
 		let mut visited = HashSet::new();
-		queue.push_back((spec.initial, 0usize));
 
-		while let Some((state, trace_idx)) = queue.pop_front() {
-			if timeout_checker.is_expired() {
-				return TraceSearch::Inconclusive;
-			}
+		queue.push_back((impl_process.initial, spec.initial(), TraceId::default()));
 
-			if queue.len() >= max_queue_size || visited.len() >= max_visited {
-				return TraceSearch::Inconclusive;
-			}
-
-			if !visited.insert((state, trace_idx)) {
+		while let Some((state, allowed, trace)) = queue.pop_front() {
+			if !visited.insert((state, allowed.clone())) {
 				continue;
 			}
-
-			if trace_idx >= target_trace.len() {
-				return TraceSearch::Found;
+			if visited.len() >= Self::max_visited() || timeout_checker.is_expired() {
+				return RefinementOutcome::Inconclusive;
 			}
 
-			let next_event = &target_trace[trace_idx];
-			for action in spec.enabled(state) {
-				if action.is_hidden() {
-					for next_state in spec.step(state, &action.event) {
-						queue.push_back((next_state, trace_idx));
+			match judge(state, &allowed) {
+				PairVerdict::Continue => {}
+				PairVerdict::Prune => continue,
+				PairVerdict::Violated(witness) => return RefinementOutcome::Violated((traces.events(trace), witness)),
+			}
+
+			for action in impl_process.enabled(state) {
+				let unobserved = matches!(unmodelled, Unmodelled::Hidden) && !spec.observes(action.event);
+				let hidden = action.is_hidden() || unobserved;
+				let next_allowed = match hidden {
+					true => allowed.clone(),
+					false => spec.after(&allowed, action.event),
+				};
+				for next_state in impl_process.step(state, &action.event) {
+					if visited.contains(&(next_state, next_allowed.clone())) {
+						continue;
 					}
-				} else if &action.event == next_event {
-					for next_state in spec.step(state, &action.event) {
-						queue.push_back((next_state, trace_idx + 1));
+
+					match hidden {
+						true => queue.push_front((next_state, next_allowed.clone(), trace)),
+						false => {
+							let next_trace = traces.extend(trace, action.event);
+							queue.push_back((next_state, next_allowed.clone(), next_trace));
+						}
 					}
 				}
 			}
 		}
 
-		TraceSearch::Absent
+		RefinementOutcome::Holds { complete: true }
 	}
 }
 
@@ -254,105 +327,74 @@ where
 	/// Checks trace refinement, where spec ⊑ impl means traces(impl) ⊆
 	/// traces(spec).
 	///
-	/// The check reads every impl trace, because a check of the longest trace
-	/// alone misses the forbidden events on the sibling branches of an impl
-	/// that branches.
+	/// - An event outside the observable alphabet of the spec hides, as [`Process::project`] explains.
+	/// - The witness is a shortest projected trace that the spec cannot perform.
 	///
 	/// Reference: Roscoe (1998, 2010)
 	fn check_trace_refinement(&mut self, spec: &Process, impl_process: &Process) -> RefinementOutcome<Trace> {
-		let (impl_traces, impl_complete) = self.compute_traces(impl_process, self.config.max_depth);
-
-		// The check projects each trace onto the observable alphabet of the
-		// spec before the comparison, as `Process::project` explains.
-		let projected: HashSet<Trace> = impl_traces.iter().map(|trace| spec.project(trace)).collect();
-
-		// Sorted iteration keeps the reported witness deterministic, whatever
-		// the order of the HashSet.
-		let mut ordered: Vec<&Trace> = projected.iter().collect();
-		ordered.sort_unstable();
-
-		// One time budget covers the whole membership scan so a large
-		// trace set cannot multiply the configured timeout.
-		let timeout_checker = TimeoutChecker::new(self.config.timeout_ms);
-		let max_queue = Self::max_queue_size();
-		let max_visited = Self::max_visited();
-
-		let mut inconclusive = false;
-		for trace in ordered {
-			match Self::trace_exists_in_spec(
-				spec,
-				trace,
-				self.config.max_depth,
-				max_queue,
-				max_visited,
-				&timeout_checker,
-			) {
-				TraceSearch::Found => {}
-				TraceSearch::Absent => return RefinementOutcome::Violated(trace.clone()),
-				TraceSearch::Inconclusive => inconclusive = true,
+		let normalized = Normalized { spec };
+		let outcome = self.search_product(&normalized, impl_process, Unmodelled::Hidden, |_, allowed| {
+			match allowed.is_empty() {
+				true => PairVerdict::Violated(()),
+				false => PairVerdict::Continue,
 			}
-		}
+		});
 
-		if inconclusive {
-			return RefinementOutcome::Inconclusive;
-		}
-
-		RefinementOutcome::Holds { complete: impl_complete }
+		outcome.map(|(trace, ())| trace)
 	}
 
 	/// Checks failures refinement, where spec ⊑ impl means failures(impl) ⊆
-	/// failures(spec).
+	/// failures(spec), in the stable failures model.
 	///
-	/// For each impl failure (trace, impl_refusal), the spec must hold a
-	/// failure (trace, spec_refusal) where impl_refusal ⊆ spec_refusal.
+	/// - Each trace of the implementation is a trace of the spec, so a trace that the spec lacks is a
+	///   violation with an empty refusal set.
+	/// - For each impl failure (trace, refusal), a spec state after that trace refuses that set. Both
+	///   refusals are over the observable events of both processes.
 	///
 	/// Reference: Roscoe (1998, 2010)
 	fn check_failures_refinement(&mut self, spec: &Process, impl_process: &Process) -> RefinementOutcome<Failure> {
-		let (spec_failures, spec_complete) = self.compute_failures(spec, self.config.max_depth);
-		let (impl_failures, impl_complete) = self.compute_failures(impl_process, self.config.max_depth);
-		for (impl_trace, impl_refusal) in &impl_failures {
-			if !<DefaultRefinementChecker<'a, M>>::failure_exists_in_spec(&spec_failures, impl_trace, impl_refusal) {
-				// A missing entry in a truncated spec set is not a proven
-				// violation: it may live in the unexplored remainder.
-				if !spec_complete {
-					return RefinementOutcome::Inconclusive;
-				}
-
-				return RefinementOutcome::Violated((impl_trace.clone(), impl_refusal.clone()));
+		let normalized = Normalized { spec };
+		let alphabet: HashSet<Event> = spec.observable.union(&impl_process.observable).copied().collect();
+		self.search_product(&normalized, impl_process, Unmodelled::Refused, |state, allowed| {
+			if allowed.is_empty() {
+				return PairVerdict::Violated(HashSet::new());
 			}
-		}
 
-		RefinementOutcome::Holds { complete: spec_complete && impl_complete }
+			let Some(refused) = impl_process.failure_refusals_over(state, &alphabet) else {
+				return PairVerdict::Continue;
+			};
+
+			let mut spec_refusals = allowed.iter().filter_map(|state| spec.failure_refusals_over(*state, &alphabet));
+			match spec_refusals.any(|spec_refusal| refused.is_subset(&spec_refusal)) {
+				true => PairVerdict::Continue,
+				false => PairVerdict::Violated(refused),
+			}
+		})
 	}
 
 	/// Checks divergence refinement, where spec ⊑ impl means
 	/// divergences(impl) ⊆ divergences(spec).
 	///
 	/// A divergence after a trace makes each extension of that trace a
-	/// divergence (axiom D1), so the spec covers an impl divergence when it
-	/// diverges after a prefix of it, the whole trace included.
+	/// divergence (axiom D1), so the search stops where the spec can diverge.
 	///
 	/// Reference: Roscoe (1998, 2010)
 	fn check_divergence_refinement(&mut self, spec: &Process, impl_process: &Process) -> RefinementOutcome<Trace> {
-		let (spec_divergences, spec_complete) = self.compute_divergences(spec, self.config.max_depth);
-		let (impl_divergences, impl_complete) = self.compute_divergences(impl_process, self.config.max_depth);
-
-		let mut ordered: Vec<&Trace> = impl_divergences.iter().collect();
-		ordered.sort_unstable();
-
-		for impl_div in ordered {
-			let mut prefixes = (0..=impl_div.len()).filter_map(|end| impl_div.get(..end));
-			let covered = prefixes.any(|prefix| spec_divergences.contains(prefix));
-			if !covered {
-				if !spec_complete {
-					return RefinementOutcome::Inconclusive;
-				}
-
-				return RefinementOutcome::Violated(impl_div.clone());
+		let normalized = Normalized { spec };
+		let spec_divergent = spec.divergent_states();
+		let impl_divergent = impl_process.divergent_states();
+		let outcome = self.search_product(&normalized, impl_process, Unmodelled::Refused, |state, allowed| {
+			if allowed.iter().any(|state| spec_divergent.contains(*state)) {
+				return PairVerdict::Prune;
 			}
-		}
 
-		RefinementOutcome::Holds { complete: spec_complete && impl_complete }
+			match impl_divergent.contains(state) {
+				true => PairVerdict::Violated(()),
+				false => PairVerdict::Continue,
+			}
+		});
+
+		outcome.map(|(trace, ())| trace)
 	}
 
 	fn compute_traces(&mut self, process: &Process, max_depth: usize) -> (HashSet<Trace>, bool) {
@@ -480,7 +522,7 @@ mod tests {
 	use crate::testing::fdr::verdict::{Failure, Trace};
 	use crate::testing::fdr::{DefaultCache, FdrConfig, RefinementChecker, RefinementOutcome};
 	use crate::testing::fixtures::TestProcess;
-	use crate::testing::specs::csp::{Event, Process, State};
+	use crate::testing::specs::csp::{intern, Event, Process, State};
 
 	/// A fixture that builds the process of a row.
 	type Fixture = fn() -> Process;
@@ -507,11 +549,6 @@ mod tests {
 			..TestProcess::of("SpinningAfterAB", "S0")
 		}
 		.build()
-	}
-
-	/// A process that takes `a`, then stops at the accepting `S1`.
-	fn stopping_after_a() -> Process {
-		TestProcess::chain("StoppingAfterA", &["S0", "S1"], &["a"])
 	}
 
 	/// A process that takes `a`, then the hidden `t` to the accepting `S2`.
@@ -703,17 +740,6 @@ mod tests {
 		assert_eq!(traces, HashSet::from([vec![], vec![Event("a")]]));
 	}
 
-	/// Divergence refinement refutes a subject that diverges at the depth
-	/// bound where the spec stops.
-	#[test]
-	fn divergence_refinement_refutes_a_divergence_at_the_depth_bound() {
-		let (spec, subject) = (stopping_after_a(), TestProcess::spinning_after_a());
-		let mut checker = checker_under(&spec, FdrConfig { max_depth: 1, ..Default::default() });
-
-		let outcome = checker.check_divergence_refinement(&spec, &subject);
-		assert_eq!(outcome, RefinementOutcome::Violated(vec![Event("a")]));
-	}
-
 	/// The cache keeps the incompleteness of a divergence search that ran out
 	/// of time, so its second answer claims no completeness either.
 	#[test]
@@ -744,7 +770,7 @@ mod tests {
 		assert!(traces.contains(&vec![Event("e")]));
 	}
 
-	/// The search of a spec matches the observable action of an event in both
+	/// The product search matches the observable action of an event in both
 	/// alphabets, so the process refines itself.
 	#[test]
 	fn the_spec_search_matches_the_observable_action_of_an_event_in_both_alphabets() {
@@ -765,6 +791,210 @@ mod tests {
 		let outcome = checker.check_failures_refinement(&spec, &subject);
 		let refused_at_idle = (vec![], HashSet::from([Event("a"), Event("b")]));
 		assert_eq!(outcome, RefinementOutcome::Violated(refused_at_idle));
+	}
+
+	/// A process over `a` and `b` that performs `a` without end and never
+	/// stops.
+	fn endless_a() -> Process {
+		TestProcess {
+			observable: &["a", "b"],
+			transitions: &[("S0", "a", "S0")],
+			..TestProcess::of("EndlessA", "S0")
+		}
+		.build()
+	}
+
+	/// A process that performs `a` three times and then `b`.
+	fn b_after_three_a() -> Process {
+		TestProcess::chain("BAfterThreeA", &["S0", "S1", "S2", "S3", "S4"], &["a", "a", "a", "b"])
+	}
+
+	/// A process that performs `a` three times and then stops, short of
+	/// termination.
+	fn stuck_after_three_a() -> Process {
+		TestProcess {
+			observable: &["a", "b"],
+			transitions: &[("S0", "a", "S1"), ("S1", "a", "S2"), ("S2", "a", "S3")],
+			..TestProcess::of("StuckAfterThreeA", "S0")
+		}
+		.build()
+	}
+
+	/// A process that performs `a` three times and then spins on the hidden
+	/// `t`.
+	fn spinning_after_three_a() -> Process {
+		TestProcess {
+			observable: &["a", "b"],
+			hidden: &["t"],
+			transitions: &[("S0", "a", "S1"), ("S1", "a", "S2"), ("S2", "a", "S3"), ("S3", "t", "S3")],
+			..TestProcess::of("SpinningAfterThreeA", "S0")
+		}
+		.build()
+	}
+
+	/// The configuration whose depth bound stops one event deep.
+	fn one_event_deep() -> FdrConfig {
+		FdrConfig { max_depth: 1, ..Default::default() }
+	}
+
+	/// Each refinement check decides past the depth bound, because it reads the
+	/// product of the processes and not their sets of traces.
+	#[test]
+	fn each_refinement_check_refutes_past_the_depth_bound() {
+		let spec = endless_a();
+		let (forbidden, stuck, spinning) = (b_after_three_a(), stuck_after_three_a(), spinning_after_three_a());
+		let mut checker = checker_under(&spec, one_event_deep());
+
+		let traces = checker.check_trace_refinement(&spec, &forbidden);
+		let failures = checker.check_failures_refinement(&spec, &stuck);
+		let divergences = checker.check_divergence_refinement(&spec, &spinning);
+
+		let three_a = vec![Event("a"); 3];
+		let then_b: Trace = three_a.iter().copied().chain([Event("b")]).collect();
+		let every_event = HashSet::from([Event("a"), Event("b")]);
+		assert_eq!(traces, RefinementOutcome::Violated(then_b));
+		assert_eq!(failures, RefinementOutcome::Violated((three_a.clone(), every_event)));
+		assert_eq!(divergences, RefinementOutcome::Violated(three_a));
+	}
+
+	/// A process whose traces pass the visited limit refines itself, because
+	/// the product of one state and one spec set is one pair.
+	#[test]
+	fn a_loop_refines_itself_whatever_the_length_of_its_traces() {
+		let process = looping_on_a_and_b();
+		let mut checker = checker_of(&process);
+
+		let outcome = checker.check_trace_refinement(&process, &process);
+		assert_eq!(outcome, RefinementOutcome::Holds { complete: true });
+	}
+
+	/// A chain of `a` longer than the visited limit of a search.
+	fn long_chain() -> Process {
+		let length = <DefaultRefinementChecker<'static, DefaultCache> as RefinementChecker>::MAX_VISITED + 1;
+		let name = |index: usize| State(intern(format!("chain{index}")));
+		let mut builder = Process::builder("LongChain")
+			.initial_state(name(0))
+			.add_observable(Event("a"))
+			.add_terminal(name(length));
+		for index in 0..length {
+			builder = builder.add_transition(name(index), Event("a"), name(index + 1));
+		}
+
+		builder.build().expect("a chain with an initial state builds")
+	}
+
+	// A check that its time budget or its visited limit cuts decides nothing.
+	crate::tb_cases! {
+		fn a_cut_check_is_inconclusive((process, config): (Fixture, FdrConfig)) {
+			let process = process();
+			let mut checker = checker_under(&process, config);
+
+			let outcome = checker.check_trace_refinement(&process, &process);
+			assert_eq!(outcome, RefinementOutcome::Inconclusive);
+		}
+
+		cases {
+			past_its_timeout => (TestProcess::accepting, FdrConfig { timeout_ms: 0, ..Default::default() }),
+			past_the_visited_limit => (long_chain, FdrConfig { timeout_ms: u64::MAX, ..Default::default() }),
+		}
+	}
+
+	/// A spec whose hidden `t` and `u` choose between a state that offers `a`
+	/// and a state that offers `b`.
+	fn hidden_choice_of_a_or_b() -> Process {
+		TestProcess {
+			observable: &["a", "b"],
+			hidden: &["t", "u"],
+			transitions: &[("S0", "t", "A"), ("S0", "u", "B"), ("A", "a", "End"), ("B", "b", "End")],
+			terminal: &["End"],
+			..TestProcess::of("HiddenChoice", "S0")
+		}
+		.build()
+	}
+
+	/// The check reads the spec as every state that a trace can reach: `b`
+	/// lies behind a hidden step, and the refusal of `a` there is one of two
+	/// that the spec allows.
+	#[test]
+	fn a_check_reads_every_spec_state_that_a_trace_reaches() {
+		let (spec, subject) = (hidden_choice_of_a_or_b(), once("b"));
+		let mut checker = checker_of(&subject);
+
+		let traces = checker.check_trace_refinement(&spec, &subject);
+		let failures = checker.check_failures_refinement(&spec, &subject);
+
+		assert_eq!(traces, RefinementOutcome::Holds { complete: true });
+		assert_eq!(failures, RefinementOutcome::Holds { complete: true });
+	}
+
+	/// A spec over `a` and `b` that offers both, against a subject over `a`
+	/// alone, which refuses `b` though it never declares it.
+	#[test]
+	fn failures_refinement_reads_one_alphabet_for_both_processes() {
+		let spec = TestProcess {
+			observable: &["a", "b"],
+			transitions: &[("S0", "a", "S1"), ("S0", "b", "S1")],
+			terminal: &["S1"],
+			..TestProcess::of("OffersBoth", "S0")
+		}
+		.build();
+
+		let subject = TestProcess::chain("OffersA", &["S0", "S1"], &["a"]);
+		let mut checker = checker_of(&subject);
+
+		let outcome = checker.check_failures_refinement(&spec, &subject);
+		assert!(
+			matches!(outcome, RefinementOutcome::Violated((trace, refused)) if trace.is_empty() && refused.contains(&Event("b")))
+		);
+	}
+
+	/// A subject over `a` and `x` that never performs `x` refines a spec over
+	/// `a` alone, because both refusals read `x`.
+	#[test]
+	fn failures_refinement_reads_the_events_of_the_subject_on_both_sides() {
+		let spec = TestProcess::chain("OffersA", &["S0", "S1"], &["a"]);
+		let subject = TestProcess {
+			observable: &["a", "x"],
+			transitions: &[("S0", "a", "S1")],
+			terminal: &["S1"],
+			..TestProcess::of("DeclaresX", "S0")
+		}
+		.build();
+
+		let mut checker = checker_of(&subject);
+		let outcome = checker.check_failures_refinement(&spec, &subject);
+		assert_eq!(outcome, RefinementOutcome::Holds { complete: true });
+	}
+
+	/// A process that steps to each of its states from each of its states
+	/// queues more entries than the queue limit, and visits fewer pairs than
+	/// the visited limit, so a check decides it.
+	#[test]
+	fn a_dense_process_within_the_visited_limit_is_decided() {
+		let name = |index: usize| State(intern(format!("dense{index}")));
+		let mut builder = Process::builder("Dense").initial_state(name(0)).add_observable(Event("a"));
+		for from in 0..256 {
+			for to in 0..256 {
+				builder = builder.add_transition(name(from), Event("a"), name(to));
+			}
+		}
+
+		let process = builder.build().expect("a dense process builds");
+		let mut checker = checker_of(&process);
+
+		let outcome = checker.check_trace_refinement(&endless_a(), &process);
+		assert_eq!(outcome, RefinementOutcome::Holds { complete: true });
+	}
+
+	/// A subject that leaves the traces of the spec and only spins after it
+	/// still fails failures refinement.
+	#[test]
+	fn failures_refinement_refutes_a_trace_that_the_spec_lacks() {
+		let (spec, subject) = (stopped(), TestProcess::spinning_after_a());
+		let mut checker = checker_of(&subject);
+
+		let outcome = checker.check_failures_refinement(&spec, &subject);
+		assert_eq!(outcome, RefinementOutcome::Violated((vec![Event("a")], HashSet::new())));
 	}
 
 	/// Failures refinement holds for a refusal that the spec allows.

@@ -288,7 +288,8 @@ const _: () = assert!(DEFAULT_REKEY_RECORD_LIMIT > DEFAULT_REKEY_MIN_SPEND_RECOR
 /// finish before the hard floor parks data.
 ///
 /// - If the exchange finishes in time, data resumes under the next epoch.
-/// - Otherwise data parks until the install completes, or the renewal deadline triggers the GoAway drain.
+/// - Past the floor, new streams park until the renewal ends, and data parks until the response arrives.
+/// - The renewal deadline triggers the GoAway drain.
 pub const DEFAULT_REKEY_RENEWAL_ALLOWANCE: u64 = 64;
 
 /// Minimum records a server must have received since the last epoch

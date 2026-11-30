@@ -27,38 +27,15 @@ use crate::common::result::TestResult;
 pub(crate) const POINTA: Urn<'static> = tightbeam::urn!("test", "event:tennis/pointa");
 pub(crate) const POINTB: Urn<'static> = tightbeam::urn!("test", "event:tennis/pointb");
 
-/// The bound of a failures check, which reaches Deuce and the advantage after
-/// it. The check compares each failure of the subject with the failures of
-/// the spec, so a longer bound adds work and reaches no new state.
-const GAME_DEPTH: usize = 8;
-
 /// The builder of a scorer model.
 type Scorer = fn() -> Result<Process, ProcessBuildError>;
 
-fn build_fdr_config(
-	specs: impl IntoIterator<Item = Process>,
-	seeds: u32,
-	max_depth: usize,
-	max_internal_run: usize,
-	timeout_ms: u64,
-) -> FdrConfig {
-	let specs: Vec<Process> = specs.into_iter().collect();
-	FdrConfig {
-		seeds,
-		max_depth,
-		max_internal_run,
-		timeout_ms,
-		specs,
-		fail_fast: true,
-		..Default::default()
-	}
-}
-
 /// The configuration that grades `spec`, refines the run against
-/// [`TennisScorer`] under the bounds that every tennis scenario takes, and
-/// expects `expect`.
+/// [`TennisScorer`], and expects `expect`.
 fn tennis_config(spec: &'static BuiltAssertSpec, expect: Expect) -> Result<ScenarioConfig, Box<dyn Error>> {
-	let fdr = build_fdr_config(vec![TennisScorer::process()?], 4, 16, 8, 500);
+	let specs = vec![TennisScorer::process()?];
+	let fdr = FdrConfig { specs, timeout_ms: 500, ..Default::default() };
+
 	let builder = ScenarioConfig::builder().with_spec(spec).with_fdr(fdr);
 	Ok(builder.with_expect(expect).build()?)
 }
@@ -291,7 +268,7 @@ tb_cases! {
 	) -> TestResult {
 		let subject = scorer()?;
 		let specs = vec![TennisScorer::process()?];
-		let config = FdrConfig { specs, max_depth: GAME_DEPTH, ..FdrConfig::default() };
+		let config = FdrConfig { specs, ..FdrConfig::default() };
 		let mut explorer = DefaultFdrExplorer::with_defaults(&subject, config);
 
 		let verdict = explorer.explore()?;

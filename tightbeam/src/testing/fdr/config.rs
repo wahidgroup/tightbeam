@@ -466,8 +466,8 @@ pub struct FdrConfig {
 	/// The number of exploration seeds, each of which runs another schedule.
 	pub seeds: u32,
 
-	/// The longest trace, in observable events, that exploration and the
-	/// refinement checks follow before they cut it off.
+	/// The longest trace, in observable events, that a walk follows before it
+	/// cuts the trace off. The refinement checks read no depth bound.
 	///
 	/// A walk keeps each target of a nondeterministic event and stops at a
 	/// budget of states, so a process with such a cycle can spend that budget
@@ -479,11 +479,9 @@ pub struct FdrConfig {
 	/// hidden events.
 	pub max_internal_run: usize,
 
-	/// The time budget, in milliseconds, of each search that the refinement
-	/// checker runs: the trace, failure, and divergence searches of a process,
-	/// and the search of a spec for the traces of the implementation. A search
-	/// that spends it stops with an incomplete answer, and a check it cuts
-	/// short decides [`Decision::Unknown`].
+	/// The time budget, in milliseconds, of each refinement check and of each
+	/// set computation of the checker. A check that spends it decides
+	/// [`Decision::Unknown`], and a computation answers as incomplete.
 	///
 	/// [`Decision::Unknown`]: crate::testing::fdr::Decision::Unknown
 	pub timeout_ms: u64,

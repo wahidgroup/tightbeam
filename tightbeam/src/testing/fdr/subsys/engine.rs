@@ -447,6 +447,15 @@ where
 			}
 		}
 
+		// The seeds sample the choices of the subject, so a search of every
+		// reached state decides each freedom that they left unrefuted, on any
+		// exploration engine.
+		if self.asserts_freedom() {
+			if let Some(reached) = subject.reached_freedom() {
+				self.verdict.decide_reached(reached);
+			}
+		}
+
 		self.check_determinism();
 
 		#[cfg(feature = "testing-fmea")]
@@ -602,9 +611,9 @@ where
 	/// What one refinement model decided across every spec.
 	///
 	/// A check that ran out of budget decides [`Decision::Unknown`], because it
-	/// holds neither a counterexample nor a finished search. A truncated
-	/// enumeration decides the same way, because refinement quantifies over
-	/// every trace of the subject.
+	/// holds neither a counterexample nor a finished search. A checker that
+	/// holds within its bounds alone decides the same way, because refinement
+	/// quantifies over every trace of the subject.
 	fn check_refinement_for_specs<W, F, G>(
 		&mut self,
 		specs: impl AsRef<[Process]>,
@@ -915,13 +924,13 @@ mod tests {
 			.expect("a timed process with an initial state builds")
 	}
 
-	/// A refinement check projects away an event that no spec models, so the
-	/// event is coverage and not a counterexample.
+	/// A trace refinement projects away an event that no spec models, so the
+	/// event is coverage there, and failures refinement refutes it.
 	#[test]
 	fn refinement_reports_what_the_projection_discarded() {
 		let verdict = wider_subject().verdict_under(FdrConfig::refining(narrow_spec()));
-		let reported = (verdict.unmodelled_events, verdict.trace_refines);
-		assert_eq!(reported, (vec![Event("audit")], Decision::Holds));
+		let reported = (verdict.unmodelled_events, verdict.trace_refines, verdict.failures_refines);
+		assert_eq!(reported, (vec![Event("audit")], Decision::Holds, Decision::Refuted));
 	}
 
 	// An exploration decides deadlock freedom over each state it reaches,
@@ -945,23 +954,54 @@ mod tests {
 	}
 
 	// A walk of a cycle that doubles its branches stops at its budget of
-	// states under a deep bound, so the run leaves each freedom open and
-	// counts no seed as completed.
+	// states under a deep bound and counts no seed as completed, while the
+	// search of every reached state decides each freedom.
 	crate::tb_cases! {
-		fn a_walk_decides_freedom_within_its_budget((max_depth, decided, completed): (usize, Decision, u32)) {
+		fn freedom_holds_past_a_spent_walk_budget((max_depth, completed): (usize, u32)) {
 			let config = FdrConfig { max_depth, ..FdrConfig::default() };
 
 			let verdict = doubling_cycle().verdict_under(config);
 			let freedom = (verdict.deadlock_free, verdict.divergence_free);
-			assert_eq!((freedom, verdict.seeds_completed), ((decided, decided), completed));
+			assert_eq!((freedom, verdict.seeds_completed), ((Decision::Holds, Decision::Holds), completed));
 		}
 
 		cases {
 			/// Six steps stay within the budget of each of the 64 walks.
-			a_shallow_bound => (6, Decision::Holds, 64),
+			a_shallow_bound => (6, 64),
 			/// The default bound spends the budget of each walk.
-			the_default_bound => (128, Decision::Unknown, 0),
+			the_default_bound => (128, 0),
 		}
+	}
+
+	/// With no seed, the search of every reached state alone decides each
+	/// freedom, and its witness names no seed.
+	#[test]
+	fn the_search_of_every_reached_state_decides_with_no_seed() {
+		let config = FdrConfig { seeds: 0, ..FdrConfig::default() };
+		let stuck = stuck_after_b().verdict_under(config.clone());
+		let spinning = TestProcess::spinning().verdict_under(config);
+
+		let deadlock = (stuck.deadlock_free, stuck.deadlock_witness, stuck.divergence_free);
+		assert!(matches!(deadlock, (Decision::Refuted, Some((None, _, _)), Decision::Holds)));
+
+		let divergence = (spinning.divergence_free, spinning.divergence_witness);
+		assert_eq!(divergence, (Decision::Refuted, Some((None, vec![Event("t"), Event("u")]))));
+	}
+
+	/// A witness that a seed found stays, with its seed, after the search of
+	/// every reached state.
+	#[test]
+	fn a_seed_witness_outlives_the_search() {
+		let verdict = stuck_after_b().verdict_under(FdrConfig::default());
+		assert!(matches!(verdict.deadlock_witness, Some((Some(_), _, _))));
+	}
+
+	/// A divergence witness that a seed found stays, with its seed, after the
+	/// search of every reached state.
+	#[test]
+	fn a_seed_divergence_witness_outlives_the_search() {
+		let verdict = TestProcess::spinning().verdict_under(FdrConfig::default());
+		assert!(matches!(verdict.divergence_witness, Some((Some(_), _))));
 	}
 
 	// An exploration decides divergence freedom over each hidden cycle it

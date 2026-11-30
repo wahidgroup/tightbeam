@@ -38,4 +38,7 @@ mod rekey;
 #[cfg(feature = "transport-multiplex")]
 mod streaming;
 
+#[cfg(all(feature = "transport-multiplex", feature = "testing-fdr", mux_rekey))]
+mod model;
+
 mod wire;

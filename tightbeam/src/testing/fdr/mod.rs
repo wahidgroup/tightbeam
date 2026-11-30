@@ -1,6 +1,7 @@
 //! Layer 3: Failures-Divergences Refinement checking
 //!
-//! This module provides bounded refinement checking following CSP theory.
+//! This module provides refinement checking and exploration following CSP
+//! theory.
 //! [`FdrVerdict`] reports the outcome, and the explorer that fills it is
 //! behind `testing-fdr`.
 

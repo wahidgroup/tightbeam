@@ -49,7 +49,10 @@ fn wake_all(wakers: &mut Vec<Waker>) {
 
 /// Registers the waker of `cx`. The clone only raises a reference count.
 pub fn park_waker(waiters: &mut Vec<Waker>, cx: &Context<'_>) {
-	waiters.push(cx.waker().clone());
+	let waker = cx.waker();
+	if !waiters.iter().any(|parked| parked.will_wake(waker)) {
+		waiters.push(waker.clone());
+	}
 }
 
 /// The identity of a locally-initiated stream, whose ID the atomic open
@@ -91,10 +94,9 @@ impl OpenSlot {
 
 /// A cap slot held for a stream until it sends its Open record.
 ///
-/// [`MuxShared::poll_open_enqueue`] assigns the stream ID in the critical
-/// section that enqueues the Open, so Opens reach the peer in strictly
-/// increasing ID order ([RFC 9113 § 5.1.1][rfc9113-5.1.1]), however the
-/// initiations interleave. The pending table holds the stream from its
+/// [`Self::poll_open`] assigns the stream ID in the critical section that
+/// enqueues the Open, so Opens reach the peer in strictly increasing ID order
+/// ([RFC 9113 § 5.1.1][rfc9113-5.1.1]), however the initiations interleave. The pending table holds the stream from its
 /// reservation on.
 ///
 /// # Drop
@@ -155,7 +157,7 @@ impl Drop for StreamReservation {
 	}
 }
 
-/// One stream's Open record, handed to [`MuxShared::poll_open_enqueue`].
+/// One stream's Open record, handed to [`StreamReservation::poll_open`].
 pub struct OpenRequest<'a> {
 	/// Whether the Open carries a unary, streaming, or duplex request.
 	pub kind: MuxStreamKind,
@@ -220,6 +222,18 @@ pub enum RekeyPhase {
 	AwaitingDone,
 }
 
+/// What the passing of a renewal deadline finds.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+	/// The renewal concluded before its deadline, so the connection stays.
+	Concluded,
+	/// The renewal was in flight, so the shutdown began and the renewal was
+	/// abandoned. It holds the last peer stream ID of the GoAway to write, or
+	/// `None` when a GoAway went out before.
+	Expired { last_peer: Option<u32> },
+}
+
 /// What moves a client-side renewal to its next phase.
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +250,7 @@ enum RekeyEvent {
 
 impl RekeyPhase {
 	/// Whether a renewal is in flight, from its request to its `RekeyDone`.
-	pub(crate) fn in_flight(self) -> bool {
+	pub fn in_flight(self) -> bool {
 		self != Self::Idle
 	}
 
@@ -342,7 +356,8 @@ struct MuxState {
 	/// leaves `Idle`.
 	rekey: RekeyPhase,
 	/// `true` while a renewal is in flight with send records down to the
-	/// drain headroom, so data chunks park until the fresh cipher installs.
+	/// drain headroom. New streams park until the renewal ends, and data
+	/// chunks park until the response arrives.
 	rekey_hard_floor: bool,
 	/// Whether this endpoint opens renewals: rekey materials are attached in
 	/// a role that opens them. [`MuxShared::mark_rekey_attached`] derives it
@@ -756,9 +771,11 @@ impl MuxShared {
 	///
 	/// # Rekey floor
 	///
-	/// Chunks also park on the rekey hard floor, because send records at the
-	/// drain headroom with a renewal in flight are reserved for control and the
-	/// exchange legs.
+	/// Chunks also park on the rekey hard floor while the renewal awaits its
+	/// response, because send records at the drain headroom are reserved for
+	/// control and the exchange legs. From the response on, each owed chunk
+	/// passes the floor, because the `RekeyAck` waits for every one of them.
+	/// The writer parks the floor only while the records left carry them.
 	///
 	/// # Errors
 	///
@@ -774,7 +791,7 @@ impl MuxShared {
 		cx: &mut Context<'_>,
 	) -> Poll<TransportResult<()>> {
 		let mut state = self.lock();
-		if state.rekey_hard_floor {
+		if state.rekey_hard_floor && !state.rekey.holds_ack() {
 			park_waker(&mut state.rekey_wakers, cx);
 			return Poll::Pending;
 		}
@@ -1004,13 +1021,13 @@ impl MuxShared {
 		Self::advance_rekey(&mut state, RekeyEvent::Request).then_some(request)
 	}
 
-	/// Whether owed c2s chunks have quiesced: the registered and flushed counts
-	/// agree. Otherwise it parks `cx` on the rekey waker set, so the caller
-	/// re-polls when the last owed chunk flushes.
+	/// Whether a held `RekeyAck` may be written: the renewal holds it, and
+	/// every owed c2s chunk enqueued. Otherwise it parks `cx` on the rekey
+	/// waker set, so the caller re-polls when the last owed chunk flushes.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	pub fn poll_chunks_quiesced(&self, cx: &Context<'_>) -> bool {
+	pub fn poll_ack_due(&self, cx: &Context<'_>) -> bool {
 		let mut state = self.lock();
-		if state.unsent_chunks == 0 {
+		if state.rekey.holds_ack() && state.unsent_chunks == 0 {
 			return true;
 		}
 
@@ -1032,9 +1049,10 @@ impl MuxShared {
 			return false;
 		}
 
-		// Owed chunks may already be quiescent, so give the writer its wake
-		// here, ahead of the next ledger transition.
-		Self::wake_on_quiesce(&mut state);
+		// The response releases the chunks parked on the hard floor, and owed
+		// chunks may already be quiescent for the writer, so every parked task
+		// wakes.
+		state.wake_rekey_waiters();
 		true
 	}
 
@@ -1095,9 +1113,10 @@ impl MuxShared {
 		state.wake_rekey_waiters();
 	}
 
-	/// Parks data chunks, because send records are down to the drain headroom
-	/// while a renewal is in flight, and what remains is reserved for control
-	/// and the exchange legs.
+	/// Parks new streams and data chunks, because send records are down to the
+	/// drain headroom while a renewal is in flight. The response releases the
+	/// owed chunks, and what else remains is reserved for control and the
+	/// exchange legs.
 	///
 	/// # Phase check
 	///
@@ -1565,7 +1584,11 @@ impl MuxShared {
 	/// It returns the `last_stream_id` to advertise, or `None` when shutdown
 	/// already began.
 	pub fn begin_shutdown(&self) -> Option<u32> {
-		let mut state = self.lock();
+		Self::halt(&mut self.lock())
+	}
+
+	/// The [`Self::begin_shutdown`] of a state that the caller holds.
+	fn halt(state: &mut MuxState) -> Option<u32> {
 		if state.goaway_sent.is_some() {
 			return None;
 		}
@@ -1576,6 +1599,21 @@ impl MuxShared {
 		state.wake_rekey_waiters();
 
 		Some(state.last_peer_stream_id)
+	}
+
+	/// Ends a renewal whose deadline passed. The check, the shutdown, and the
+	/// abandonment share one lock, so a renewal that the reader concluded
+	/// first keeps the connection.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	pub fn expire_renewal(&self) -> Expiry {
+		let mut state = self.lock();
+		if !state.rekey.in_flight() {
+			return Expiry::Concluded;
+		}
+
+		let last_peer = Self::halt(&mut state);
+		Self::abandon_renewal(&mut state);
+		Expiry::Expired { last_peer }
 	}
 
 	/// Validates and records the ID of a stream that the peer initiates, per
@@ -1749,6 +1787,67 @@ impl MuxShared {
 		let mut shared = MuxShared::new(role, settings);
 		shared.trace = Some(trace);
 		shared
+	}
+}
+
+/// The facts of one connection that decide its next step, which the
+/// connection model of the suite reads as the name of a state.
+#[cfg(all(feature = "testing", mux_rekey))]
+impl MuxShared {
+	/// Each fact of the shared state that a later step reads, with the ledger
+	/// of each of `stream_ids`.
+	pub fn facts(&self, stream_ids: impl IntoIterator<Item = u32>) -> String {
+		let state = self.lock();
+		let MuxState {
+			next_stream_id,
+			last_peer_stream_id,
+			pending,
+			// Pings take no part in the model.
+			next_ping_opaque: _,
+			send_streams,
+			send_budget,
+			unsent_chunks,
+			goaway_sent,
+			goaway_received,
+			goaway_reason,
+			// The model reads each wake through the waker of the party.
+			drain_wakers: _,
+			slot_wakers: _,
+			open_wakers: _,
+			rekey,
+			rekey_hard_floor,
+			opens_renewals,
+			rekey_wakers,
+		} = &*state;
+
+		let ledgers: Vec<Option<(u64, u64, u64, usize)>> = stream_ids
+			.into_iter()
+			.map(|stream_id| send_streams.get(&stream_id))
+			.map(|ledger| ledger.map(|ledger| (ledger.unsent, ledger.sent, ledger.limit, ledger.credit_wakers.len())))
+			.collect();
+		let admission = (pending.refusal(), pending.open_load(), next_stream_id, last_peer_stream_id);
+		let budget = (send_budget, unsent_chunks);
+		let goaway = (goaway_sent, goaway_received, goaway_reason);
+		let renewal = (rekey, rekey_hard_floor, opens_renewals, rekey_wakers.len());
+		format!("{admission:?} {budget:?} {goaway:?} {renewal:?} {ledgers:?}")
+	}
+
+	/// The chunks of `stream_id` that wait to enqueue.
+	pub fn owed(&self, stream_id: u32) -> u64 {
+		let state = self.lock();
+		state.send_streams.get(&stream_id).map_or(0, |ledger| ledger.unsent)
+	}
+
+	/// Whether the rekey hard floor holds.
+	pub fn hard_floor(&self) -> bool {
+		self.lock().rekey_hard_floor
+	}
+
+	/// Whether a producer of `stream_id` waits for a credit grant.
+	pub fn awaits_credit(&self, stream_id: u32) -> bool {
+		let state = self.lock();
+		let ledger = state.send_streams.get(&stream_id);
+		ledger.is_some_and(|ledger| !ledger.credit_wakers.is_empty())
 	}
 }
 
@@ -2696,10 +2795,12 @@ mod tests {
 		assert!(witness.rotated.load(core::sync::atomic::Ordering::SeqCst));
 	}
 
-	/// The hard floor parks a chunk until the Ack of the renewal writes.
+	/// The hard floor parks a chunk while the renewal awaits its response. The
+	/// response releases it, also past a floor that the writer parks again,
+	/// because the writer holds the `RekeyAck` until each owed chunk enqueues.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	#[test]
-	fn the_hard_floor_parks_chunks_until_the_ack_writes() {
+	fn the_hard_floor_releases_owed_chunks_once_the_ack_waits_on_them() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
 		shared.register_send_stream(1, 1);
 		begin_client_renewal(&shared);
@@ -2712,14 +2813,14 @@ mod tests {
 		let pending = shared.poll_send_enqueue(1, &mut outbound, &mut slot, &mut parked.cx());
 		assert!(matches!(pending, Poll::Pending));
 
-		// The renewal reaches the Ack write through the flush phase, the same
-		// order the reader and writer drive it in.
 		assert!(shared.admit_rekey_response());
-		shared.mark_ack_written();
 		assert!(parked.woken());
+		assert!(shared.park_hard_floor());
 
 		let enqueued = shared.poll_send_enqueue(1, &mut outbound, &mut slot, &mut noop_cx());
+		let ack_due = shared.poll_ack_due(&noop_cx());
 		assert!(matches!(enqueued, Poll::Ready(Ok(()))));
+		assert!(ack_due);
 	}
 
 	/// The writer observes a renewal in flight, then parks the floor, and the

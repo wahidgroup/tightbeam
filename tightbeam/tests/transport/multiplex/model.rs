@@ -1,0 +1,738 @@
+//! The integration tests of the client side of a multiplexed connection, which
+//! the house checker reads as a model.
+//!
+//! The model is the state graph of the [`MuxShared`] that the reader, the
+//! writer, and the callers share:
+//!
+//! - From each state it reaches, a search calls each step that one of them can take.
+//! - Every edge of the graph is therefore a call into that state.
+//! - A step that parks a party waits for its waker, so a lost wake shows as a stall.
+//! - The peer sends its renewal records, a credit grant, a reply, and its GoAway, in any order.
+//!
+//! Two properties are CSP refinements of the graph over the steps that
+//! complete work, with no deadline, failure, or cancel:
+//!
+//! - Each renewal ends, from every state that holds one.
+//! - Each stream resolves, from every state that holds one, before and after a GoAway.
+
+use core::task::{Context, Poll, Waker};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::Wake;
+
+use futures::channel::{mpsc, oneshot};
+use tightbeam::constants::DEFAULT_HOP_BUDGET;
+use tightbeam::policy::TransitStatus;
+use tightbeam::testing::fdr::{
+	DefaultCache, DefaultRefinementChecker, Failure, FdrConfig, RefinementChecker, RefinementOutcome, Trace,
+};
+use tightbeam::testing::specs::csp::{intern, Event, Process, State};
+use tightbeam::transport::envelopes::{
+	GoAwayReason, MuxDataPackage, MuxStreamKind, ResponsePackage, TransportEnvelope,
+};
+use tightbeam::transport::handshake::negotiation::{MuxBudgets, MuxSettings};
+use tightbeam::transport::handshake::receipt::StoredReceipt;
+use tightbeam::transport::multiplex::{
+	Expiry, MuxRole, MuxShared, OpenRequest, Outbound, RekeyPhase, StreamOutcome, StreamReservation,
+};
+use tightbeam::TightBeamError;
+
+use crate::common::result::TestResult;
+use crate::common::security::expectation_failure;
+use crate::common::transport::{establish_mutual_transports, MutualSessionHooks};
+
+use super::common::chunked_offer;
+
+/// The streams of one model connection.
+const STREAMS: usize = 2;
+
+/// The chunk records of each stream: the Open record and one owed chunk.
+const RECORDS: u64 = 2;
+
+/// The initial credit of each stream, which the Open record spends, so the
+/// owed chunk waits for a grant.
+const INITIAL_CREDIT: u64 = 1;
+
+/// The most states that the search reaches before it fails, which bounds a
+/// model that grows without end.
+const MAX_STATES: usize = 20_000;
+
+/// The budgets of the handshake that settles the receipt of the model.
+const BUDGETS: MuxBudgets = MuxBudgets { client_to_server: 1_000_000, server_to_client: 1_000_000 };
+
+/// The outcomes of the failures and the divergences checks of one completion.
+type Outcomes = (RefinementOutcome<Failure>, RefinementOutcome<Trace>);
+
+/// The outcomes of a completion that holds in both models.
+const COMPLETES: Outcomes = (
+	RefinementOutcome::Holds { complete: true },
+	RefinementOutcome::Holds { complete: true },
+);
+
+/// One step that the reader, the writer, a caller, or the peer takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+	/// A caller reserves a cap slot.
+	Reserve(usize),
+	/// A caller's Open record takes its ID and enqueues.
+	Open(usize),
+	/// A caller enqueues the owed chunk of its request.
+	Send(usize),
+	/// The reader applies the peer's credit grant for the stream.
+	Grant(usize),
+	/// The reader resolves the stream with the reply of the peer.
+	Answer(usize),
+	/// A caller gives up the stream.
+	Cancel(usize),
+	/// The writer opens a renewal.
+	RenewalRequest,
+	/// The reader admits the `RekeyResponse` of the peer.
+	RenewalResponse,
+	/// The writer writes the `RekeyAck` once it is due.
+	RenewalAck,
+	/// The reader admits the `RekeyDone` of the peer.
+	RenewalDone,
+	/// The writer's renewal deadline passes.
+	RenewalExpire,
+	/// The writer parks the hard floor, at its record limit.
+	HardFloor,
+	/// This endpoint sends its GoAway.
+	GoAwaySend,
+	/// The reader takes a GoAway of the peer that disowns every stream.
+	GoAwayDisownsAll,
+	/// The reader takes a GoAway of the peer that keeps the first stream.
+	GoAwayKeepsFirst,
+	/// A driver of the connection ends.
+	Fail,
+}
+
+impl Step {
+	/// Every step of the model.
+	fn all() -> Vec<Step> {
+		let per_stream = (0..STREAMS).flat_map(|stream| {
+			[
+				Step::Reserve(stream),
+				Step::Open(stream),
+				Step::Send(stream),
+				Step::Grant(stream),
+				Step::Answer(stream),
+				Step::Cancel(stream),
+			]
+		});
+		let connection = [
+			Step::RenewalRequest,
+			Step::RenewalResponse,
+			Step::RenewalAck,
+			Step::RenewalDone,
+			Step::RenewalExpire,
+			Step::HardFloor,
+			Step::GoAwaySend,
+			Step::GoAwayDisownsAll,
+			Step::GoAwayKeepsFirst,
+			Step::Fail,
+		];
+
+		per_stream.chain(connection).collect()
+	}
+
+	/// Whether this step completes work that is already under way, as a
+	/// cooperative peer and a live connection take it. A new renewal, a new
+	/// stream, a floor park, a GoAway, a deadline, a failure, and a cancel
+	/// complete none.
+	fn completes_work(self) -> bool {
+		matches!(
+			self,
+			Step::Open(_)
+				| Step::Send(_)
+				| Step::Grant(_)
+				| Step::Answer(_)
+				| Step::RenewalResponse
+				| Step::RenewalAck
+				| Step::RenewalDone
+		)
+	}
+}
+
+/// The flag of one parked party, which its waker sets.
+#[derive(Default)]
+struct WakeFlag(AtomicBool);
+
+impl Wake for WakeFlag {
+	fn wake(self: Arc<Self>) {
+		self.0.store(true, Ordering::SeqCst);
+	}
+}
+
+/// A party parked on a poll, with the waker that it parked under.
+struct Parked {
+	flag: Arc<WakeFlag>,
+	waker: Waker,
+}
+
+impl Parked {
+	fn new() -> Self {
+		let flag = Arc::new(WakeFlag::default());
+		let waker = Waker::from(Arc::clone(&flag));
+		Self { flag, waker }
+	}
+
+	/// A poll context over the waker of this party.
+	fn cx(&self) -> Context<'_> {
+		Context::from_waker(&self.waker)
+	}
+
+	/// Whether the waker of this party fired.
+	fn woken(&self) -> bool {
+		self.flag.0.load(Ordering::SeqCst)
+	}
+}
+
+/// Where one stream of the model stands.
+enum Stream {
+	/// No caller asked for it.
+	Absent,
+	/// It holds a cap slot and has no ID.
+	Reserved(StreamReservation, oneshot::Receiver<StreamOutcome>),
+	/// Its Open went out under this ID.
+	Open(u32, oneshot::Receiver<StreamOutcome>),
+	/// Its outcome arrived, or its caller gave it up.
+	Resolved(Option<u32>),
+}
+
+/// Whether `parked` holds a party that its waker has not woken.
+fn waits(parked: &Option<Parked>) -> bool {
+	parked.as_ref().is_some_and(|parked| !parked.woken())
+}
+
+/// One connection that the search drives through a path of steps.
+struct Connection {
+	shared: Arc<MuxShared>,
+	outbound: mpsc::Sender<Outbound>,
+	/// The writer queue, which the model leaves unread.
+	_wire: mpsc::Receiver<Outbound>,
+	streams: Vec<Stream>,
+	/// The caller of each stream while its Open or chunk is parked.
+	callers: Vec<Option<Parked>>,
+	/// The writer while it waits for the owed chunks of its ack.
+	writer: Option<Parked>,
+	/// Whether the writer holds the `RekeyAck` of an admitted response.
+	holds_ack: bool,
+	receipt: StoredReceipt,
+}
+
+impl Connection {
+	fn new(receipt: &StoredReceipt) -> Self {
+		let settings = MuxSettings::symmetric(STREAMS as u32).with_initial_credit(INITIAL_CREDIT);
+		let shared = Arc::new(MuxShared::new(MuxRole::Client, &settings));
+		shared.mark_rekey_attached();
+
+		let (outbound, _wire) = mpsc::channel(64);
+		let streams = (0..STREAMS).map(|_| Stream::Absent).collect();
+		let callers = (0..STREAMS).map(|_| None).collect();
+		let receipt = receipt.clone();
+
+		Self {
+			shared,
+			outbound,
+			_wire,
+			streams,
+			callers,
+			writer: None,
+			holds_ack: false,
+			receipt,
+		}
+	}
+
+	/// The ID of the stream at `index`, once its Open went out.
+	fn id_of(&self, index: usize) -> Option<u32> {
+		match self.streams.get(index)? {
+			Stream::Open(id, _) => Some(*id),
+			Stream::Resolved(id) => *id,
+			Stream::Absent | Stream::Reserved(..) => None,
+		}
+	}
+
+	/// Every fact of this connection that a later step reads.
+	fn facts(&self) -> String {
+		let ids: Vec<u32> = (0..STREAMS).map(|index| self.id_of(index).unwrap_or(0)).collect();
+		let streams: Vec<&str> = self
+			.streams
+			.iter()
+			.map(|stream| match stream {
+				Stream::Absent => "absent",
+				Stream::Reserved(..) => "reserved",
+				Stream::Open(..) => "open",
+				Stream::Resolved(_) => "resolved",
+			})
+			.collect();
+
+		let callers: Vec<bool> = self.callers.iter().map(waits).collect();
+		let writer = (waits(&self.writer), self.holds_ack);
+		let shared = self.shared.facts(ids.iter().copied());
+
+		format!("{streams:?} ids={ids:?} callers={callers:?} writer={writer:?} {shared}")
+	}
+
+	/// Marks each stream whose outcome arrived as resolved, and stops its
+	/// caller.
+	fn observe(&mut self) {
+		for (stream, caller) in self.streams.iter_mut().zip(self.callers.iter_mut()) {
+			let arrived = match stream {
+				Stream::Reserved(_, outcome) | Stream::Open(_, outcome) => !matches!(outcome.try_recv(), Ok(None)),
+				Stream::Absent | Stream::Resolved(_) => false,
+			};
+			if arrived {
+				let id = match stream {
+					Stream::Open(id, _) => Some(*id),
+					_ => None,
+				};
+
+				*stream = Stream::Resolved(id);
+				*caller = None;
+			}
+		}
+	}
+
+	/// Takes `step` as its party takes it, and reports whether the code let it
+	/// change the connection.
+	fn take(&mut self, step: Step) -> bool {
+		let before = self.facts();
+		self.perform(step);
+		self.observe();
+
+		self.facts() != before
+	}
+
+	/// Calls the code for `step`. A refused call returns its refusal, which
+	/// the facts record by staying the same, so the model discards it.
+	fn perform(&mut self, step: Step) {
+		match step {
+			Step::Reserve(index) => self.reserve(index),
+			Step::Open(index) => self.open(index),
+			Step::Send(index) => self.send(index),
+			Step::Grant(index) => self.grant(index),
+			Step::Answer(index) => self.answer(index),
+			Step::Cancel(index) => self.cancel(index),
+			Step::RenewalRequest => {
+				let _ = self.shared.enter_renewal(|| Some(()));
+			}
+			Step::RenewalResponse => self.admit_response(),
+			Step::RenewalAck => self.write_ack(),
+			Step::RenewalDone => {
+				let _ = self.shared.complete_renewal(self.receipt.clone());
+			}
+			Step::RenewalExpire => self.expire_renewal(),
+			Step::HardFloor => {
+				let _ = self.shared.park_hard_floor();
+			}
+			Step::GoAwaySend => {
+				let _ = self.shared.begin_shutdown();
+			}
+			Step::GoAwayDisownsAll => self.receive_goaway(0),
+			Step::GoAwayKeepsFirst => {
+				if let Some(first) = self.id_of(0) {
+					self.receive_goaway(first);
+				}
+			}
+			Step::Fail => self.shared.fail_all_pending(),
+		}
+	}
+
+	fn reserve(&mut self, index: usize) {
+		let Some(stream @ Stream::Absent) = self.streams.get_mut(index) else {
+			return;
+		};
+
+		let (sender, outcome) = oneshot::channel();
+		if let Ok(reservation) = self.shared.reserve_stream_slot(sender) {
+			*stream = Stream::Reserved(reservation, outcome);
+		}
+	}
+
+	/// The caller of a reservation passes the budget admission and sends its
+	/// Open, once its waker lets it.
+	fn open(&mut self, index: usize) {
+		if self.callers.get(index).is_some_and(waits) {
+			return;
+		}
+
+		let Some(Stream::Reserved(reservation, _)) = self.streams.get_mut(index) else {
+			return;
+		};
+		let mut request: OpenRequest<'_> = OpenRequest {
+			kind: MuxStreamKind::Unary,
+			last: false,
+			payload: &[],
+			records: RECORDS,
+			target: None,
+			hops_remaining: DEFAULT_HOP_BUDGET,
+		};
+
+		let parked = Parked::new();
+		// The session is unmetered, so the admission parks across a renewal and
+		// debits nothing.
+		let admitted = self.shared.poll_admit_debit(0, false, &mut parked.cx());
+		let opened = match admitted {
+			Poll::Ready(Ok(_)) => reservation.poll_open(&mut request, &mut self.outbound, &mut parked.cx()),
+			Poll::Ready(Err(refusal)) => Poll::Ready(Err(refusal)),
+			Poll::Pending => Poll::Pending,
+		};
+
+		let waiting = opened.is_pending().then_some(parked);
+		self.set_caller(index, waiting);
+
+		let Poll::Ready(Ok(id)) = opened else {
+			return;
+		};
+
+		// The Open reaches the writer queue, so the writer polls again.
+		self.writer = None;
+
+		let Some(stream) = self.streams.get_mut(index) else {
+			return;
+		};
+		let Stream::Reserved(_, outcome) = core::mem::replace(stream, Stream::Absent) else {
+			return;
+		};
+
+		*stream = Stream::Open(id, outcome);
+	}
+
+	fn set_caller(&mut self, index: usize, parked: Option<Parked>) {
+		if let Some(caller) = self.callers.get_mut(index) {
+			*caller = parked;
+		}
+	}
+
+	/// The chunks of the stream at `index` that wait to enqueue.
+	fn owed(&self, index: usize) -> u64 {
+		let Some(id) = self.id_of(index) else {
+			return 0;
+		};
+
+		self.shared.owed(id)
+	}
+
+	/// The caller of an open stream enqueues its owed chunk once its waker
+	/// lets it.
+	fn send(&mut self, index: usize) {
+		if self.callers.get(index).is_some_and(waits) || self.owed(index) == 0 {
+			return;
+		}
+		let Some(Stream::Open(id, _)) = self.streams.get(index) else {
+			return;
+		};
+
+		let id = *id;
+		let package = MuxDataPackage::new(id, true, vec![0u8]).expect("a one octet chunk encodes");
+		let mut envelope = Some(TransportEnvelope::from(package));
+		let parked = Parked::new();
+		let sent = self
+			.shared
+			.poll_send_enqueue(id, &mut self.outbound, &mut envelope, &mut parked.cx());
+		if sent.is_ready() {
+			// The chunk reaches the writer queue, so the writer polls again.
+			self.writer = None;
+		}
+
+		let waiting = sent.is_pending().then_some(parked);
+		self.set_caller(index, waiting);
+	}
+
+	/// The peer grants the stream credit for each chunk it owes.
+	fn grant(&mut self, index: usize) {
+		if let Some(Stream::Open(id, _)) = self.streams.get(index) {
+			self.shared.apply_credit_grant(*id, RECORDS);
+		}
+	}
+
+	/// The peer answers a stream once it holds the whole request.
+	fn answer(&mut self, index: usize) {
+		let (Some(Stream::Open(id, _)), 0) = (self.streams.get(index), self.owed(index)) else {
+			return;
+		};
+		let Some(sender) = self.shared.remove_pending(*id) else {
+			return;
+		};
+
+		let response = ResponsePackage::new(TransitStatus::Ok, None);
+		// The receiver lives in the stream, which reads the reply next.
+		let _ = sender.send(StreamOutcome::Response(response));
+	}
+
+	fn cancel(&mut self, index: usize) {
+		let Some(stream) = self.streams.get_mut(index) else {
+			return;
+		};
+
+		match stream {
+			Stream::Reserved(..) => *stream = Stream::Resolved(None),
+			Stream::Open(id, _) => {
+				let id = *id;
+				let _ = self.shared.remove_pending(id);
+				*stream = Stream::Resolved(Some(id));
+			}
+			Stream::Absent | Stream::Resolved(_) => return,
+		}
+
+		self.set_caller(index, None);
+	}
+
+	/// The reader admits a response, whose ack then reaches the writer.
+	fn admit_response(&mut self) {
+		if self.shared.admit_rekey_response() {
+			self.holds_ack = true;
+			self.writer = None;
+		}
+	}
+
+	/// The writer writes the ack it holds once [`MuxShared::poll_ack_due`]
+	/// lets it, and polls again only after its waker fires.
+	fn write_ack(&mut self) {
+		if !self.holds_ack || waits(&self.writer) {
+			return;
+		}
+
+		let parked = Parked::new();
+		if self.shared.poll_ack_due(&parked.cx()) {
+			self.shared.mark_ack_written();
+			self.holds_ack = false;
+			self.writer = None;
+		} else {
+			self.writer = Some(parked);
+		}
+	}
+
+	/// The writer's renewal deadline passes, whatever the renewal did.
+	fn expire_renewal(&mut self) {
+		if let Expiry::Expired { .. } = self.shared.expire_renewal() {
+			self.holds_ack = false;
+			self.writer = None;
+		}
+	}
+
+	/// The reader takes one GoAway of the peer.
+	fn receive_goaway(&mut self, last_stream_id: u32) {
+		self.shared
+			.fail_pending_above(last_stream_id, GoAwayReason::Shutdown)
+			.expect("a state with no fault model records the GoAway");
+	}
+
+	/// The streams that wait for their outcome.
+	fn unresolved(&self) -> Vec<usize> {
+		let waiting = |stream: &Stream| matches!(stream, Stream::Reserved(..) | Stream::Open(..));
+		let indexed = self.streams.iter().enumerate();
+		indexed.filter(|(_, stream)| waiting(stream)).map(|(index, _)| index).collect()
+	}
+
+	/// Whether a GoAway went out or came in.
+	fn after_goaway(&self) -> bool {
+		self.shared.shutdown_begun() || self.shared.goaway_reason().is_some()
+	}
+}
+
+/// What the search keeps about one state.
+struct Reached {
+	in_renewal: bool,
+	/// The floor holds while the ack waits on an owed chunk.
+	floored_while_ack_waits: bool,
+	/// A caller waits on a waker for a credit grant.
+	caller_awaits_credit: bool,
+	after_goaway: bool,
+	reserved: bool,
+	unresolved: Vec<usize>,
+}
+
+impl Reached {
+	fn of(connection: &Connection) -> Self {
+		let phase = connection.shared.rekey_phase();
+		let unresolved = connection.unresolved();
+		let owed = unresolved.iter().any(|index| connection.owed(*index) > 0);
+		let floored = connection.shared.hard_floor();
+		let reserved = connection.streams.iter().any(|stream| matches!(stream, Stream::Reserved(..)));
+
+		Self {
+			in_renewal: phase.in_flight(),
+			floored_while_ack_waits: floored && phase == RekeyPhase::FlushingAck && owed,
+			caller_awaits_credit: (0..STREAMS).any(|index| {
+				let waiting = connection.callers.get(index).is_some_and(waits);
+				let id = connection.id_of(index);
+				waiting && id.is_some_and(|id| connection.shared.awaits_credit(id))
+			}),
+			after_goaway: connection.after_goaway(),
+			reserved,
+			unresolved,
+		}
+	}
+}
+
+/// Every state that the steps reach, with the edges between them.
+struct Graph {
+	states: Vec<Reached>,
+	edges: Vec<Vec<(Step, usize)>>,
+}
+
+impl Graph {
+	/// Searches breadth-first from a fresh connection. Each state replays its
+	/// path of steps, so each edge is one call into the code.
+	fn search(receipt: &StoredReceipt) -> Self {
+		let replay = |path: &[Step]| {
+			let mut connection = Connection::new(receipt);
+			for step in path {
+				connection.take(*step);
+			}
+
+			connection
+		};
+
+		let initial = replay(&[]);
+		let mut index = HashMap::from([(initial.facts(), 0usize)]);
+		let mut states = vec![Reached::of(&initial)];
+		let mut edges = vec![Vec::new()];
+		let mut queue = VecDeque::from([(0usize, Vec::<Step>::new())]);
+
+		while let Some((from, path)) = queue.pop_front() {
+			for step in Step::all() {
+				let mut connection = replay(&path);
+				if !connection.take(step) {
+					continue;
+				}
+
+				let next = states.len();
+				let to = *index.entry(connection.facts()).or_insert(next);
+				if to == next {
+					assert!(next < MAX_STATES);
+					states.push(Reached::of(&connection));
+					edges.push(Vec::new());
+					let mut longer = path.clone();
+					longer.push(step);
+					queue.push_back((to, longer));
+				}
+
+				if let Some(from_edges) = edges.get_mut(from) {
+					from_edges.push((step, to));
+				}
+			}
+		}
+
+		Self { states, edges }
+	}
+
+	/// The process that starts in any state of `holds` and takes the steps
+	/// that complete work, which performs `goal` on the step that meets
+	/// `done`.
+	fn completion(&self, holds: impl Fn(&Reached) -> bool, done: impl Fn(&Reached) -> bool) -> Process {
+		let name = |index: usize| State(intern(format!("s{index}")));
+		let (goal, pick, work) = (Event("goal"), Event("pick"), Event("work"));
+		let (start, end) = (State("start"), State("end"));
+		let mut builder = Process::builder("Completion")
+			.initial_state(start)
+			.add_observable(goal)
+			.add_hidden(pick)
+			.add_hidden(work)
+			.add_terminal(end);
+
+		for (index, state) in self.states.iter().enumerate() {
+			if holds(state) {
+				builder = builder.add_transition(start, pick, name(index));
+			}
+
+			for (step, to) in self.edges.get(index).into_iter().flatten() {
+				if !step.completes_work() {
+					continue;
+				}
+
+				let met = self.states.get(*to).is_some_and(&done);
+				builder = match met {
+					true => builder.add_transition(name(index), goal, end),
+					false => builder.add_transition(name(index), work, name(*to)),
+				};
+			}
+		}
+
+		builder.build().expect("the completion process builds")
+	}
+}
+
+/// The spec of completion: `goal` happens, and no state can refuse it first.
+fn reaches_goal() -> Process {
+	Process::builder("ReachesGoal")
+		.initial_state(State("waiting"))
+		.add_observable(Event("goal"))
+		.add_transition(State("waiting"), Event("goal"), State("met"))
+		.add_terminal(State("met"))
+		.build()
+		.expect("the completion spec builds")
+}
+
+/// Whether `process` refines the completion spec in the failures and the
+/// divergences models, so no run stops or spins short of its goal.
+fn completes(process: &Process) -> Outcomes {
+	let spec = reaches_goal();
+	let config = FdrConfig { timeout_ms: u64::MAX, ..FdrConfig::default() };
+	let cache = Rc::new(RefCell::new(DefaultCache::new()));
+	let mut checker = DefaultRefinementChecker::new(process, Arc::new(config), cache);
+
+	let failures = checker.check_failures_refinement(&spec, process);
+	let divergences = checker.check_divergence_refinement(&spec, process);
+	(failures, divergences)
+}
+
+/// The receipt that a budgeted handshake settles, which a completed renewal
+/// of the model rotates in.
+async fn settled_receipt() -> Result<StoredReceipt, TightBeamError> {
+	let offer = || chunked_offer(1).with_budgets(BUDGETS);
+	let session = establish_mutual_transports(offer(), offer(), MutualSessionHooks::default()).await?;
+	let receipt = session.client.session_receipt().cloned();
+
+	receipt.ok_or_else(|| expectation_failure("a budgeted handshake settles a receipt"))
+}
+
+/// The graph of the model connection.
+async fn graph() -> Result<Graph, TightBeamError> {
+	let receipt = settled_receipt().await?;
+	Ok(Graph::search(&receipt))
+}
+
+/// The search reaches the floor while the ack waits on an owed chunk, a caller
+/// parked for credit, and a GoAway with a stream to resolve, so no completion
+/// holds for want of its hazard. No reservation survives a GoAway.
+#[tokio::test]
+async fn the_connection_model_reaches_each_hazard() -> TestResult {
+	let graph = graph().await?;
+	let floored = graph.states.iter().any(|state| state.floored_while_ack_waits);
+	let parked = graph.states.iter().any(|state| state.caller_awaits_credit);
+	let mut after_goaway = graph.states.iter().filter(|state| state.after_goaway);
+	let to_resolve = after_goaway.clone().any(|state| !state.unresolved.is_empty());
+	let left_reserved = after_goaway.any(|state| state.reserved);
+
+	assert_eq!((floored, parked, to_resolve, left_reserved), (true, true, true, false));
+	Ok(())
+}
+
+/// Each renewal ends, from every state that holds one.
+#[tokio::test]
+async fn the_connection_model_ends_each_renewal() -> TestResult {
+	let graph = graph().await?;
+	let renewal = graph.completion(|state| state.in_renewal, |state| !state.in_renewal);
+	assert_eq!(completes(&renewal), COMPLETES);
+	Ok(())
+}
+
+/// Each stream resolves, from every state that holds it.
+#[tokio::test]
+async fn the_connection_model_resolves_each_stream() -> TestResult {
+	let graph = graph().await?;
+	let outcomes: Vec<_> = (0..STREAMS)
+		.map(|stream| {
+			let holds = |state: &Reached| state.unresolved.contains(&stream);
+			let done = |state: &Reached| !state.unresolved.contains(&stream);
+			completes(&graph.completion(holds, done))
+		})
+		.collect();
+	assert_eq!(outcomes, vec![COMPLETES; STREAMS]);
+	Ok(())
+}
