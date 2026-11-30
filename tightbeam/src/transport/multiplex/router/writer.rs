@@ -759,7 +759,7 @@ mod tests {
 		let shared = MuxShared::fixture(MuxRole::Client, &MuxSettings::symmetric(FIXTURE_PEER_CAP));
 		shared.enter_renewal(|| Some(())).expect("an idle connection enters renewal");
 		shared.register_send_stream(1);
-		shared.add_send_records(1, OWED).await;
+		shared.add_send_records(1, OWED).await?;
 
 		let (_queue, commands) = mpsc::channel(1);
 		let mut driver = MuxWriterDriver::new(BoundedSink(records), commands, Arc::clone(&shared), 3);

@@ -738,13 +738,14 @@ A proof holds for the model, and the model is a reading of the code. A change to
 
 ## Connection model
 
-The model in `tightbeam/tests/transport/multiplex/model.rs` checks the client side of a multiplexed connection with the [refinement checker](#refinement-checking). The code makes its states and edges: a search calls each step that the reader, the writer, or a caller takes on the shared connection state, the budget admission of a caller among them. A step that parks a party waits for its waker, so a lost wake shows as a stall. The peer sends its renewal records, a credit grant, a reply, and its GoAway, in any order. The model holds these properties over every state that the search reaches:
+The model in `tightbeam/tests/transport/multiplex/model.rs` checks the client side of a multiplexed connection with the [refinement checker](#refinement-checking). The code makes its states and edges: a search calls each step that the reader, the writer, or a caller takes on the shared connection state, the budget admission of a caller among them. A step that parks a party waits for its waker, so a lost wake shows as a stall. The peer sends its renewal records, a credit grant, a reply, an early end, and its GoAway, in any order. A caller closes its sink, whose trailer waits apart from the caller. The model holds these properties over every state that the search reaches:
 
 - Each renewal ends.
 - Each stream resolves, before and after a GoAway.
+- Each producer whose stream ended finishes on its own wake.
 - A GoAway leaves no reservation unresolved.
 
-The first two are refinements over the steps that complete work, with no deadline, failure, or cancel. The search drives two streams, each of an Open record and one owed chunk, and runs in the integration suite under `testing-fdr`. The writer queue, the record counters, the responder side, the wire, and the cryptography stay outside the model.
+The first two are refinements over the steps that complete work, with no deadline, failure, or cancel. The third is a refinement over the polls of the producers alone. The search drives two streams, each of an Open record and one owed chunk, and runs in the integration suite under `testing-fdr`. The writer queue, the record counters, the responder side, the wire, and the cryptography stay outside the model.
 
 ## FMEA reports
 

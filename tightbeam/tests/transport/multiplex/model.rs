@@ -7,13 +7,14 @@
 //! - From each state it reaches, a search calls each step that one of them can take.
 //! - Every edge of the graph is therefore a call into that state.
 //! - A step that parks a party waits for its waker, so a lost wake shows as a stall.
-//! - The peer sends its renewal records, a credit grant, a reply, and its GoAway, in any order.
+//! - The peer sends its renewal records, a credit grant, a reply, an early end, and its GoAway, in any order.
+//! - The caller of the first stream closes its sink, whose trailer is a producer apart from the caller.
 //!
-//! Two properties are CSP refinements of the graph over the steps that
-//! complete work, with no deadline, failure, or cancel:
+//! Three properties are CSP refinements of the graph:
 //!
-//! - Each renewal ends, from every state that holds one.
-//! - Each stream resolves, from every state that holds one, before and after a GoAway.
+//! - Each renewal ends, from every state that holds one, over the steps that complete work.
+//! - Each stream resolves, from every state that holds one, before and after a GoAway, over the same steps.
+//! - Each producer whose stream ended finishes on its own wake, over its own polls alone.
 
 use core::task::{Context, Poll, Waker};
 use std::cell::RefCell;
@@ -52,6 +53,14 @@ const STREAMS: usize = 2;
 /// The chunk records of each stream: the Open record and one owed chunk.
 const RECORDS: u64 = 2;
 
+/// The credit that the peer grants each stream: its records and the trailer
+/// of a close.
+const GRANT: u64 = RECORDS + 1;
+
+/// The label of the closer of the first stream among the producers, after
+/// the caller of each stream.
+const CLOSER: usize = STREAMS;
+
 /// The initial credit of each stream, which the Open record spends, so the
 /// owed chunk waits for a grant.
 const INITIAL_CREDIT: u64 = 1;
@@ -87,6 +96,10 @@ enum Step {
 	Answer(usize),
 	/// A caller gives up the stream.
 	Cancel(usize),
+	/// The caller of the first stream closes its sink, which owes a trailer.
+	Close,
+	/// The peer ends the first stream before it holds the whole request.
+	PeerEnd,
 	/// The writer opens a renewal.
 	RenewalRequest,
 	/// The reader admits the `RekeyResponse` of the peer.
@@ -123,6 +136,8 @@ impl Step {
 			]
 		});
 		let connection = [
+			Step::Close,
+			Step::PeerEnd,
 			Step::RenewalRequest,
 			Step::RenewalResponse,
 			Step::RenewalAck,
@@ -140,8 +155,8 @@ impl Step {
 
 	/// Whether this step completes work that is already under way, as a
 	/// cooperative peer and a live connection take it. A new renewal, a new
-	/// stream, a floor park, a GoAway, a deadline, a failure, and a cancel
-	/// complete none.
+	/// stream, a close, a floor park, an early end, a GoAway, a deadline, a
+	/// failure, and a cancel complete none.
 	fn completes_work(self) -> bool {
 		matches!(
 			self,
@@ -153,6 +168,12 @@ impl Step {
 				| Step::RenewalAck
 				| Step::RenewalDone
 		)
+	}
+
+	/// Whether this step is a producer's own poll, which it takes after its
+	/// wake.
+	fn is_a_producer_poll(self) -> bool {
+		matches!(self, Step::Send(_) | Step::Close)
 	}
 }
 
@@ -202,6 +223,32 @@ enum Stream {
 	Resolved(Option<u32>),
 }
 
+/// The close of the sink of the first stream, a producer apart from the
+/// caller that reads the outcome.
+enum Closer {
+	/// The sink has not closed.
+	Idle,
+	/// Its trailer waits on this waker to owe its record.
+	Waiting(Parked),
+	/// Its trailer is owed, and the caller sends it.
+	Owed,
+	/// The close met the end of its stream, or its caller gave it up.
+	Ended,
+}
+
+impl Closer {
+	/// The name of this close among the facts of a state.
+	fn fact(&self) -> &'static str {
+		match self {
+			Self::Idle => "idle",
+			Self::Waiting(parked) if parked.woken() => "woken",
+			Self::Waiting(_) => "waiting",
+			Self::Owed => "owed",
+			Self::Ended => "ended",
+		}
+	}
+}
+
 /// Whether `parked` holds a party that its waker has not woken.
 fn waits(parked: &Option<Parked>) -> bool {
 	parked.as_ref().is_some_and(|parked| !parked.woken())
@@ -214,8 +261,12 @@ struct Connection {
 	/// The writer queue, which the model leaves unread.
 	_wire: mpsc::Receiver<Outbound>,
 	streams: Vec<Stream>,
-	/// The caller of each stream while its Open or chunk is parked.
+	/// The caller of each stream while its Open or chunk is parked. The
+	/// caller of a chunk stays parked past the outcome of its stream, until
+	/// its own poll meets the end.
 	callers: Vec<Option<Parked>>,
+	/// The close of the sink of the first stream.
+	closer: Closer,
 	/// The writer while it waits for the owed chunks of its ack.
 	writer: Option<Parked>,
 	/// Whether the writer holds the `RekeyAck` of an admitted response.
@@ -240,6 +291,7 @@ impl Connection {
 			_wire,
 			streams,
 			callers,
+			closer: Closer::Idle,
 			writer: None,
 			holds_ack: false,
 			receipt,
@@ -269,15 +321,17 @@ impl Connection {
 			})
 			.collect();
 
-		let callers: Vec<bool> = self.callers.iter().map(waits).collect();
+		let callers: Vec<(bool, bool)> = self.callers.iter().map(|caller| (caller.is_some(), waits(caller))).collect();
+		let closer = self.closer.fact();
 		let writer = (waits(&self.writer), self.holds_ack);
 		let shared = self.shared.facts(ids.iter().copied());
 
-		format!("{streams:?} ids={ids:?} callers={callers:?} writer={writer:?} {shared}")
+		format!("{streams:?} ids={ids:?} callers={callers:?} closer={closer} writer={writer:?} {shared}")
 	}
 
-	/// Marks each stream whose outcome arrived as resolved, and stops its
-	/// caller.
+	/// Marks each stream whose outcome arrived as resolved. The caller of an
+	/// Open reads that outcome and stops. The caller of a chunk stays, because
+	/// its own poll has to meet the end.
 	fn observe(&mut self) {
 		for (stream, caller) in self.streams.iter_mut().zip(self.callers.iter_mut()) {
 			let arrived = match stream {
@@ -291,7 +345,10 @@ impl Connection {
 				};
 
 				*stream = Stream::Resolved(id);
-				*caller = None;
+
+				if id.is_none() {
+					*caller = None;
+				}
 			}
 		}
 	}
@@ -316,6 +373,8 @@ impl Connection {
 			Step::Grant(index) => self.grant(index),
 			Step::Answer(index) => self.answer(index),
 			Step::Cancel(index) => self.cancel(index),
+			Step::Close => self.close(),
+			Step::PeerEnd => self.peer_end(),
 			Step::RenewalRequest => {
 				let _ = self.shared.enter_renewal(|| Some(()));
 			}
@@ -419,23 +478,30 @@ impl Connection {
 	}
 
 	/// The caller of an open stream enqueues its owed chunk once its waker
-	/// lets it.
+	/// lets it. A woken caller polls again, also after its stream ended, and
+	/// stops when its poll meets the end.
 	fn send(&mut self, index: usize) {
-		if self.callers.get(index).is_some_and(waits) || self.owed(index) == 0 {
+		if self.callers.get(index).is_some_and(waits) {
 			return;
 		}
-		let Some(Stream::Open(id, _)) = self.streams.get(index) else {
+
+		let woken = self.callers.get(index).is_some_and(Option::is_some);
+		let open = matches!(self.streams.get(index), Some(Stream::Open(..)));
+		if !woken && (!open || self.owed(index) == 0) {
+			return;
+		}
+
+		let Some(id) = self.id_of(index) else {
 			return;
 		};
 
-		let id = *id;
 		let package = MuxDataPackage::new(id, true, vec![0u8]).expect("a one octet chunk encodes");
 		let mut envelope = Some(TransportEnvelope::from(package));
 		let parked = Parked::new();
 		let sent = self
 			.shared
 			.poll_send_enqueue(id, &mut self.outbound, &mut envelope, &mut parked.cx());
-		if sent.is_ready() {
+		if matches!(sent, Poll::Ready(Ok(()))) {
 			// The chunk reaches the writer queue, so the writer polls again.
 			self.writer = None;
 		}
@@ -444,11 +510,48 @@ impl Connection {
 		self.set_caller(index, waiting);
 	}
 
-	/// The peer grants the stream credit for each chunk it owes.
+	/// The peer grants the stream credit for each record it can owe.
 	fn grant(&mut self, index: usize) {
 		if let Some(Stream::Open(id, _)) = self.streams.get(index) {
-			self.shared.apply_credit_grant(*id, RECORDS);
+			self.shared.apply_credit_grant(*id, GRANT);
 		}
+	}
+
+	/// The sink of the open first stream closes, and its trailer owes one
+	/// more record once its waker lets it. A woken trailer polls again, also
+	/// after its stream ended, and stops when its poll meets the end.
+	fn close(&mut self) {
+		match &self.closer {
+			Closer::Idle if matches!(self.streams.first(), Some(Stream::Open(..))) => {}
+			Closer::Waiting(parked) if parked.woken() => {}
+			Closer::Idle | Closer::Waiting(_) | Closer::Owed | Closer::Ended => return,
+		}
+
+		let Some(id) = self.id_of(0) else {
+			return;
+		};
+
+		let parked = Parked::new();
+		self.closer = match self.shared.poll_add_send_records(id, 1, &mut parked.cx()) {
+			Poll::Ready(Ok(())) => Closer::Owed,
+			Poll::Ready(Err(_)) => Closer::Ended,
+			Poll::Pending => Closer::Waiting(parked),
+		};
+	}
+
+	/// The peer ends the open first stream with its reply, whatever the
+	/// stream still owes.
+	fn peer_end(&mut self) {
+		let Some(Stream::Open(id, _)) = self.streams.first() else {
+			return;
+		};
+		let Some(sender) = self.shared.remove_pending(*id) else {
+			return;
+		};
+
+		let response = ResponsePackage::new(TransitStatus::Ok, None);
+		// The receiver lives in the stream, which reads the reply next.
+		let _ = sender.send(StreamOutcome::Response(response));
 	}
 
 	/// The peer answers a stream once it holds the whole request.
@@ -478,6 +581,11 @@ impl Connection {
 				*stream = Stream::Resolved(Some(id));
 			}
 			Stream::Absent | Stream::Resolved(_) => return,
+		}
+
+		// A caller that gives up drops its sink, and its close with it.
+		if index == 0 {
+			self.closer = Closer::Ended;
 		}
 
 		self.set_caller(index, None);
@@ -534,6 +642,17 @@ impl Connection {
 	fn after_goaway(&self) -> bool {
 		self.shared.shutdown_begun() || self.shared.goaway_reason().is_some()
 	}
+
+	/// The producers that still wait on a stream that ended: the caller of
+	/// each stream by its index, and the closer as [`CLOSER`].
+	fn stranded(&self) -> Vec<usize> {
+		let ended = |index: usize| matches!(self.streams.get(index), Some(Stream::Resolved(Some(_))));
+		let callers =
+			(0..STREAMS).filter(|index| ended(*index) && self.callers.get(*index).is_some_and(Option::is_some));
+
+		let closer = (ended(0) && matches!(self.closer, Closer::Waiting(_))).then_some(CLOSER);
+		callers.chain(closer).collect()
+	}
 }
 
 /// What the search keeps about one state.
@@ -546,6 +665,8 @@ struct Reached {
 	after_goaway: bool,
 	reserved: bool,
 	unresolved: Vec<usize>,
+	/// The producers that still wait on a stream that ended.
+	stranded: Vec<usize>,
 }
 
 impl Reached {
@@ -567,6 +688,7 @@ impl Reached {
 			after_goaway: connection.after_goaway(),
 			reserved,
 			unresolved,
+			stranded: connection.stranded(),
 		}
 	}
 }
@@ -624,9 +746,14 @@ impl Graph {
 	}
 
 	/// The process that starts in any state of `holds` and takes the steps
-	/// that complete work, which performs `goal` on the step that meets
+	/// that `takes` admits, which performs `goal` on the step that meets
 	/// `done`.
-	fn completion(&self, holds: impl Fn(&Reached) -> bool, done: impl Fn(&Reached) -> bool) -> Process {
+	fn completion(
+		&self,
+		holds: impl Fn(&Reached) -> bool,
+		done: impl Fn(&Reached) -> bool,
+		takes: impl Fn(Step) -> bool,
+	) -> Process {
 		let name = |index: usize| State(intern(format!("s{index}")));
 		let (goal, pick, work) = (Event("goal"), Event("pick"), Event("work"));
 		let (start, end) = (State("start"), State("end"));
@@ -643,7 +770,7 @@ impl Graph {
 			}
 
 			for (step, to) in self.edges.get(index).into_iter().flatten() {
-				if !step.completes_work() {
+				if !takes(*step) {
 					continue;
 				}
 
@@ -700,18 +827,23 @@ async fn graph() -> Result<Graph, TightBeamError> {
 }
 
 /// The search reaches the floor while the ack waits on an owed chunk, a caller
-/// parked for credit, and a GoAway with a stream to resolve, so no completion
-/// holds for want of its hazard. No reservation survives a GoAway.
+/// parked for credit, a GoAway with a stream to resolve, and each producer
+/// waiting on a stream that ended, so no completion holds for want of its
+/// hazard. No reservation survives a GoAway.
 #[tokio::test]
 async fn the_connection_model_reaches_each_hazard() -> TestResult {
 	let graph = graph().await?;
 	let floored = graph.states.iter().any(|state| state.floored_while_ack_waits);
 	let parked = graph.states.iter().any(|state| state.caller_awaits_credit);
+	let stranded = (0..=CLOSER).all(|producer| graph.states.iter().any(|state| state.stranded.contains(&producer)));
 	let mut after_goaway = graph.states.iter().filter(|state| state.after_goaway);
 	let to_resolve = after_goaway.clone().any(|state| !state.unresolved.is_empty());
 	let left_reserved = after_goaway.any(|state| state.reserved);
 
-	assert_eq!((floored, parked, to_resolve, left_reserved), (true, true, true, false));
+	assert_eq!(
+		(floored, parked, stranded, to_resolve, left_reserved),
+		(true, true, true, true, false)
+	);
 	Ok(())
 }
 
@@ -719,7 +851,7 @@ async fn the_connection_model_reaches_each_hazard() -> TestResult {
 #[tokio::test]
 async fn the_connection_model_ends_each_renewal() -> TestResult {
 	let graph = graph().await?;
-	let renewal = graph.completion(|state| state.in_renewal, |state| !state.in_renewal);
+	let renewal = graph.completion(|state| state.in_renewal, |state| !state.in_renewal, Step::completes_work);
 	assert_eq!(completes(&renewal), COMPLETES);
 	Ok(())
 }
@@ -732,9 +864,26 @@ async fn the_connection_model_resolves_each_stream() -> TestResult {
 		.map(|stream| {
 			let holds = |state: &Reached| state.unresolved.contains(&stream);
 			let done = |state: &Reached| !state.unresolved.contains(&stream);
-			completes(&graph.completion(holds, done))
+			completes(&graph.completion(holds, done, Step::completes_work))
 		})
 		.collect();
 	assert_eq!(outcomes, vec![COMPLETES; STREAMS]);
+	Ok(())
+}
+
+/// Each producer whose stream ended finishes on its own wake: from every
+/// state that holds one, its own polls alone reach the end, with no step of
+/// the renewal or the peer.
+#[tokio::test]
+async fn the_connection_model_wakes_each_producer_at_the_end_of_its_stream() -> TestResult {
+	let graph = graph().await?;
+	let outcomes: Vec<_> = (0..=CLOSER)
+		.map(|producer| {
+			let holds = |state: &Reached| state.stranded.contains(&producer);
+			let done = |state: &Reached| !state.stranded.contains(&producer);
+			completes(&graph.completion(holds, done, Step::is_a_producer_poll))
+		})
+		.collect();
+	assert_eq!(outcomes, vec![COMPLETES; CLOSER + 1]);
 	Ok(())
 }
