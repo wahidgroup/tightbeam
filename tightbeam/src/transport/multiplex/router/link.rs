@@ -336,7 +336,14 @@ impl MuxLink {
 		let chunk_size = self.shared.send_chunk_size;
 		let total = self.shared.records_for(payload.len());
 
-		self.shared.register_send_stream(stream_id, total);
+		self.shared.register_send_stream(stream_id);
+		match self.shared.add_send_records(stream_id, total).await {
+			Ok(()) => {}
+			// A peer cancel can remove the stream's ledger before the reply
+			// owes its records, as it can mid-send below.
+			Err(TransportError::OperationFailed(TransportFailure::Cancelled)) => return Ok(()),
+			Err(err) => return Err(err),
+		}
 
 		let mut sent: u64 = 0;
 		for chunk in payload.chunks(chunk_size.get()) {

@@ -3,7 +3,7 @@
 //! Each trait is one subsystem, which an outside crate can replace:
 //! - [`ExplorationCore`] explores the seeds of a process and keeps their results.
 //! - [`RefinementChecker`] runs the trace, failures, and divergence refinement checks.
-//! - [`MemoizationCache`] keeps the computed sets of a process for the refinement checker.
+//! - [`MemoizationCache`] keeps the computed sets of a process.
 
 use core::ops::Range;
 use std::collections::HashSet;
@@ -244,10 +244,10 @@ pub trait ExplorationCore {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefinementOutcome<W> {
 	/// Refinement holds for everything the check explored. When `complete` is
-	/// false, the claim holds only within the bounds.
+	/// false, the claim holds only within the bounds of the check.
 	Holds {
-		/// Whether the check computed each of its sets in full, before a
-		/// timeout or a resource limit.
+		/// Whether the check read everything its relation quantifies over,
+		/// before a timeout or a resource limit.
 		complete: bool,
 	},
 	/// Refinement fails, and the witness is the trace or failure at fault.
@@ -255,6 +255,17 @@ pub enum RefinementOutcome<W> {
 	/// A timeout or a resource limit stopped the check before it decided the
 	/// relation.
 	Inconclusive,
+}
+
+impl<W> RefinementOutcome<W> {
+	/// This outcome with `witness` applied to its witness.
+	pub(crate) fn map<X>(self, witness: impl FnOnce(W) -> X) -> RefinementOutcome<X> {
+		match self {
+			Self::Holds { complete } => RefinementOutcome::Holds { complete },
+			Self::Violated(found) => RefinementOutcome::Violated(witness(found)),
+			Self::Inconclusive => RefinementOutcome::Inconclusive,
+		}
+	}
 }
 
 /// The refinement checker of the FDR explorer.
@@ -268,8 +279,8 @@ pub trait RefinementChecker {
 	/// early, which bounds the exponential trace set of a large spec.
 	const MAX_TRACES: usize = 5000;
 
-	/// The largest breadth-first queue that a search holds before it stops
-	/// early, which bounds its memory on a large state space.
+	/// The largest breadth-first queue that a set computation holds before it
+	/// stops early, which bounds its memory on a large state space.
 	const MAX_QUEUE_SIZE: usize = 10000;
 
 	/// The most visited states that a search holds before it stops early,
@@ -344,9 +355,10 @@ pub trait RefinementChecker {
 
 /// A memoization cache of the trace, failure, and divergence sets.
 ///
-/// The refinement checker computes each set of a process once per depth bound
-/// and reads it from the cache for each later check. Each entry keys on a
-/// [`CacheKey`], the structure of a process and the depth bound of its search.
+/// [`DefaultRefinementChecker`](super::DefaultRefinementChecker) computes each
+/// set of a process once per depth bound and reads it from the cache for each
+/// later computation. Each entry keys on a [`CacheKey`], the structure of a
+/// process and the depth bound of its search.
 pub trait MemoizationCache {
 	/// The cached traces under `key`, and whether the set is complete, or
 	/// `None` when the cache holds none.

@@ -53,6 +53,9 @@ use std::sync::Arc;
 #[cfg(any(feature = "tokio", feature = "async-transport"))]
 use futures::future::ready;
 
+#[cfg(all(feature = "testing", mux_rekey))]
+#[doc(hidden)]
+pub use router::Expiry;
 #[cfg(feature = "colony")]
 pub(crate) use router::RelayFailure;
 #[cfg(any(feature = "tokio", feature = "async-transport"))]
@@ -62,6 +65,9 @@ pub use router::{
 };
 #[cfg(feature = "tokio")]
 pub use router::{MuxDrivers, SpawnedMux};
+#[cfg(all(feature = "testing", any(feature = "tokio", feature = "async-transport")))]
+#[doc(hidden)]
+pub use router::{MuxShared, OpenRequest, Outbound, RekeyPhase, StreamOutcome, StreamReservation};
 #[cfg(pooled_mux)]
 pub use service::{CallContext, MuxService};
 
@@ -257,13 +263,10 @@ impl StreamId {
 	}
 }
 
-/// The state of a stream on a multiplexed transport.
+/// The states of a stream on a multiplexed transport
+/// ([RFC 9113 § 5.1][rfc9113-5.1]).
 ///
-/// Streams in `Open`, `HalfClosedLocal`, or `HalfClosedRemote` count toward
-/// the peer-advertised concurrency cap, and `Idle` and `Closed` streams are
-/// exempt from it ([RFC 9113 § 5.1.2][rfc9113-5.1.2]).
-///
-/// [rfc9113-5.1.2]: https://datatracker.ietf.org/doc/html/rfc9113#section-5.1.2
+/// [rfc9113-5.1]: https://datatracker.ietf.org/doc/html/rfc9113#section-5.1
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamState {
 	/// The ID is unused.

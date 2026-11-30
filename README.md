@@ -5255,7 +5255,7 @@ FDR is a model checking methodology that verifies CSP refinement relations throu
 2. **Failures Refinement (⊑F)**: The implementation cannot refuse events that the specification accepts at any state
 3. **Divergence Freedom**: The system cannot enter infinite internal-only loops (livelock)
 
-In tightbeam, FDR-style verification uses multi-seed exploration to account for scheduler nondeterminism in cooperatively scheduled systems. This approach, based on research by Pedersen & Chalmers,[^pedersen2024] recognizes that refinement verification in systems with cooperative scheduling depends on resource availability and execution interleaving.
+In tightbeam, each refinement check covers every trace of finite processes within its limits, and multi-seed exploration samples the scheduler nondeterminism of cooperatively scheduled runs. Research by Pedersen & Chalmers[^pedersen2024] shows that refinement in such systems depends on resource availability and execution interleaving.
 
 #### Integration in tightbeam
 
@@ -5263,7 +5263,7 @@ The three-layer architecture progressively applies these concepts:
 
 - **Layer 1 (Assertions)**: Basic event occurrence verification
 - **Layer 2 (CSP)**: State machine modeling with observable/hidden event distinction
-- **Layer 3 (FDR)**: Refinement checking via multi-seed exploration
+- **Layer 3 (FDR)**: Refinement checking and multi-seed exploration
 
 This progressive approach allows developers to start with simple assertions and incrementally add formal verification as protocol complexity grows.
 
@@ -5279,7 +5279,7 @@ This progressive approach allows developers to start with simple assertions and 
 
 **Layer 2 (CSP)**: Adds a process model. Validates that the trace follows valid transitions and separates observable vs hidden events.
 
-**Layer 3 (FDR)**: Multi-seed exploration for trace refinement, failures refinement, and divergence freedom.
+**Layer 3 (FDR)**: Trace, failures, and divergence refinement, with multi-seed exploration of the scenario and fault runs.
 
 #### 12.1.2 Unified Entry Point: tb_scenario!
 
@@ -5920,13 +5920,13 @@ Implementation: [docs/testing.md](docs/testing.md#refinement-checking)
 
 #### 12.4.1 Concept
 
-Refinement checking applies Failures-Divergences Refinement (FDR) from CSP theory, with multi-seed exploration for trace and failures refinement verification. Formal definitions of traces, failures, and divergences are in §12.1 and §12.5, and configuration and verdict structure follow. Enable it with the `testing-fdr` feature flag.
+Refinement checking applies Failures-Divergences Refinement (FDR) from CSP theory. Each refinement check covers every trace of finite processes within its time and size limits, past which it decides Unknown, and multi-seed exploration drives the scenario runs and the fault runs. Formal definitions of traces, failures, and divergences are in §12.1 and §12.5, and configuration and verdict structure follow. Enable it with the `testing-fdr` feature flag.
 
 **Verification Properties**:
 
 - **Trace Refinement (⊑T)**: All observed traces ∈ spec traces
 - **Failures Refinement (⊑F)**: No invalid refusals at choice points
-- **Divergence Freedom**: No visited state reaches a cycle of hidden events through a run of hidden events, and no run of hidden events passes `max_internal_run`
+- **Divergence Freedom**: No reached state reaches a cycle of hidden events through a run of hidden events, and no walked run of hidden events passes `max_internal_run`
 - **Determinism**: Branching only at declared nondeterministic states
 
 **Requirements**: Layer 3 requires `testing-fdr` feature flag. Refinement checking requires the `specs` field in `FdrConfig` to be populated with specification processes.
@@ -5937,7 +5937,7 @@ Refinement checking applies Failures-Divergences Refinement (FDR) from CSP theor
 # use tightbeam::testing::fdr::FdrConfig;
 let fdr = FdrConfig {
 	seeds: 64,               // Number of exploration seeds
-	max_depth: 128,          // Maximum trace depth
+	max_depth: 128,          // Longest trace a walk follows
 	max_internal_run: 32,    // Divergence detection threshold
 	timeout_ms: 5000,        // Time budget of each refinement search
 	specs: vec![],           // Processes for refinement checking (empty = exploration mode)
@@ -6039,7 +6039,7 @@ let fdr = FdrConfig {
 };
 ```
 
-Each seed explores different interleaving at nondeterministic choice points, verifying trace refinement, failures refinement, and divergence freedom across all executions.
+Each seed chooses the event a walk takes at each choice point, and the walk keeps every target of that event. The refinement checks read every branch, and so does the deadlock and divergence search of a subject with no timing constraint.
 
 #### 12.4.5 FDR Verdict Structure
 
@@ -6064,14 +6064,14 @@ The outcome of the verdict is its firmest decision, where a refutation outranks 
 A refutation carries its witness:
 
 - Trace refinement: a trace of Impl that Spec lacks.
-- Failures refinement: a trace and a refusal set of Impl that Spec does not allow.
+- Failures refinement: a trace and a refusal set of Impl that Spec does not allow, empty for a trace that Spec lacks.
 - Divergence refinement: a divergent trace of Impl that Spec lacks.
-- Divergence: the seed and the hidden events of the run that diverges.
-- Deadlock: the seed, the trace, and the state.
+- Divergence: the hidden events of the run that diverges, with the seed that ran it, or no seed when the search of every state found it.
+- Deadlock: the trace and the state, with the seed that ran it, or no seed when the search of every state found it.
 
 Determinism stands apart from the outcome, because it records a modeling choice. A structural proof shows a process deterministic when no state has a hidden action or an event with more than one target, a sufficient condition (Roscoe, §10.5).[^roscoe2010] Otherwise the verdict names the first such state and event.
 
-The verdict also counts the traces explored, the states visited, and the seeds completed, and it names the seed of the last deadlock or divergence.
+The verdict also counts the traces explored, the states visited, and the seeds completed, and it names the seed of the last deadlock or divergence that a seed found.
 
 ### 12.5 Formal CSP Theory
 
@@ -6179,7 +6179,7 @@ choice { Processing }  // Annotate nondeterministic states
 # Ok::<(), Box<dyn core::error::Error>>(())
 ```
 
-The `choice` annotation declares states where internal nondeterminism may occur. FDR exploration uses different seeds to explore all possible nondeterministic branches, ensuring the specification covers all implementation behaviors.
+The `choice` annotation declares states where internal nondeterminism may occur. Each seed chooses the events a walk takes there, and the refinement checks read every branch.
 
 #### 12.5.4 Multi-Seed Exploration and Scheduler Interleaving
 
@@ -6197,18 +6197,18 @@ Each walk and each refinement check run the subject under that constraint. Imple
 # use tightbeam::testing::fdr::FdrConfig;
 let fdr = FdrConfig {
     seeds: 64,              // Explore 64 different scheduling
-    max_depth: 128,         // Bound trace length
+    max_depth: 128,         // Bound the trace length of a walk
     max_internal_run: 32,   // Divergence detection threshold
     timeout_ms: 5000,       // Time budget of each refinement search
     ..FdrConfig::default()
 };
 ```
 
-At nondeterministic choice points, the seed determines which branch to explore. Across all seeds, the framework verifies that:
+At choice points, the seed determines which event a walk takes. The refinement checks read every branch of the scheduled subject, and verify that:
 
 1. **Trace refinement**: All observable traces are valid
 2. **Failures refinement**: No invalid refusals at choice points
-3. **Divergence freedom**: No seed produces infinite τ-loops
+3. **Divergence refinement**: The subject diverges only where the specification diverges
 
 #### 12.5.5 CSPM Export for FDR4 Integration
 
@@ -6652,7 +6652,7 @@ This test verifies:
 
 - **L1**: Correct assertion labels and cardinalities
 - **L2**: Valid state transitions with internal events
-- **L3**: Trace refinement across multiple exploration seeds
+- **L3**: Trace refinement of the subject against the spec
 
 `environment ServiceClient` accepts a `context:` key for state both sides need, such as certificates, synchronization primitives, and observation flags:
 
@@ -7049,7 +7049,7 @@ Implementation: [docs/testing.md](docs/testing.md#fmea-reports)
 **tightbeam Support**:
 
 - `FaultModel` with `InjectionStrategy::Deterministic` ensures reproducible fault campaigns (§12.6.2)
-- FDR refinement checking (§12.4) explores all modeled error paths across multiple seeds
+- FDR fault exploration (§12.4) runs each spec under the faults over multiple seeds
 - The FDR verdict counts the seeds that recover from an injected fault and the seeds that do not
 - Multi-seed exploration (default 64 seeds) verifies behavior under different scheduling interleavings
 

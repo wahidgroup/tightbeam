@@ -33,3 +33,10 @@ pub use writer::MuxWriterDriver;
 pub(crate) use body::RelayFailure;
 #[cfg(feature = "tokio")]
 pub use transport::{MuxDrivers, SpawnedMux};
+
+#[cfg(feature = "testing")]
+pub use outbound::Outbound;
+#[cfg(all(feature = "testing", mux_rekey))]
+pub use shared::Expiry;
+#[cfg(feature = "testing")]
+pub use shared::{MuxShared, OpenRequest, RekeyPhase, StreamOutcome, StreamReservation};

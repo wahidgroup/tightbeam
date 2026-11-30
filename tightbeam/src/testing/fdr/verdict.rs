@@ -11,6 +11,8 @@ use crate::testing::specs::lts::{Event, State};
 use crate::testing::fdr::config::InjectedFaultRecord;
 #[cfg(feature = "testing-fdr")]
 use crate::testing::fdr::explorer::SeedResult;
+#[cfg(feature = "testing-fdr")]
+use crate::testing::fdr::subsys::ReachedFreedom;
 #[cfg(feature = "testing-fmea")]
 use crate::testing::fmea::FmeaReport;
 
@@ -74,6 +76,22 @@ impl Decision {
 		self
 	}
 
+	/// This decision of a freedom after a search of every reached state, which
+	/// found the freedom (`free`) or a counterexample.
+	///
+	/// The search is exact, so it decides an open freedom as well. An
+	/// assertion never made stays unmade, and a refuted one stays refuted.
+	#[cfg(feature = "testing-fdr")]
+	pub(crate) fn decided_by_search(self, free: bool) -> Self {
+		match self {
+			Self::NotAsserted | Self::Refuted => self,
+			Self::Holds | Self::Unknown => match free {
+				true => Self::Holds,
+				false => Self::Refuted,
+			},
+		}
+	}
+
 	/// This decision after the check found a counterexample.
 	///
 	/// An assertion never made stays unmade, so the verdict keeps the witness
@@ -94,18 +112,20 @@ impl Decision {
 pub struct FdrVerdict {
 	/// Divergence freedom, the absence of an infinite τ-loop.
 	///
-	/// A seed refutes it at a visited state from which a run of hidden events
-	/// reaches a cycle of hidden events, or at a run of more than
-	/// `max_internal_run` hidden events. A walk that stops at its budget of
-	/// states leaves an unrefuted freedom [`Decision::Unknown`].
+	/// - A seed refutes it at a visited state from which a run of hidden events reaches a cycle of
+	///   hidden events, or at a run of more than `max_internal_run` hidden events.
+	/// - A search of every reached state then decides an unrefuted freedom over the hidden cycles, as
+	///   [`FdrVerdict::deadlock_free`] states. `max_internal_run` bounds walks alone.
 	pub divergence_free: Decision,
 
 	/// Deadlock freedom, the absence of an unexpected STOP state.
 	///
-	/// A run under fault injection leaves it unasserted, because that run
-	/// measures what the faults cause. Such a run records a deadlock in
-	/// [`FdrVerdict::deadlock_witness`] alone. A walk that stops at its budget
-	/// of states leaves an unrefuted freedom [`Decision::Unknown`].
+	/// - A seed can refute it. A search of every reached state then decides an unrefuted freedom with
+	///   no sample.
+	/// - A subject with timing constraints keeps the decision of its walks, and a cut walk leaves it
+	///   [`Decision::Unknown`].
+	/// - A run under fault injection leaves it unasserted, because that run measures what the faults cause.
+	///   Such a run records a deadlock in [`FdrVerdict::deadlock_witness`] alone.
 	pub deadlock_free: Decision,
 
 	/// Schedulability, which holds when each configured spec that declares a
@@ -148,7 +168,8 @@ pub struct FdrVerdict {
 	pub trace_refinement_witness: Option<Trace>,
 
 	/// The witness of a failures refinement violation, a trace and refusal set
-	/// of Impl that Spec does not allow.
+	/// of Impl that Spec does not allow. A trace that Spec lacks comes with an
+	/// empty refusal set.
 	pub failures_refinement_witness: Option<Failure>,
 
 	/// The witness of a divergence refinement violation, a divergent trace of
@@ -160,18 +181,22 @@ pub struct FdrVerdict {
 	/// order, so the witness repeats from run to run.
 	pub determinism_witness: Option<(State, Event)>,
 
-	/// The witness of a divergence, the seed and the hidden events of the run
-	/// that diverges, when a seed diverged.
-	pub divergence_witness: Option<(u64, Vec<Event>)>,
+	/// The witness of a divergence: the hidden events of the run that
+	/// diverges, with the seed that ran it, or `None` for the seed when the
+	/// search of every reached state found it.
+	pub divergence_witness: Option<(Option<u64>, Vec<Event>)>,
 
-	/// The witness of a deadlock, the seed, the trace, and the state, when a
-	/// seed deadlocked.
-	pub deadlock_witness: Option<(u64, Trace, State)>,
+	/// The witness of a deadlock: the trace and the state, with the seed that
+	/// ran it, or `None` for the seed when the search of every reached state
+	/// found it.
+	pub deadlock_witness: Option<(Option<u64>, Trace, State)>,
 
 	/// The events that the subject can perform and no configured spec models.
 	///
-	/// Refinement projects them away before it compares the traces, so they
-	/// measure coverage, and [`FdrVerdict::outcome`] leaves them out.
+	/// Trace refinement projects them away before it compares the traces, so
+	/// they measure coverage there, and [`FdrVerdict::outcome`] leaves them
+	/// out. Failures and divergence refinement read them as events that the
+	/// spec never performs.
 	pub unmodelled_events: Vec<Event>,
 
 	/// The number of traces that the seeds explored.
@@ -227,6 +252,22 @@ impl FdrVerdict {
 			if *freedom == Decision::Holds {
 				*freedom = Decision::Unknown;
 			}
+		}
+	}
+
+	/// Decides each asserted freedom from a search of every reached state,
+	/// which no seed samples. A freedom that a seed refuted keeps the witness
+	/// of that seed.
+	#[cfg(feature = "testing-fdr")]
+	pub(crate) fn decide_reached(&mut self, reached: ReachedFreedom) {
+		self.deadlock_free = self.deadlock_free.decided_by_search(reached.deadlock.is_none());
+		if let (None, Some((trace, state))) = (&self.deadlock_witness, reached.deadlock) {
+			self.deadlock_witness = Some((None, trace, state));
+		}
+
+		self.divergence_free = self.divergence_free.decided_by_search(reached.divergence.is_none());
+		if let (None, Some(run)) = (&self.divergence_witness, reached.divergence) {
+			self.divergence_witness = Some((None, run));
 		}
 	}
 
@@ -351,7 +392,7 @@ impl FdrVerdict {
 			#[cfg(feature = "testing-fault")]
 			SeedResult::Divergence(_trace, _state, hidden, faults) => {
 				self.divergence_free = self.divergence_free.refute();
-				self.divergence_witness = Some((seed, hidden.clone()));
+				self.divergence_witness = Some((Some(seed), hidden.clone()));
 				self.failing_seed = Some(seed);
 				if !faults.is_empty() {
 					self.error_recovery_failed += 1;
@@ -361,13 +402,13 @@ impl FdrVerdict {
 			#[cfg(not(feature = "testing-fault"))]
 			SeedResult::Divergence(_trace, _state, hidden) => {
 				self.divergence_free = self.divergence_free.refute();
-				self.divergence_witness = Some((seed, hidden.clone()));
+				self.divergence_witness = Some((Some(seed), hidden.clone()));
 				self.failing_seed = Some(seed);
 			}
 			#[cfg(feature = "testing-fault")]
 			SeedResult::Deadlock(trace, state, faults) => {
 				self.deadlock_free = self.deadlock_free.refute();
-				self.deadlock_witness = Some((seed, trace.clone(), *state));
+				self.deadlock_witness = Some((Some(seed), trace.clone(), *state));
 				self.failing_seed = Some(seed);
 				if !faults.is_empty() {
 					self.error_recovery_failed += 1;
@@ -377,7 +418,7 @@ impl FdrVerdict {
 			#[cfg(not(feature = "testing-fault"))]
 			SeedResult::Deadlock(trace, state) => {
 				self.deadlock_free = self.deadlock_free.refute();
-				self.deadlock_witness = Some((seed, trace.clone(), *state));
+				self.deadlock_witness = Some((Some(seed), trace.clone(), *state));
 				self.failing_seed = Some(seed);
 			}
 			#[cfg(feature = "testing-fault")]

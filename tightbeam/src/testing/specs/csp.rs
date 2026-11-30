@@ -45,8 +45,9 @@ pub use super::lts::{Action, Alphabet, CspValidationResult, CspViolation, Event,
 /// names, so each distinct name leaks once (CWE-401).
 static INTERN_POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
 
-/// Promotes a runtime string to `&'static str` through [`INTERN_POOL`].
-pub(crate) fn intern<S>(name: S) -> &'static str
+/// Promotes a runtime string to `&'static str`, the form that a [`State`] or
+/// an [`Event`] holds. The intern pool leaks each distinct name once.
+pub fn intern<S>(name: S) -> &'static str
 where
 	S: AsRef<str> + Into<String>,
 {
@@ -625,8 +626,8 @@ impl Process {
 	/// The events `other` makes observable that this process models in
 	/// neither alphabet, sorted by name.
 	///
-	/// This process neither permits nor forbids them, so they count as model
-	/// coverage and not as a violation.
+	/// A trace refinement against this process neither permits nor forbids
+	/// them, so they count as model coverage there and not as a violation.
 	#[cfg(any(test, feature = "testing-fdr"))]
 	pub(crate) fn unmodelled(&self, other: &Self) -> Vec<Event> {
 		let mut found: Vec<Event> = other
@@ -917,15 +918,24 @@ impl Process {
 	/// # Ok::<(), Box<dyn core::error::Error>>(())
 	/// ```
 	pub fn failure_refusals(&self, state: State) -> Option<HashSet<Event>> {
+		self.failure_refusals_over(state, &self.observable)
+	}
+
+	/// The refusal set of [`Self::failure_refusals`] over `alphabet`, so an
+	/// event of `alphabet` that this process never performs is refused.
+	///
+	/// A failures refinement compares two refusal sets over one alphabet, the
+	/// events of both processes.
+	pub(crate) fn failure_refusals_over(&self, state: State, alphabet: &HashSet<Event>) -> Option<HashSet<Event>> {
 		if self.is_terminal(state) {
-			return Some(self.observable.clone());
+			return Some(alphabet.clone());
 		}
 		if !self.is_stable(state) {
 			return None;
 		}
 
 		let offers = self.offers(state);
-		let refused = self.observable.difference(&offers).copied().collect();
+		let refused = alphabet.difference(&offers).copied().collect();
 		Some(refused)
 	}
 
