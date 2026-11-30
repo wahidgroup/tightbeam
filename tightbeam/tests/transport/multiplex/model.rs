@@ -326,7 +326,9 @@ impl Connection {
 			}
 			Step::RenewalExpire => self.expire_renewal(),
 			Step::HardFloor => {
-				let _ = self.shared.park_hard_floor();
+				// The record counters stay outside the model, so the records
+				// left always carry the owed chunks and the ack.
+				let _ = self.shared.park_hard_floor(u64::MAX);
 			}
 			Step::GoAwaySend => {
 				let _ = self.shared.begin_shutdown();

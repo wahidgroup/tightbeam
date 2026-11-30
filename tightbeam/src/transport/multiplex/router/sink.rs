@@ -146,7 +146,7 @@ impl RequestSink {
 	pub async fn close(mut self) -> TransportResult<()> {
 		// The empty trailer is still one credit-gated record.
 		if let SinkStream::Opened(stream_id) = self.stream {
-			self.link.shared().add_send_records(stream_id, 1);
+			self.link.shared().add_send_records(stream_id, 1).await;
 		}
 
 		// The sink counts as closed only once the trailer reached
@@ -192,7 +192,7 @@ impl RequestSink {
 		// already-open stream extends it push by push.
 		let records = self.link.shared().records_for(payload.len());
 		if let SinkStream::Opened(stream_id) = self.stream {
-			self.link.shared().add_send_records(stream_id, records);
+			self.link.shared().add_send_records(stream_id, records).await;
 		}
 
 		let chunk_size = self.link.shared().send_chunk_size.get();
@@ -276,7 +276,7 @@ pub struct ReplySink {
 impl ReplySink {
 	pub(crate) fn new(stream_id: u32, link: MuxLink) -> Self {
 		// Streamed replies learn their length push by push.
-		link.shared().register_send_stream(stream_id, 0);
+		link.shared().register_send_stream(stream_id);
 
 		Self { stream_id, link }
 	}
@@ -309,7 +309,7 @@ impl ReplySink {
 		}
 
 		let records = self.link.shared().records_for(payload.len());
-		self.link.shared().add_send_records(self.stream_id, records);
+		self.link.shared().add_send_records(self.stream_id, records).await;
 
 		for chunk in payload.chunks(chunk_size) {
 			let envelope = TransportEnvelope::from(MuxDataPackage::new(self.stream_id, false, chunk)?);

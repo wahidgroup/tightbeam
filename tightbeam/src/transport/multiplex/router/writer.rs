@@ -383,10 +383,7 @@ where
 			if remaining > drain_floor {
 				return Ok(());
 			}
-			// The released chunks precede the ack, so the floor holds them only
-			// while the records left carry them and the ack.
-			let owed_and_ack_fit = remaining > self.shared.unsent_chunks();
-			if owed_and_ack_fit && self.shared.park_hard_floor() {
+			if self.shared.park_hard_floor(remaining) {
 				return Ok(());
 			}
 		}
@@ -761,7 +758,8 @@ mod tests {
 	async fn at_the_record_limit(records: u64) -> TransportResult<(bool, bool, bool)> {
 		let shared = MuxShared::fixture(MuxRole::Client, &MuxSettings::symmetric(FIXTURE_PEER_CAP));
 		shared.enter_renewal(|| Some(())).expect("an idle connection enters renewal");
-		shared.register_send_stream(1, OWED);
+		shared.register_send_stream(1);
+		shared.add_send_records(1, OWED).await;
 
 		let (_queue, commands) = mpsc::channel(1);
 		let mut driver = MuxWriterDriver::new(BoundedSink(records), commands, Arc::clone(&shared), 3);

@@ -36,6 +36,7 @@ Reporters are credited in the advisory and release notes unless they prefer anon
 
 - `RUSTSEC-2024-0436`, accepted 2026-06-02: `paste` is archived because it is complete. The advisory claims no vulnerability, and no replacement is required.
 - `RUSTSEC-2026-0387`, accepted 2026-10-23: `crypto-bigint` 0.5.5 has timing variability in operations meant to run in constant time. The fixed release needs the RustCrypto line built on `der` 0.8, and the stable releases this crate depends on, `cms` among them, still use `der` 0.7. Of the four affected operation classes, only subtraction runs on secret values here, in ECDSA signing, ECDH, and key generation.
+- `RUSTSEC-2026-0620`, accepted 2026-11-29: the AVX-512 backend of `curve25519-dalek` 4.1.3 can compute a wrong scalar multiplication on an attacker-chosen Edwards or Ristretto point. The published crate does not depend on it. The dev-dependency `x25519-dalek` 2.0.1 brings it in for the X25519 seam test, and the advisory names the x-only multiplication of `x25519-dalek` as unaffected. Release 4.1.3 selects that backend only on a nightly compiler. The fixed `curve25519-dalek` 5.1 comes through `x25519-dalek` 3, which needs the `rand_core` 0.10 line that the stable releases this crate depends on still precede.
 
 ## Accepted risks
 

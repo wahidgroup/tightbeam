@@ -356,8 +356,9 @@ struct MuxState {
 	/// leaves `Idle`.
 	rekey: RekeyPhase,
 	/// `true` while a renewal is in flight with send records down to the
-	/// drain headroom. New streams park until the renewal ends, and data
-	/// chunks park until the response arrives.
+	/// drain headroom. New streams and new owed records park until the
+	/// `RekeyAck` or the end of the renewal lifts it, and data chunks park
+	/// until the response arrives.
 	rekey_hard_floor: bool,
 	/// Whether this endpoint opens renewals: rekey materials are attached in
 	/// a role that opens them. [`MuxShared::mark_rekey_attached`] derives it
@@ -685,19 +686,13 @@ impl MuxShared {
 		}
 	}
 
-	/// Registers the sender-side ledger for a stream about to carry
-	/// `chunks` outbound chunk records.
-	pub fn register_send_stream(&self, stream_id: u32, chunks: u64) {
+	/// Registers an empty sender-side ledger for a stream about to carry
+	/// outbound chunk records, which [`Self::add_send_records`] then owes.
+	pub fn register_send_stream(&self, stream_id: u32) {
 		let mut state = self.lock();
-		state.unsent_chunks = state.unsent_chunks.saturating_add(chunks);
 		state.send_streams.insert(
 			stream_id,
-			SendStream {
-				sent: 0,
-				limit: self.initial_send_credit,
-				unsent: chunks,
-				credit_wakers: Vec::new(),
-			},
+			SendStream { sent: 0, limit: self.initial_send_credit, unsent: 0, credit_wakers: Vec::new() },
 		);
 	}
 
@@ -708,18 +703,40 @@ impl MuxShared {
 		Self::drop_send_stream(&mut state, stream_id);
 	}
 
-	/// Extends a registered sender ledger by `chunks` outbound records.
+	/// Extends a registered sender ledger by `chunks` outbound records, or
+	/// parks `cx` while the rekey hard floor holds.
 	///
 	/// Streamed replies learn their length one push at a time. When the
 	/// ledger is gone, the stream already resolved through a cancel or a
 	/// failure, and the send path reports that itself.
-	pub fn add_send_records(&self, stream_id: u32, chunks: u64) {
+	///
+	/// # Rekey floor
+	///
+	/// The writer parks the floor only while the records left carry the owed
+	/// chunks and the `RekeyAck`, and the ack waits for each owed chunk. Owed
+	/// records therefore grow only while the floor is down. A record that
+	/// waits here registers once the ack or the end of the renewal lifts the
+	/// floor.
+	pub fn poll_add_send_records(&self, stream_id: u32, chunks: u64, cx: &mut Context<'_>) -> Poll<()> {
 		let mut state = self.lock();
+		if state.rekey_hard_floor {
+			park_waker(&mut state.rekey_wakers, cx);
+			return Poll::Pending;
+		}
+
 		let Some(stream) = state.send_streams.get_mut(&stream_id) else {
-			return;
+			return Poll::Ready(());
 		};
 		stream.unsent = stream.unsent.saturating_add(chunks);
 		state.unsent_chunks = state.unsent_chunks.saturating_add(chunks);
+
+		Poll::Ready(())
+	}
+
+	/// Extends a registered sender ledger by `chunks` outbound records once
+	/// the rekey hard floor is down, through [`Self::poll_add_send_records`].
+	pub async fn add_send_records(&self, stream_id: u32, chunks: u64) {
+		poll_fn(|cx| self.poll_add_send_records(stream_id, chunks, cx)).await
 	}
 
 	/// Consumes one unit of stream credit under the lock, or parks.
@@ -1113,10 +1130,10 @@ impl MuxShared {
 		state.wake_rekey_waiters();
 	}
 
-	/// Parks new streams and data chunks, because send records are down to the
-	/// drain headroom while a renewal is in flight. The response releases the
-	/// owed chunks, and what else remains is reserved for control and the
-	/// exchange legs.
+	/// Parks new streams, new owed records, and data chunks, because send
+	/// records are down to the drain headroom while a renewal is in flight. The
+	/// response releases the owed chunks, and what else remains is reserved for
+	/// control and the exchange legs.
 	///
 	/// # Phase check
 	///
@@ -1125,10 +1142,19 @@ impl MuxShared {
 	/// closed the renewal would park data until the connection died. With the
 	/// phase `Idle` it leaves the floor down and returns `false`, and the
 	/// caller falls through to the drain decision.
+	///
+	/// # Fit check
+	///
+	/// The released chunks precede the `RekeyAck`, so the floor parks only
+	/// while the `remaining` send records carry each owed chunk and the ack.
+	/// The count and the park share the lock, and owed records stop growing
+	/// at the park, so the chunks that the park counts are the chunks that
+	/// the ack waits for. Otherwise it returns `false`.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	pub fn park_hard_floor(&self) -> bool {
+	pub fn park_hard_floor(&self, remaining: u64) -> bool {
 		let mut state = self.lock();
-		if !state.rekey.in_flight() {
+		let owed_and_ack_fit = remaining > state.unsent_chunks;
+		if !state.rekey.in_flight() || !owed_and_ack_fit {
 			return false;
 		}
 
@@ -2529,12 +2555,19 @@ mod tests {
 		settings.with_send_budget(send_budget)
 	}
 
+	/// Registers a ledger for `stream_id` that owes `chunks` records.
+	fn owe(shared: &MuxShared, stream_id: u32, chunks: u64) {
+		shared.register_send_stream(stream_id);
+		// The setups leave the rekey floor down, so the records register at once.
+		let _ = shared.poll_add_send_records(stream_id, chunks, &mut noop_cx());
+	}
+
 	/// A chunk parks at the credit limit of its stream and resumes on a
 	/// grant.
 	#[test]
 	fn a_chunk_parks_at_its_credit_limit_and_resumes_on_a_grant() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(1, None));
-		shared.register_send_stream(1, 2);
+		owe(&shared, 1, 2);
 
 		let first = shared.poll_send_chunk(1, &mut noop_cx());
 		let parked = FlagWake::parked();
@@ -2554,7 +2587,7 @@ mod tests {
 	fn a_chunk_at_its_limit_fails_after_a_connection_failure() {
 		let shared = MuxShared::fixture(MuxRole::Server, &metered_settings(1, None));
 		shared.fail_all_pending();
-		shared.register_send_stream(2, 2);
+		owe(&shared, 2, 2);
 
 		let first = shared.poll_send_chunk(2, &mut noop_cx());
 		let at_limit = shared.poll_send_chunk(2, &mut noop_cx());
@@ -2613,7 +2646,7 @@ mod tests {
 	#[test]
 	fn a_chunk_fails_after_its_ledger_drops() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(1, None));
-		shared.register_send_stream(1, 1);
+		owe(&shared, 1, 1);
 		shared.finish_send_stream(1);
 		assert!(matches!(
 			shared.poll_send_chunk(1, &mut noop_cx()),
@@ -2626,7 +2659,7 @@ mod tests {
 	#[test]
 	fn a_grant_below_the_limit_leaves_the_limit() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
-		shared.register_send_stream(1, 4);
+		owe(&shared, 1, 4);
 		shared.apply_credit_grant(1, 1);
 
 		let mut cx = noop_cx();
@@ -2639,8 +2672,8 @@ mod tests {
 	#[test]
 	fn unsent_chunks_track_each_send_and_each_finished_stream() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(8, None));
-		shared.register_send_stream(1, 3);
-		shared.register_send_stream(3, 2);
+		owe(&shared, 1, 3);
+		owe(&shared, 3, 2);
 		assert_eq!(shared.unsent_chunks(), 5);
 
 		let mut cx = noop_cx();
@@ -2731,6 +2764,10 @@ mod tests {
 		assert!(matches!(shared.debit_send_budget(u64::MAX, false), Ok(BudgetStanding::Healthy)));
 	}
 
+	/// The send records left that carry one owed chunk and the `RekeyAck`.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	const ONE_CHUNK_AND_ACK: u64 = 2;
+
 	/// Puts a client-side shared state into an in-flight renewal.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	fn begin_client_renewal(shared: &MuxShared) {
@@ -2802,9 +2839,9 @@ mod tests {
 	#[test]
 	fn the_hard_floor_releases_owed_chunks_once_the_ack_waits_on_them() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
-		shared.register_send_stream(1, 1);
+		owe(&shared, 1, 1);
 		begin_client_renewal(&shared);
-		assert!(shared.park_hard_floor());
+		assert!(shared.park_hard_floor(ONE_CHUNK_AND_ACK));
 
 		let (mut outbound, _outbound_rx) = mpsc::channel(4);
 		let ping = MuxPingPackage::new(false, 0);
@@ -2815,12 +2852,58 @@ mod tests {
 
 		assert!(shared.admit_rekey_response());
 		assert!(parked.woken());
-		assert!(shared.park_hard_floor());
+		assert!(shared.park_hard_floor(ONE_CHUNK_AND_ACK));
 
 		let enqueued = shared.poll_send_enqueue(1, &mut outbound, &mut slot, &mut noop_cx());
 		let ack_due = shared.poll_ack_due(&noop_cx());
 		assert!(matches!(enqueued, Poll::Ready(Ok(()))));
 		assert!(ack_due);
+	}
+
+	/// A record that a stream owes after the park, such as the trailer of a
+	/// closed request sink, waits until the `RekeyAck` lifts the floor. The ack
+	/// then trails the chunk that the park counted alone, and keeps the record
+	/// that the park counted for it.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[test]
+	fn a_record_owed_past_the_park_waits_for_the_ack() {
+		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(4, None));
+		owe(&shared, 1, 1);
+		begin_client_renewal(&shared);
+		assert!(shared.park_hard_floor(ONE_CHUNK_AND_ACK));
+
+		let before_response = shared.poll_add_send_records(1, 1, &mut noop_cx());
+		assert!(shared.admit_rekey_response());
+
+		let (mut outbound, _outbound_rx) = mpsc::channel(4);
+		let mut owed = Some(TransportEnvelope::from(MuxPingPackage::new(false, 0)));
+		let enqueued = shared.poll_send_enqueue(1, &mut outbound, &mut owed, &mut noop_cx());
+		let ack_due = shared.poll_ack_due(&noop_cx());
+		let trailer = FlagWake::parked();
+		let before_ack = shared.poll_add_send_records(1, 1, &mut trailer.cx());
+		shared.mark_ack_written();
+
+		let after_ack = shared.poll_add_send_records(1, 1, &mut trailer.cx());
+		assert!(matches!(enqueued, Poll::Ready(Ok(()))));
+		assert!(trailer.woken());
+		assert_eq!(
+			(before_response, ack_due, before_ack, after_ack),
+			(Poll::Pending, true, Poll::Pending, Poll::Ready(()))
+		);
+		assert_eq!(shared.unsent_chunks(), 1);
+	}
+
+	/// The park counts the owed chunks under its lock, so records that cannot
+	/// carry each owed chunk and the `RekeyAck` leave the floor down.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[test]
+	fn the_hard_floor_stays_down_when_the_owed_chunks_and_ack_cannot_fit() {
+		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
+		owe(&shared, 1, 1);
+		begin_client_renewal(&shared);
+
+		let parked = shared.park_hard_floor(ONE_CHUNK_AND_ACK - 1);
+		assert_eq!((parked, shared.lock().rekey_hard_floor), (false, false));
 	}
 
 	/// The writer observes a renewal in flight, then parks the floor, and the
@@ -2831,13 +2914,13 @@ mod tests {
 	#[test]
 	fn the_hard_floor_stays_down_once_the_renewal_closed() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
-		shared.register_send_stream(1, 1);
+		owe(&shared, 1, 1);
 		begin_client_renewal(&shared);
 
 		// The reader abandons the renewal after the writer saw it in flight.
 		shared.finish_renewal();
 
-		assert!(!shared.park_hard_floor());
+		assert!(!shared.park_hard_floor(ONE_CHUNK_AND_ACK));
 
 		let (mut outbound, _outbound_rx) = mpsc::channel(4);
 		let ping = MuxPingPackage::new(false, 0);
