@@ -1009,14 +1009,14 @@ impl MemoryGossipJournal {
 	///
 	/// Zero means every retained rumor's delivery is complete.
 	/// [`GossipJournal::pending_local`] leaves out a claimed rumor, in flight
-	/// and off the retry set before its delivery ends, so a convergence
-	/// assertion reads this count instead.
+	/// and off the retry set before its delivery ends, so a test of a retired
+	/// rumor reads this count beside it.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the journal lock is poisoned.
-	#[cfg(any(test, feature = "testing"))]
-	pub fn undelivered_local(&self, now: UnixMillis) -> Result<usize, ClusterError> {
+	#[cfg(test)]
+	fn undelivered_local(&self, now: UnixMillis) -> Result<usize, ClusterError> {
 		let mut entries = self.entries.lock()?;
 
 		Self::prune(&mut entries, self.retention, now);
@@ -1108,6 +1108,16 @@ impl GossipConfig {
 	/// fetch can return a rumor past it.
 	pub(crate) fn seen_window(&self) -> FreshnessWindow {
 		FreshnessWindow::new(self.seen_ttl)
+	}
+
+	/// Clamps [`Self::seen_ttl`] to the retention of [`Self::journal`].
+	///
+	/// The freshness window MUST stay within journal retention (CWE-294).
+	pub(crate) fn clamp_to_retention(&mut self) {
+		let retention = self.journal.retention();
+		if self.seen_ttl > retention {
+			self.seen_ttl = retention;
+		}
 	}
 }
 

@@ -493,7 +493,7 @@ impl ServletRegistry {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::colony::cluster::{InstanceMetrics, LoadBalancer, RoundRobin, SharedId};
+	use crate::colony::cluster::SharedId;
 	use crate::colony::protocol::ServletInfo;
 	use crate::colony::urn::ColonyNamespace;
 	use crate::tb_cases;
@@ -592,39 +592,6 @@ mod tests {
 		assert!(matches!(outcome, ForwardOutcome::PeerGarbled));
 		assert!(!outcome.proves_undelivered());
 		Ok(())
-	}
-
-	/// A balancer that answers with an index past the pool.
-	///
-	/// Each house balancer picks inside the pool, so an implementor's own
-	/// balancer is the one source of an index past it.
-	struct RogueBalancer;
-
-	impl LoadBalancer for RogueBalancer {
-		fn select(&self, _candidates: &[InstanceMetrics]) -> Option<usize> {
-			Some(usize::MAX)
-		}
-	}
-
-	/// A config whose draws go through `balancer`.
-	fn config_balancing_with(balancer: Arc<dyn LoadBalancer>) -> ClusterConfig {
-		let mut config = ClusterConfig::fixture();
-		config.load_balancer = balancer;
-		config
-	}
-
-	// A draw refuses an index past the pool, and returns the entry the
-	// balancer selects. A fresh round robin selects the first entry.
-	tb_cases! {
-		fn a_draw_returns_what_the_balancer_selects((balancer, dialed): (Arc<dyn LoadBalancer>, Option<&[u8]>)) {
-			let entries = vec![Arc::new(first_peer())];
-			let picked = config_balancing_with(balancer).pick_instance(&entries);
-			assert_eq!(picked.map(|entry| entry.dial_target().as_bytes()), dialed);
-		}
-		cases {
-			out_of_range_refused => (Arc::new(RogueBalancer), None),
-			first_selected => (Arc::new(RoundRobin::default()), Some(b"192.0.2.1:9001".as_slice())),
-		}
 	}
 
 	/// A local splice opens a local route on the hive plane.

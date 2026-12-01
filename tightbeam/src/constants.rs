@@ -1031,4 +1031,26 @@ mod tests {
 		let free = pairwise_prefix_free(&labels);
 		assert!(!free);
 	}
+
+	// Each domain constant holds the value that its keys and signatures derive
+	// under.
+	crate::tb_cases! {
+		fn a_domain_constant_keeps_its_value((constant, expected): (&[u8], &[u8])) {
+			assert_eq!(constant, expected);
+		}
+		cases {
+			opening_ukm_label => (TIGHTBEAM_OPENING_UKM_LABEL, b"tb/handshake/opening/ukm/v1"),
+			session_kdf_info => (TIGHTBEAM_SESSION_KDF_INFO, b"tb/session/kdf/v1"),
+			server_finished_domain => (TIGHTBEAM_SERVER_FINISHED_DOMAIN, b"tb/handshake/finished/server/v1"),
+			client_finished_domain => (TIGHTBEAM_CLIENT_FINISHED_DOMAIN, b"tb/handshake/finished/client/v1"),
+			ack_key_id_domain => (TIGHTBEAM_ACK_KEY_ID_DOMAIN, b"tb/handshake/ack/kekid/v1"),
+			frame_ukm_label => (TIGHTBEAM_FRAME_UKM_LABEL, b"tb/frame/ukm/v1"),
+			record_key_id_domain => (TIGHTBEAM_RECORD_KEY_ID_DOMAIN, b"tb/session/record/kekid/v1"),
+			closing_kdf_info => (TIGHTBEAM_CLOSING_KDF_INFO, b"tb/session/kdf/closing/v1"),
+			closing_key_id_domain => (TIGHTBEAM_CLOSING_KEY_ID_DOMAIN, b"tb/handshake/closing/kekid/v1"),
+			client_finished_key_info => (TIGHTBEAM_CLIENT_FINISHED_KEY_INFO, b"tb/handshake/finished/client/mac/v1"),
+			server_finished_key_info => (TIGHTBEAM_SERVER_FINISHED_KEY_INFO, b"tb/handshake/finished/server/mac/v1"),
+			hybrid_exchange_label => (TIGHTBEAM_HYBRID_EXCHANGE_LABEL, b"tb/exchange/hybrid/v1"),
+		}
+	}
 }

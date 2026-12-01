@@ -7,6 +7,7 @@
 //! - [`listener`](super::listener) runs it on its own listener, with
 //!   [`blocking_echo_one`] and [`client_trusting`].
 //! - The house provider runs the same exchange here, beside them.
+//! - The blocking `server!` form serves the house provider here, in the clear and through its handshake.
 //! - [`OutsideStream`] brings a blocking stream of its own, whose expired
 //!   timeout the transport reports as `DeadlineExceeded`.
 //! - [`ExpiredStream`] raises each kind of error that an expired timeout raises.
@@ -126,6 +127,65 @@ async fn the_house_provider_runs_the_blocking_transport() -> TestResult {
 	let server = TestIdentity::insecure_fixed();
 	let exchange = blocking_exchange::<DefaultCryptoProvider>(server, "house-blocking").await?;
 	assert_eq!(exchange.received, exchange.sent);
+	Ok(())
+}
+
+/// Serves `listener` with the blocking `server!` form on a std thread
+/// outside a tokio runtime, and answers each frame with itself.
+///
+/// The thread runs until the test process exits, because
+/// [`BlockingAcceptPlane::accept_on`] accepts for as long as its thread
+/// runs.
+///
+/// [`BlockingAcceptPlane::accept_on`]: tightbeam::transport::accept::BlockingAcceptPlane::accept_on
+fn serve_blocking<P: HandshakeProvider>(listener: TcpListener<NetTcpListener, P>) {
+	thread::spawn(move || {
+		tightbeam::server! {
+			TcpListener<NetTcpListener, P>: listener,
+			handle: |frame: Frame| async move { Ok(Some(frame)) }
+		}
+	});
+}
+
+/// A loopback socket on a free port, and the address it binds.
+fn loopback_socket() -> (NetTcpListener, SocketAddr) {
+	let socket = NetTcpListener::bind("127.0.0.1:0").expect("a loopback port binds");
+	let addr = socket.local_addr().expect("a bound socket has an address");
+	(socket, addr)
+}
+
+/// A blocking `server!` form serves a cleartext connection on the threads
+/// of its accept plane, which run outside a tokio runtime.
+#[tokio::test]
+async fn a_blocking_server_serves_in_the_clear_with_no_runtime() -> TestResult {
+	let (socket, addr) = loopback_socket();
+	serve_blocking(TcpListener::<_, DefaultCryptoProvider>::from_listener_cleartext(socket));
+
+	let stream = NetTcpStream::connect(addr)?;
+	let mut client = TcpTransport::new(stream, EndpointConfig::<DefaultCryptoProvider>::cleartext());
+	let frame = TestFrame::v0(Some("blocking-clear"), None);
+
+	let echoed = client.emit(frame.clone(), None).await?;
+	assert_eq!(echoed, Some(frame));
+	Ok(())
+}
+
+/// A blocking `server!` form completes the server handshake on the
+/// threads of its accept plane, which run outside a tokio runtime, and
+/// serves the frame that follows it.
+#[tokio::test]
+async fn a_blocking_server_runs_the_handshake_with_no_runtime() -> TestResult {
+	let identity = TestIdentity::insecure_fixed();
+	let certificate = identity.certificate().to_owned();
+	let (listener, addr) = blocking_listener_under::<DefaultCryptoProvider>(identity).await;
+
+	serve_blocking(listener);
+
+	let mut client = client_trusting::<DefaultCryptoProvider>(addr, &certificate);
+	let frame = TestFrame::v0(Some("blocking-sealed"), None);
+
+	let echoed = client.emit(frame.clone(), None).await?;
+	assert_eq!(echoed, Some(frame));
 	Ok(())
 }
 

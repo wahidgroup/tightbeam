@@ -877,7 +877,7 @@ mod tests {
 	use crate::der::{Decode, Encode, ErrorKind, Length, Tag};
 	use crate::hex;
 	use crate::testing::fixtures::{der_round_trip, poison, TestClock, TestTrace};
-	use crate::trace::{ConsumedTrace, TraceCollector};
+	use crate::trace::TraceCollector;
 
 	/// The trace hash of [`artifact_of_one_event`], which Python's `hashlib`
 	/// computed over the DER of its event, written by hand from the `TbEvent`
@@ -1090,7 +1090,7 @@ mod tests {
 	/// The artifact of the trace that drains `collector`, against the zero
 	/// spec hash.
 	fn artifact_of(collector: &TraceCollector) -> EvidenceArtifact {
-		let artifact = EvidenceArtifact::of([0u8; 32], &ConsumedTrace::drained_from(collector));
+		let artifact = EvidenceArtifact::of([0u8; 32], &TestTrace::drained_from(collector));
 		artifact.expect("the events of a test trace encode as DER")
 	}
 

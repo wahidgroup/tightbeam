@@ -350,7 +350,7 @@ mod tests {
 			..FdrConfig::default()
 		};
 
-		let verdict = link.verdict_under(config);
+		let verdict = TestProcess::verdict_under(&link, config);
 		verdict.fmea_report.map(|report| report.failure_modes).unwrap_or_default()
 	}
 

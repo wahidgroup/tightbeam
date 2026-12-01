@@ -603,6 +603,7 @@ impl EventCountContract {
 mod tests {
 	use super::TBSpec;
 	use crate::error::{ReceivedExpectedError, TightBeamError};
+	use crate::testing::fixtures::TestTrace;
 	use crate::testing::macros::{AssertSpecBuilder, BuiltAssertSpec};
 	use crate::testing::specs::{AssertionViolationDetail, EventOrderViolationDetail, SpecViolation};
 	use crate::testing::TestFrame;
@@ -612,8 +613,6 @@ mod tests {
 
 	#[cfg(feature = "instrument")]
 	use crate::instrumentation::{events, TbInstrumentationConfig};
-	#[cfg(feature = "instrument")]
-	use crate::testing::fixtures::TestTrace;
 	#[cfg(feature = "instrument")]
 	use crate::testing::specs::EventCountMismatchDetail;
 
@@ -673,7 +672,7 @@ mod tests {
 
 	/// A trace that records `STEP` `count` times.
 	fn steps(count: usize) -> ConsumedTrace {
-		ConsumedTrace::recording(vec![STEP; count])
+		TestTrace::recording(vec![STEP; count])
 	}
 
 	/// A spec that requires `FIRST` and then `SECOND`, once each.
@@ -706,7 +705,7 @@ mod tests {
 			collector.emit(events::GATE_ACCEPT, "Ok");
 		}
 
-		ConsumedTrace::drained_from(&collector)
+		TestTrace::drained_from(&collector)
 	}
 
 	// A spec judges a run by its assertions, their order, its response, and
@@ -721,12 +720,12 @@ mod tests {
 			that_meets_its_assertions => (OneStepSpec::latest(), steps(1), Ok(())),
 			that_records_its_ordered_labels_in_order => (
 				&first_then_second(),
-				ConsumedTrace::recording([FIRST, SECOND]),
+				TestTrace::recording([FIRST, SECOND]),
 				Ok(()),
 			),
 			that_records_its_ordered_labels_out_of_order => (
 				&first_then_second(),
-				ConsumedTrace::recording([SECOND, FIRST]),
+				TestTrace::recording([SECOND, FIRST]),
 				Err(SpecViolation::AssertionOrderViolation(EventOrderViolationDetail {
 					expected_kind: SECOND,
 					position: 1,

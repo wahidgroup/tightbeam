@@ -10,7 +10,8 @@ use tokio::task::JoinHandle;
 use tightbeam::colony::cluster::EdgePlane;
 use tightbeam::colony::hive::{HiveContext, HiveContextImpl};
 use tightbeam::crypto::x509::policy::{CertificateValidation, DirectTrustValidator};
-use tightbeam::testing::TestDigest;
+use tightbeam::testing::{TestDigest, TestFrame};
+use tightbeam::transport::TransportError;
 use tightbeam::{cluster, servlet};
 
 #[cfg(feature = "instrument")]
@@ -984,20 +985,13 @@ const SIBLING_POOL_CONNECTIONS: NonZeroUsize = match NonZeroUsize::new(2) {
 /// `address`, which answers under that identity too. A dial that the routes
 /// refuse records on `trace`.
 fn sibling_routes(trace: &TraceCollector, certs: &ClusterTestCerts, address: impl AsRef<str>) -> Arc<dyn HiveContext> {
-	let address = address.as_ref();
 	let mux_offer = Some(Arc::new(TransportOffer::mux(8)));
 	let config = PoolConfig { idle_timeout: None, max_connections: SIBLING_POOL_CONNECTIONS, mux_offer };
 	let pool = ConnectionPool::<TokioListener>::builder().with_config(config);
 	let pool = pool.with_trust_store(Arc::clone(&certs.trust)).build();
 
 	let routes = HiveContextImpl::new(Arc::new(pool)).with_trace(trace.share());
-	let sibling_type = servlet_urn("sibling");
-	let instance = sibling_type.servlet_instance(address);
-	let instance = instance.expect("a servlet type URN yields an instance URN");
-	let instance_key = instance.canonical_bytes();
-	let type_key = sibling_type.canonical_bytes();
-	let route_address: Arc<[u8]> = Arc::from(address.as_bytes());
-	routes.add_route(instance_key, route_address, signer_of(&certs.cert), type_key);
+	route_sibling(&routes, certs, &servlet_urn("sibling"), address);
 
 	Arc::new(routes)
 }
@@ -1111,17 +1105,28 @@ tb_scenario! {
 /// reads the refusals of the context it built.
 #[tokio::test]
 async fn a_sibling_context_records_a_refused_dial_on_the_trace_it_was_given() -> TestResult {
-	let certs = cluster_certs();
-	let impostor_certs = stranger_gateway_certs();
 	let trace = TraceCollector::default();
-	let impostor_conf = servlet_tls_config(&impostor_certs)?;
-	let impostor = ImpostorServlet::start(Arc::new(TraceCollector::default()), impostor_conf).await?;
-	let trust = combined_trust(&[&certs.cert, &impostor_certs.cert]);
-	let pool = ConnectionPool::<TokioListener>::builder().with_trust_store(trust).build();
-	let routes = HiveContextImpl::new(Arc::new(pool)).with_trace(trace.share());
-	let sibling_type = servlet_urn("sibling");
-	let address = impostor.addr().to_string();
-	let instance = sibling_type.servlet_instance(&address)?;
+	let route = ImpostorRoute::start(PoolConfig::default()).await?.with_trace(&trace);
+
+	let refused = route.refused_call().await;
+	route.stop();
+
+	let mismatched = matches!(cluster_refusal(&refused), Some(ClusterError::PeerMismatch));
+	assert_eq!((mismatched, trace.recorded(events::CLUSTER_DIAL_REFUSED)), (true, 1));
+	Ok(())
+}
+
+/// Routes `sibling_type` on `routes` to the sibling at `address`, bound to
+/// the signer of the certificate of `certs`.
+fn route_sibling(
+	routes: &HiveContextImpl<TokioListener>,
+	certs: &ClusterTestCerts,
+	sibling_type: &Urn<'static>,
+	address: impl AsRef<str>,
+) {
+	let address = address.as_ref();
+	let instance = sibling_type.servlet_instance(address);
+	let instance = instance.expect("a servlet type URN yields an instance URN");
 	let route_address: Arc<[u8]> = Arc::from(address.as_bytes());
 	routes.add_route(
 		instance.canonical_bytes(),
@@ -1129,13 +1134,123 @@ async fn a_sibling_context_records_a_refused_dial_on_the_trace_it_was_given() ->
 		signer_of(&certs.cert),
 		sibling_type.canonical_bytes(),
 	);
+}
 
-	let frame = signed_work_frame(&certs.key, b"sibling-call").await?;
-	let refused = routes.call(&sibling_type, frame).await;
-	impostor.stop();
+/// The configuration of a pool that holds one connection, which it offers
+/// for multiplexing when `multiplexed` holds.
+fn one_connection(multiplexed: bool) -> PoolConfig {
+	let mux_offer = multiplexed.then(|| Arc::new(TransportOffer::mux(8)));
+	PoolConfig { idle_timeout: None, max_connections: NonZeroUsize::MIN, mux_offer }
+}
 
-	let mismatched = matches!(cluster_refusal(&refused), Some(ClusterError::PeerMismatch));
-	assert_eq!((mismatched, trace.recorded(events::CLUSTER_DIAL_REFUSED)), (true, 1));
+/// A sibling context whose `sibling` route an impostor answers.
+///
+/// - The pool trusts the scenario identity and the impostor, so a handshake with either completes.
+/// - The route names the signer of the scenario identity, so its dial refuses the impostor's answer.
+struct ImpostorRoute {
+	certs: ClusterTestCerts,
+	pool: Arc<ConnectionPool<TokioListener>>,
+	routes: HiveContextImpl<TokioListener>,
+	impostor: ImpostorServlet,
+}
+
+impl ImpostorRoute {
+	/// Starts the impostor, and routes `sibling` to it on a pool of `config`.
+	async fn start(config: PoolConfig) -> Result<Self, TightBeamError> {
+		let certs = cluster_certs();
+		let impostor_certs = stranger_gateway_certs();
+		let impostor_conf = servlet_tls_config(&impostor_certs)?;
+		let impostor = ImpostorServlet::start(Arc::new(TraceCollector::default()), impostor_conf).await?;
+		let trust = combined_trust(&[&certs.cert, &impostor_certs.cert]);
+		let pool = ConnectionPool::<TokioListener>::builder().with_config(config);
+		let pool = Arc::new(pool.with_trust_store(trust).build());
+
+		let routes = HiveContextImpl::new(Arc::clone(&pool));
+		route_sibling(&routes, &certs, &servlet_urn("sibling"), impostor.addr().to_string());
+		Ok(Self { certs, pool, routes, impostor })
+	}
+
+	/// This route, whose context records each dial it refuses on `trace`.
+	fn with_trace(self, trace: &TraceCollector) -> Self {
+		Self { routes: self.routes.with_trace(trace.share()), ..self }
+	}
+
+	/// Calls the `sibling` route, whose dial the impostor answers.
+	async fn refused_call(&self) -> Result<Frame, TightBeamError> {
+		let frame = signed_work_frame(&self.certs.key, b"refused-sibling").await?;
+		let sibling = servlet_urn("sibling");
+		self.routes.call(&sibling, frame).await
+	}
+
+	/// Stops the impostor.
+	fn stop(self) {
+		self.impostor.stop();
+	}
+}
+
+/// A sibling dial that another identity answers takes its connection out of
+/// the pool, so a later dial of the address meets whichever party answers it
+/// then.
+#[tokio::test]
+async fn a_refused_sibling_dial_leaves_the_pool() -> TestResult {
+	let route = ImpostorRoute::start(PoolConfig::default()).await?;
+
+	let refused = route.refused_call().await;
+	let pooled = route.pool.try_acquire(route.impostor.addr())?;
+	route.stop();
+
+	assert!(matches!(cluster_refusal(&refused), Some(ClusterError::PeerMismatch)));
+	assert!(pooled.is_none());
+	Ok(())
+}
+
+// A refused sibling dial gives back the slot of its connection, plain or
+// multiplexed, so a pool of one connection reaches the sibling that the next
+// call names. A refused multiplexed answer also takes its entry out of the
+// pool.
+tightbeam::tb_cases! {
+	async fn a_refused_sibling_dial_gives_back_its_slot(multiplexed: bool) -> TestResult {
+		let route = ImpostorRoute::start(one_connection(multiplexed)).await?;
+		let ping_conf = servlet_tls_config(&route.certs)?;
+		let ping = ClusterTestServlet::start(Arc::new(TraceCollector::default()), ping_conf).await?;
+		route_sibling(&route.routes, &route.certs, &servlet_urn("ping"), ping.addr().to_string());
+
+		let refused = route.refused_call().await;
+		let frame = signed_work_frame(&route.certs.key, b"admitted-sibling").await?;
+		let admitted = route.routes.call(&servlet_urn("ping"), frame).await;
+		ping.stop();
+		route.stop();
+
+		assert!(matches!((cluster_refusal(&refused), admitted), (Some(ClusterError::PeerMismatch), Ok(_))));
+		Ok(())
+	}
+	cases {
+		plain => false,
+		multiplexed => true,
+	}
+}
+
+/// A refused multiplexed answer drains and closes the connection that every
+/// lease of it shares, so the next emit of a lease that holds it fails.
+#[tokio::test]
+async fn a_refused_multiplexed_answer_drains_its_connection() -> TestResult {
+	let route = ImpostorRoute::start(one_connection(true)).await?;
+	let mut held = route.pool.connect(*route.impostor.addr()).await?;
+	let refused = route.refused_call().await;
+
+	// The refusal drains the shared connection on a task of its own, and the
+	// transport signals no end of that drain, so one yield lets the task run
+	// before the emit reads the connection.
+	tokio::task::yield_now().await;
+
+	let emitted = held.emit(TestFrame::v0(Some("after-refusal"), None), None).await;
+	route.stop();
+
+	assert!(matches!(cluster_refusal(&refused), Some(ClusterError::PeerMismatch)));
+	assert!(matches!(
+		emitted,
+		Err(TransportError::Draining | TransportError::ConnectionClosed)
+	));
 	Ok(())
 }
 

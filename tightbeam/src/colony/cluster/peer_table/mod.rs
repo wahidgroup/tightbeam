@@ -789,6 +789,18 @@ mod tests {
 		}
 	}
 
+	/// One socket spelled two ways is one entry, so an address that passes the
+	/// hint gate also passes the advertisement gate. An ad that spells its
+	/// socket verbosely installs routes under the canonical key, so a later
+	/// score or eviction lookup by that address finds them.
+	#[test]
+	fn an_ad_spelling_its_socket_verbosely_routes_under_the_canonical_key() {
+		let verbose = PeerAddress::fixture("[0:0:0:0:0:0:0:1]:9000");
+		let canonical = PeerAddress::fixture("[::1]:9000");
+		assert_eq!(verbose.route_bytes(), canonical.route_bytes());
+		assert_eq!(verbose.route_bytes().as_ref(), b"[::1]:9000");
+	}
+
 	// The unspecified address is its own class, because a connect to it
 	// lands on this host's loopback even when the allowlist names it (CWE-706).
 	tb_cases! {

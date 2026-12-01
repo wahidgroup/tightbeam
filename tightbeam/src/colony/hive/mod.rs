@@ -1446,18 +1446,41 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+	use core::sync::atomic::{AtomicBool, Ordering};
+
 	use super::fixtures::{echo_type, Probe};
 	use super::*;
 	use crate::crypto::profiles::DefaultCryptoProvider;
+	use crate::crypto::x509::error::CertificateValidationError::ExcludedKeyPurpose;
 	use crate::crypto::x509::store::TrustBuilder;
+	use crate::crypto::x509::CertificateSpec;
+	use crate::der::asn1::ObjectIdentifier;
+	use crate::der::oid::db::rfc5280::ANY_EXTENDED_KEY_USAGE;
 	use crate::tb_cases;
 	use crate::testing::fixtures::{TestIdentity, TestStore};
+	use crate::testing::{TestCertificate, TestKey, TestResult};
 
 	/// A registry that holds one probe at a fixed locator, which names
 	/// `signer` as the identity it answers under.
 	fn registry_holding(signer: Option<SignerIdentifier>) -> HashMapRegistry {
 		let probe = Probe::at(b"127.0.0.1:7003").signed(signer);
 		HashMapRegistry::holding(b"echo".to_vec(), probe.registration(echo_type()))
+	}
+
+	/// The map registry hands back the registration it replaces as a value
+	/// whose drop stops the servlet, so a caller that drops it leaves no
+	/// servlet running.
+	#[test]
+	fn a_replaced_registration_that_its_caller_drops_stops_its_servlet() {
+		let replaced = Arc::new(AtomicBool::new(false));
+		let first = Probe::at(b"127.0.0.1:7001").flagging(&replaced).registration(echo_type());
+		let servlets = HashMapRegistry::holding(b"echo".to_vec(), first);
+
+		let idle = Probe::at(b"127.0.0.1:7001").registration(echo_type());
+		let second = servlets.insert(b"echo".to_vec(), idle);
+		drop(second);
+
+		assert!(replaced.load(Ordering::SeqCst));
 	}
 
 	// The slate carries the signer each servlet names, and leaves out a
@@ -1521,5 +1544,56 @@ mod tests {
 		tls.outbound(&mut encryption);
 
 		assert_eq!(encryption.key_purposes, SWAPPED_SERVER);
+	}
+
+	// `from_identity` installs a certificate that names the signer purpose of
+	// the purposes it installs under, any purpose, or none
+	// (RFC 5280 §4.2.1.12).
+	tb_cases! {
+		fn from_identity_installs_an_identity_that_names_the_signer(
+			(purpose, key_purposes): (Option<ObjectIdentifier>, KeyPurposes)
+		) -> TestResult {
+			let identity = TestIdentity::naming(purpose);
+			HiveTlsConfig::from_identity(identity, PeerAuthentication::Anonymous, key_purposes).map(drop)?;
+
+			Ok(())
+		}
+		cases {
+			the_house_signer => (Some(KeyPurposes::HOUSE.signer), KeyPurposes::HOUSE),
+			any_purpose => (Some(ANY_EXTENDED_KEY_USAGE), KeyPurposes::HOUSE),
+			no_key_purpose => (None, KeyPurposes::HOUSE),
+			an_own_signer_under_its_purposes => (Some(TestIdentity::OWN_SIGNER), TestIdentity::OWN_SIGNER_PURPOSES),
+		}
+	}
+
+	// `from_identity` refuses a certificate whose key purposes leave the house
+	// signer out.
+	tb_cases! {
+		fn from_identity_refuses_an_identity_outside_the_signer(purpose: ObjectIdentifier) {
+			let identity = TestIdentity::naming(purpose);
+			let installed = HiveTlsConfig::from_identity(identity, PeerAuthentication::Anonymous, KeyPurposes::HOUSE);
+			assert!(matches!(installed, Err(ExcludedKeyPurpose)));
+		}
+		cases {
+			servers_alone => KeyPurposes::HOUSE.server,
+			clients_alone => KeyPurposes::HOUSE.client,
+			an_own_signer_under_the_house_purposes => TestIdentity::OWN_SIGNER,
+		}
+	}
+
+	/// `new` installs through `from_identity`, so it refuses an identity for
+	/// servers alone in its own error.
+	#[test]
+	fn new_refuses_an_identity_for_servers_alone() {
+		let key = TestKey::insecure_fixed_signing();
+		let certificate = TestCertificate::self_signed(&key);
+		let certificate = TestCertificate::with_key_purposes(certificate, [KeyPurposes::HOUSE.server]);
+		let spec = CertificateSpec::Built(Box::new(certificate));
+
+		let refused = HiveTlsConfig::new(spec, TestKey::provider(key), PeerAuthentication::Anonymous);
+		assert!(matches!(
+			refused,
+			Err(TightBeamError::CertificateValidationError(ExcludedKeyPurpose))
+		));
 	}
 }

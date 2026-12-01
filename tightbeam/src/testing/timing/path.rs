@@ -168,7 +168,7 @@ impl ConsumedTrace {
 mod tests {
 	use super::*;
 	use crate::instrumentation::events;
-	use crate::testing::fixtures::TestProcess;
+	use crate::testing::fixtures::{TestProcess, TestTrace};
 	use crate::urn::Urn;
 
 	/// The path of the `start`, `process`, and `end` runs of 10, 20, and 5 ms.
@@ -235,7 +235,7 @@ mod tests {
 	crate::tb_cases! {
 		fn the_trace_yields_its_one_path(records: &[(Urn<'static>, &'static str, u64)]) {
 			let process = TestProcess::start_process_end();
-			let trace = ConsumedTrace::timed(records);
+			let trace = TestTrace::timed(records);
 
 			let paths = trace.execution_paths(&process);
 			assert_eq!(paths, [start_process_end()]);

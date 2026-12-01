@@ -592,10 +592,11 @@ mod tests {
 	#[cfg(all(pooled_mux, feature = "testing-fault", feature = "instrument"))]
 	mod gate_fault {
 		use super::super::super::fixtures::drained;
-		use super::internal_detail::{echo, gated, responder_with};
 		use super::*;
 		use crate::testing::fixtures::TestTrace;
 		use crate::trace::TraceCollector;
+		use crate::transport::multiplex::service::fixtures::{echo, gated};
+		use crate::transport::multiplex::MuxHandle;
 
 		/// The peer streams of a gate fault case, in the order the gate reads
 		/// them.
@@ -620,8 +621,8 @@ mod tests {
 				.iter()
 				.map(|stream_id| InboundEvent::Request(*stream_id, Arc::clone(&frame)));
 
-			let (responder, link, mut wire) = responder_with(trace, requests.collect());
-			let served = responder.serve_with(gated(echo(), link)).await;
+			let (responder, link, mut wire) = MuxResponder::traced(trace, requests.collect());
+			let served = responder.serve_with(gated(echo(), MuxHandle::new(link))).await;
 			served.expect("the responder serves until the inbound queue closes");
 			answered(&mut wire)
 		}
@@ -670,40 +671,20 @@ mod tests {
 		use crate::urn::Urn;
 
 		#[cfg(pooled_mux)]
-		use super::super::super::body::StreamBody;
+		use crate::policy::SessionContext;
 		#[cfg(pooled_mux)]
-		use crate::policy::{AcceptAllGate, SessionContext};
+		use crate::transport::multiplex::service::fixtures::{echo, gated};
 		#[cfg(pooled_mux)]
-		use crate::transport::multiplex::service::GatedService;
-		#[cfg(pooled_mux)]
-		use crate::transport::multiplex::{MuxDispatch, MuxHandle, MuxService};
+		use crate::transport::multiplex::MuxHandle;
 		#[cfg(pooled_mux)]
 		use crate::TightBeamError;
 
-		/// A server-role responder whose connection records into `trace`, the
-		/// link it answers on, and the receiver of its outbound queue. The
-		/// events of `inbound` wait on the inbound queue, which then closes.
-		pub(super) fn responder_with(
-			trace: &TraceCollector,
-			inbound: Vec<InboundEvent>,
-		) -> (MuxResponder, MuxLink, mpsc::Receiver<Outbound>) {
-			let shared = MuxShared::traced(MuxRole::Server, &MuxSettings::symmetric(4), trace.share());
-
-			let (link, wire, _drained) = MuxLink::over(Arc::new(shared), 4);
-			let (mut sender, inbound_receiver) = mpsc::channel(inbound.len());
-			for event in inbound {
-				sender.try_send(event).expect("the inbound channel has room for every event");
-			}
-
-			(MuxResponder::new(inbound_receiver, link.clone(), 4), link, wire)
-		}
-
-		/// Calls [`responder_with`] with one unary request on stream 1.
+		/// Calls [`MuxResponder::traced`] with one unary request on stream 1.
 		pub(super) fn responder_with_one_request(
 			trace: &TraceCollector,
 		) -> (MuxResponder, MuxLink, mpsc::Receiver<Outbound>) {
 			let request = InboundEvent::Request(1, Arc::new(TestFrame::v0(None, None)));
-			responder_with(trace, vec![request])
+			MuxResponder::traced(trace, vec![request])
 		}
 
 		/// The route steps that one served unary request records under the
@@ -745,33 +726,13 @@ mod tests {
 			events::HANDLER_EXIT,
 		];
 
-		/// The span of one handler that runs to its end.
-		#[cfg(pooled_mux)]
-		const HANDLER_SPAN: [Urn<'static>; 2] = [events::HANDLER_ENTER, events::HANDLER_EXIT];
-
-		/// Wraps `service` in an accept-all gate on the connection that `link`
-		/// serves.
-		#[cfg(pooled_mux)]
-		pub(super) fn gated(service: impl MuxService, link: MuxLink) -> GatedService<impl MuxService> {
-			let gate = Box::new(AcceptAllGate);
-			let handle = MuxHandle::new(link);
-			GatedService::new(service, gate, SessionContext::default(), handle)
-		}
-
-		/// An echo service, which serves unary calls and answers each
-		/// streaming kind with the refusal of its default method.
-		#[cfg(pooled_mux)]
-		pub(super) fn echo() -> impl MuxService {
-			|frame: Frame, _session: SessionContext| ready(Ok::<_, TightBeamError>(Some(frame)))
-		}
-
 		/// The [`GATED_STEPS`] that one gated unary request records, in order,
 		/// under the detail flag `detail`.
 		#[cfg(pooled_mux)]
 		async fn gated_trail(detail: bool) -> TransportResult<Vec<Urn<'static>>> {
 			let trace = TestTrace::with_detail(detail);
 			let (responder, link, _wire) = responder_with_one_request(&trace);
-			responder.serve_with(gated(echo(), link)).await?;
+			responder.serve_with(gated(echo(), MuxHandle::new(link))).await?;
 
 			Ok(TestTrace::trail(&trace, &GATED_STEPS))
 		}
@@ -795,37 +756,6 @@ mod tests {
 			}
 		}
 
-		/// A gated streaming call runs its handler inside the span of the
-		/// handler. The echo service refuses the streaming kind, and the
-		/// refusal runs inside the span too.
-		#[cfg(pooled_mux)]
-		#[tokio::test]
-		async fn a_streaming_call_records_its_handler_span() {
-			let trace = TestTrace::with_detail(true);
-			let (_responder, link, _wire) = responder_with(&trace, Vec::new());
-			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
-
-			let refused = MuxDispatch::streaming(&gated(echo(), link), body, StreamRoute::local()).await;
-			assert!(matches!(refused, Err(TransportError::NotServed)));
-			assert_eq!(TestTrace::trail(&trace, &HANDLER_SPAN), HANDLER_SPAN);
-		}
-
-		/// A gated duplex call runs its handler inside the span of the handler.
-		/// The echo service refuses the duplex kind, and the refusal runs
-		/// inside the span too.
-		#[cfg(pooled_mux)]
-		#[tokio::test]
-		async fn a_duplex_call_records_its_handler_span() {
-			let trace = TestTrace::with_detail(true);
-			let (_responder, link, _wire) = responder_with(&trace, Vec::new());
-			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
-
-			let reply = ReplySink::new(1, link.clone());
-			let refused = MuxDispatch::duplex(&gated(echo(), link), body, reply, StreamRoute::local()).await;
-			assert!(matches!(refused, Err(TransportError::NotServed)));
-			assert_eq!(TestTrace::trail(&trace, &HANDLER_SPAN), HANDLER_SPAN);
-		}
-
 		/// A peer cancel of a stream whose handler runs closes the span of that
 		/// handler with the record of the cancel.
 		#[cfg(pooled_mux)]
@@ -833,9 +763,9 @@ mod tests {
 		async fn a_peer_cancel_closes_the_handler_span_with_its_record() -> crate::testing::TestResult {
 			let trace = TestTrace::with_detail(true);
 			let request = InboundEvent::Request(1, Arc::new(TestFrame::v0(None, None)));
-			let (responder, link, _wire) = responder_with(&trace, vec![request, InboundEvent::Cancel(1)]);
+			let (responder, link, _wire) = MuxResponder::traced(&trace, vec![request, InboundEvent::Cancel(1)]);
 			let stalled = |_frame: Frame, _session: SessionContext| pending::<Result<Option<Frame>, TightBeamError>>();
-			responder.serve_with(gated(stalled, link)).await?;
+			responder.serve_with(gated(stalled, MuxHandle::new(link))).await?;
 
 			let kept = [events::HANDLER_ENTER, events::HANDLER_EXIT, events::MUX_STREAM_CANCELLED];
 			let cancelled = [events::HANDLER_ENTER, events::MUX_STREAM_CANCELLED];
@@ -850,7 +780,7 @@ mod tests {
 	mod outcomes {
 		use futures::future::ready;
 
-		use super::internal_detail::{responder_with, responder_with_one_request};
+		use super::internal_detail::responder_with_one_request;
 		use super::*;
 		use crate::testing::fixtures::TestTrace;
 		use crate::trace::TraceCollector;
@@ -858,9 +788,9 @@ mod tests {
 		#[cfg(pooled_mux)]
 		use super::super::super::body::StreamBody;
 		#[cfg(pooled_mux)]
-		use super::internal_detail::{echo, gated};
+		use crate::transport::multiplex::service::fixtures::{echo, gated, Denying};
 		#[cfg(pooled_mux)]
-		use crate::transport::multiplex::{CallContext, MuxDispatch, MuxService};
+		use crate::transport::multiplex::{CallContext, MuxHandle, MuxService};
 		#[cfg(pooled_mux)]
 		use crate::TightBeamError;
 
@@ -890,51 +820,13 @@ mod tests {
 			let trace = TraceCollector::new();
 			let frame = Arc::new(TestFrame::v0(None, None));
 			let requests = [1, 3, 5, 7, 9].map(|stream_id| InboundEvent::Request(stream_id, Arc::clone(&frame)));
-			let (responder, _link, _wire) = responder_with(&trace, requests.into());
+			let (responder, _link, _wire) = MuxResponder::traced(&trace, requests.into());
 
 			let mut serve = Box::pin(responder.serve(|_frame| pending::<ResponsePackage>()));
 			poll_times(&mut serve, 8);
 
 			let refused = label(TransitStatus::ResourceExhausted);
 			assert_eq!(TestTrace::labels(&trace, events::MUX_STREAM_REFUSED), [refused]);
-		}
-
-		/// The refusal of every handler of [`Denying`].
-		#[cfg(pooled_mux)]
-		fn denied() -> TightBeamError {
-			TransportError::from(TransitStatus::PermissionDenied).into()
-		}
-
-		/// A service whose every handler fails with `PermissionDenied`.
-		#[cfg(pooled_mux)]
-		struct Denying;
-
-		#[cfg(pooled_mux)]
-		impl MuxService for Denying {
-			fn unary(
-				&self,
-				_frame: Frame,
-				_cx: CallContext,
-			) -> impl Future<Output = Result<Option<Frame>, TightBeamError>> + Send {
-				ready(Err(denied()))
-			}
-
-			fn streaming(
-				&self,
-				_body: StreamBody,
-				_cx: CallContext,
-			) -> impl Future<Output = Result<Option<Frame>, TightBeamError>> + Send {
-				ready(Err(denied()))
-			}
-
-			fn duplex(
-				&self,
-				_body: StreamBody,
-				_reply: ReplySink,
-				_cx: CallContext,
-			) -> impl Future<Output = Result<(), TightBeamError>> + Send {
-				ready(Err(denied()))
-			}
 		}
 
 		/// A gated unary call whose handler fails records the failure, with
@@ -944,38 +836,7 @@ mod tests {
 		async fn a_unary_call_whose_handler_fails_records_the_failure() -> crate::testing::TestResult {
 			let trace = TraceCollector::new();
 			let (responder, link, _wire) = responder_with_one_request(&trace);
-			responder.serve_with(gated(Denying, link)).await?;
-
-			let failed = label(TransitStatus::PermissionDenied);
-			assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
-			Ok(())
-		}
-
-		/// A gated streaming call whose handler fails records the failure,
-		/// with the status that the call answers.
-		#[cfg(pooled_mux)]
-		#[tokio::test]
-		async fn a_streaming_call_whose_handler_fails_records_the_failure() -> crate::testing::TestResult {
-			let trace = TraceCollector::new();
-			let (_responder, link, _wire) = responder_with(&trace, Vec::new());
-			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
-			MuxDispatch::streaming(&gated(Denying, link), body, StreamRoute::local()).await?;
-
-			let failed = label(TransitStatus::PermissionDenied);
-			assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
-			Ok(())
-		}
-
-		/// A gated duplex call whose handler fails records the failure, with
-		/// the status that the call answers.
-		#[cfg(pooled_mux)]
-		#[tokio::test]
-		async fn a_duplex_call_whose_handler_fails_records_the_failure() -> crate::testing::TestResult {
-			let trace = TraceCollector::new();
-			let (_responder, link, _wire) = responder_with(&trace, Vec::new());
-			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
-			let reply = ReplySink::new(1, link.clone());
-			MuxDispatch::duplex(&gated(Denying, link), body, reply, StreamRoute::local()).await?;
+			responder.serve_with(gated(Denying, MuxHandle::new(link))).await?;
 
 			let failed = label(TransitStatus::PermissionDenied);
 			assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
@@ -990,8 +851,8 @@ mod tests {
 			let trace = TraceCollector::new();
 			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
 			let open = InboundEvent::StreamOpen(1, MuxStreamKind::Streaming, Box::new(body), StreamRoute::local());
-			let (responder, link, _wire) = responder_with(&trace, vec![open]);
-			responder.serve_with(gated(echo(), link)).await?;
+			let (responder, link, _wire) = MuxResponder::traced(&trace, vec![open]);
+			responder.serve_with(gated(echo(), MuxHandle::new(link))).await?;
 
 			let refused = label(TransitStatus::Unimplemented);
 			assert_eq!(TestTrace::labels(&trace, events::MUX_STREAM_REFUSED), [refused]);
@@ -1022,7 +883,7 @@ mod tests {
 		async fn a_handler_that_answers_unimplemented_records_its_failure() -> crate::testing::TestResult {
 			let trace = TraceCollector::new();
 			let (responder, link, _wire) = responder_with_one_request(&trace);
-			responder.serve_with(gated(Unimplementing, link)).await?;
+			responder.serve_with(gated(Unimplementing, MuxHandle::new(link))).await?;
 
 			let failed = label(TransitStatus::Unimplemented);
 			assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);

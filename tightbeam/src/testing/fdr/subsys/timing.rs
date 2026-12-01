@@ -202,7 +202,7 @@ impl Process {
 mod tests {
 	use super::*;
 	use crate::testing::fdr::verdict::Trace;
-	use crate::testing::timing::{Deadline, WcetConfig};
+	use crate::testing::fixtures::TestProcess;
 	use crate::testing::TestResult;
 
 	/// One case of the timing violation table.
@@ -228,7 +228,7 @@ mod tests {
 				.collect();
 
 			if let Some(deadline_ms) = self.deadline_ms {
-				constraints.add_deadline(Deadline::of_millis(deadline_ms, "start", "end"));
+				constraints.add_deadline(TestProcess::deadline_of_millis(deadline_ms, "start", "end"));
 			}
 
 			if let Some(path_wcet_ms) = self.path_wcet_ms {
@@ -316,7 +316,7 @@ mod tests {
 	#[test]
 	fn an_event_adds_the_wcet_its_constraint_names() -> TestResult {
 		let mut constraints = TimingConstraints::default();
-		constraints.add(Event("process"), TimingConstraint::Wcet(WcetConfig::of_millis(100)))?;
+		constraints.add(Event("process"), TimingConstraint::Wcet(TestProcess::wcet_of_millis(100)))?;
 		assert_eq!(constraints.wcet_of(&Event("process")), Duration::from_millis(100));
 		Ok(())
 	}

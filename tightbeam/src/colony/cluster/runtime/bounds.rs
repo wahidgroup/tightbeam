@@ -323,10 +323,7 @@ pub(crate) mod fixtures {
 	use super::{ColonyConfig, ColonyDigest, GatewayRuntimeCtx};
 	use crate::builder::frame::{CheckDigestOid, FrameBuilder};
 	use crate::builder::TypeBuilder;
-	use crate::colony::cluster::runtime::freshness::GatewayReplayGuard;
-	use crate::colony::cluster::runtime::hop::HivePlane;
-	use crate::colony::cluster::{Cluster, ClusterConfig, ClusterGateway, HiveRegistry, ServletRegistry};
-	use crate::runtime::TaskGroup;
+	use crate::colony::cluster::{Cluster, ClusterConfig, ClusterGateway};
 	use crate::testing::TestFrame;
 	use crate::trace::TraceCollector;
 	use crate::transport::TokioListener;
@@ -346,9 +343,15 @@ pub(crate) mod fixtures {
 
 	impl Audited {
 		/// A gateway under `config`, with two traces of its own.
+		///
+		/// Its connection trace replaces the one that
+		/// [`GatewayRuntimeCtx::new`] derives, which shares the assertions of
+		/// `trace`, so [`Self::counts`] reads each trace apart.
 		pub(crate) fn of(config: ClusterConfig) -> Self {
 			let (trace, connections) = (Arc::new(TraceCollector::new()), Arc::new(TraceCollector::new()));
-			let gateway = GatewayRuntimeCtx::for_test(config, &trace, &connections);
+			let gateway = GatewayRuntimeCtx::<TokioListener>::new(config, Arc::clone(&trace));
+			let gateway = gateway.expect("a test configuration mints its gossip ingress key");
+			let gateway = GatewayRuntimeCtx { connections: Arc::clone(&connections), ..gateway };
 			Self { gateway, trace, connections }
 		}
 
@@ -375,39 +378,6 @@ pub(crate) mod fixtures {
 			let issued = FrameBuilder::from(Version::V2).with_id(id).with_order(self.clock.unix().get());
 			let built = self.witnessed(issued.with_message(message)).build();
 			TestFrame::signed_by(built.expect("a witnessed frame builds"), self.tls.identity())
-		}
-	}
-
-	impl GatewayRuntimeCtx<TokioListener> {
-		/// The request context of a gateway under `config` that binds no
-		/// listener, and files its records on `trace` and `connections`.
-		pub(crate) fn for_test(
-			config: ClusterConfig,
-			trace: &Arc<TraceCollector>,
-			connections: &Arc<TraceCollector>,
-		) -> Self {
-			let config = ColonyConfig::house(config);
-			let pools = config.tls.pools::<TokioListener>(&config.pool_config, &config.clock, trace);
-			let clock = Arc::clone(&config.clock);
-			let registry = HiveRegistry::new(config.heartbeat.timeout, Arc::clone(&clock));
-			let servlet_registry = ServletRegistry::new(config.pheromone.clone(), Arc::clone(&clock))
-				.with_ad_tombstone_window(config.control_freshness_window);
-			let hive_plane = HivePlane::new(pools.hive, Arc::clone(trace));
-			let peer_plane = hive_plane.peers(pools.peer, config.clone());
-
-			Self {
-				registry: Arc::new(registry),
-				servlet_registry: Arc::new(servlet_registry),
-				admission: Arc::default(),
-				hive_plane,
-				peer_plane,
-				trace: Arc::clone(trace),
-				connections: Arc::clone(connections),
-				replay_guard: GatewayReplayGuard::new(config.control_freshness_window, clock),
-				tasks: TaskGroup::default(),
-				ledgers: Arc::default(),
-				config,
-			}
 		}
 	}
 

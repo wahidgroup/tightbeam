@@ -1101,9 +1101,9 @@ pub trait ClusterHeartbeat: Cluster {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::colony::hive::HiveTlsConfig;
 	use crate::colony::protocol::ServletInfo;
 	use crate::colony::urn::ColonyNamespace;
+	use crate::crypto::profiles::DefaultCryptoProvider;
 	use crate::crypto::x509::error::CertificateValidationError::ExcludedKeyPurpose;
 	use crate::crypto::x509::store::CertificateTrust;
 	use crate::der::asn1::ObjectIdentifier;
@@ -1115,107 +1115,53 @@ mod tests {
 	use crate::transport::tcp::TightBeamSocketAddr;
 	use crate::transport::TokioListener;
 
-	/// The two configs that install a signing identity: the TLS of a cluster
-	/// gateway and the TLS of a hive control plane.
-	#[derive(Clone, Copy)]
-	enum TlsBackend {
-		Cluster,
-		Hive,
-	}
-
-	impl TlsBackend {
-		/// Installs `identity` under `key_purposes` in the config of this
-		/// backend.
-		fn install(
-			self,
-			identity: SigningIdentity,
-			key_purposes: KeyPurposes,
-		) -> Result<(), CertificateValidationError> {
-			match self {
-				TlsBackend::Cluster => ClusterTlsConfig::from_identity(identity, key_purposes).map(drop),
-				TlsBackend::Hive => {
-					HiveTlsConfig::from_identity(identity, PeerAuthentication::Anonymous, key_purposes).map(drop)
-				}
-			}
-		}
-
-		/// Builds the config of this backend through `new`, from a certificate
-		/// on the fixed test key that names `purpose` alone.
-		fn build_naming(self, purpose: ObjectIdentifier) -> Result<(), TightBeamError> {
-			let key = TestKey::insecure_fixed_signing();
-			let certificate = TestCertificate::with_key_purposes(TestCertificate::self_signed(&key), [purpose]);
-			let spec = CertificateSpec::Built(Box::new(certificate));
-			let provider = TestKey::provider(key);
-			match self {
-				TlsBackend::Cluster => ClusterTlsConfig::new(spec, provider).map(drop),
-				TlsBackend::Hive => HiveTlsConfig::new(spec, provider, PeerAuthentication::Anonymous).map(drop),
-			}
-		}
-	}
-
-	/// The house purposes with an implementor's own signer purpose in place of
-	/// the house signer.
-	const OWN_SIGNER_PURPOSES: KeyPurposes = KeyPurposes { signer: TestIdentity::OWN_SIGNER, ..KeyPurposes::HOUSE };
-
 	// `from_identity` installs a certificate that names the signer purpose of
 	// the purposes it installs under, any purpose, or none
-	// (RFC 5280 §4.2.1.12), on each backend.
+	// (RFC 5280 §4.2.1.12).
 	tb_cases! {
 		fn from_identity_installs_an_identity_that_names_the_signer(
-			(backend, purpose, key_purposes): (TlsBackend, Option<ObjectIdentifier>, KeyPurposes)
+			(purpose, key_purposes): (Option<ObjectIdentifier>, KeyPurposes)
 		) -> TestResult {
-			backend.install(TestIdentity::naming(purpose), key_purposes)?;
+			ClusterTlsConfig::from_identity(TestIdentity::naming(purpose), key_purposes).map(drop)?;
 
 			Ok(())
 		}
 		cases {
-			cluster_the_house_signer => (TlsBackend::Cluster, Some(KeyPurposes::HOUSE.signer), KeyPurposes::HOUSE),
-			cluster_any_purpose => (TlsBackend::Cluster, Some(ANY_EXTENDED_KEY_USAGE), KeyPurposes::HOUSE),
-			cluster_no_key_purpose => (TlsBackend::Cluster, None, KeyPurposes::HOUSE),
-			cluster_an_own_signer_under_its_purposes => (
-				TlsBackend::Cluster,
-				Some(TestIdentity::OWN_SIGNER),
-				OWN_SIGNER_PURPOSES,
-			),
-			hive_the_house_signer => (TlsBackend::Hive, Some(KeyPurposes::HOUSE.signer), KeyPurposes::HOUSE),
-			hive_any_purpose => (TlsBackend::Hive, Some(ANY_EXTENDED_KEY_USAGE), KeyPurposes::HOUSE),
-			hive_no_key_purpose => (TlsBackend::Hive, None, KeyPurposes::HOUSE),
-			hive_an_own_signer_under_its_purposes => (
-				TlsBackend::Hive,
-				Some(TestIdentity::OWN_SIGNER),
-				OWN_SIGNER_PURPOSES,
-			),
+			the_house_signer => (Some(KeyPurposes::HOUSE.signer), KeyPurposes::HOUSE),
+			any_purpose => (Some(ANY_EXTENDED_KEY_USAGE), KeyPurposes::HOUSE),
+			no_key_purpose => (None, KeyPurposes::HOUSE),
+			an_own_signer_under_its_purposes => (Some(TestIdentity::OWN_SIGNER), TestIdentity::OWN_SIGNER_PURPOSES),
 		}
 	}
 
 	// `from_identity` refuses a certificate whose key purposes leave the house
-	// signer out, on each backend.
+	// signer out.
 	tb_cases! {
-		fn from_identity_refuses_an_identity_outside_the_signer((backend, purpose): (TlsBackend, ObjectIdentifier)) {
-			let installed = backend.install(TestIdentity::naming(purpose), KeyPurposes::HOUSE);
+		fn from_identity_refuses_an_identity_outside_the_signer(purpose: ObjectIdentifier) {
+			let installed = ClusterTlsConfig::from_identity(TestIdentity::naming(purpose), KeyPurposes::HOUSE);
 			assert!(matches!(installed, Err(ExcludedKeyPurpose)));
 		}
 		cases {
-			cluster_servers_alone => (TlsBackend::Cluster, KeyPurposes::HOUSE.server),
-			cluster_clients_alone => (TlsBackend::Cluster, KeyPurposes::HOUSE.client),
-			cluster_an_own_signer_under_the_house_purposes => (TlsBackend::Cluster, TestIdentity::OWN_SIGNER),
-			hive_servers_alone => (TlsBackend::Hive, KeyPurposes::HOUSE.server),
-			hive_clients_alone => (TlsBackend::Hive, KeyPurposes::HOUSE.client),
-			hive_an_own_signer_under_the_house_purposes => (TlsBackend::Hive, TestIdentity::OWN_SIGNER),
+			servers_alone => KeyPurposes::HOUSE.server,
+			clients_alone => KeyPurposes::HOUSE.client,
+			an_own_signer_under_the_house_purposes => TestIdentity::OWN_SIGNER,
 		}
 	}
 
-	// `new` installs through `from_identity`, so each backend refuses the same
-	// identity in its own error.
-	tb_cases! {
-		fn new_refuses_an_identity_for_servers_alone(backend: TlsBackend) {
-			let refused = backend.build_naming(KeyPurposes::HOUSE.server);
-			assert!(matches!(refused, Err(TightBeamError::CertificateValidationError(ExcludedKeyPurpose))));
-		}
-		cases {
-			cluster => TlsBackend::Cluster,
-			hive => TlsBackend::Hive,
-		}
+	/// `new` installs through `from_identity`, so it refuses an identity for
+	/// servers alone in its own error.
+	#[test]
+	fn new_refuses_an_identity_for_servers_alone() {
+		let key = TestKey::insecure_fixed_signing();
+		let certificate = TestCertificate::self_signed(&key);
+		let certificate = TestCertificate::with_key_purposes(certificate, [KeyPurposes::HOUSE.server]);
+		let spec = CertificateSpec::Built(Box::new(certificate));
+
+		let refused = ClusterTlsConfig::new(spec, TestKey::provider(key));
+		assert!(matches!(
+			refused,
+			Err(TightBeamError::CertificateValidationError(ExcludedKeyPurpose))
+		));
 	}
 
 	/// A client purpose of an implementor's own, outside the house purposes.
@@ -1240,6 +1186,18 @@ mod tests {
 		Ok(())
 	}
 
+	/// The accept planes hold the gateway's identity to the purposes its TLS
+	/// config names, so the transport and the colony read one purpose set.
+	#[test]
+	fn the_accept_planes_take_the_configured_key_purposes() -> TestResult {
+		let configured = KeyPurposes { server: KeyPurposes::HOUSE.client, ..KeyPurposes::HOUSE };
+		let tls = ClusterTlsConfig::from_identity(TestIdentity::insecure_fixed(), configured)?;
+
+		let accept = tls.accept_encryption::<DefaultCryptoProvider>();
+		assert_eq!(accept.key_purposes, configured);
+		Ok(())
+	}
+
 	// The config keeps the client authentication its operator named, so an
 	// anonymous plane and a mutual plane each come back as named (CWE-1188).
 	tb_cases! {
@@ -1254,17 +1212,6 @@ mod tests {
 			anonymous => (PeerAuthentication::Anonymous, false),
 			mutual => (PeerAuthentication::mutual_by_expiry(), true),
 		}
-	}
-
-	/// A servlet that advertises one address under the locator of another
-	/// gets no slate, so no route can redirect that locator's traffic.
-	#[test]
-	fn a_slate_refuses_a_locator_that_names_another_address() {
-		let hive_addr: SharedId = Arc::from(b"127.0.0.1:9000".as_slice());
-		let mismatched = ServletInfo { address: b"127.0.0.1:9002".to_vec(), ..ServletInfo::fixture("127.0.0.1:9001") };
-
-		let refused = ClusterConfig::fixture().servlet_slate(&[mismatched], &hive_addr);
-		assert!(matches!(refused, Err(ClusterError::InvalidAddress(address)) if address == b"127.0.0.1:9002"));
 	}
 
 	/// An update of a hive at an IPv6 literal names the hive and its servlets
@@ -1285,6 +1232,45 @@ mod tests {
 		let removed: Vec<&[u8]> = removed.iter().map(AsRef::as_ref).collect();
 		assert_eq!((hive, removed), (b"[::1]:9000".as_slice(), vec![b"[::1]:9002".as_slice()]));
 		Ok(())
+	}
+
+	/// A balancer that answers with an index past the pool.
+	///
+	/// Each house balancer picks inside the pool, so an implementor's own
+	/// balancer is the one source of an index past it.
+	struct RogueBalancer;
+
+	impl LoadBalancer for RogueBalancer {
+		fn select(&self, _candidates: &[InstanceMetrics]) -> Option<usize> {
+			Some(usize::MAX)
+		}
+	}
+
+	/// A config whose draws go through `balancer`.
+	fn config_balancing_with(balancer: Arc<dyn LoadBalancer>) -> ClusterConfig {
+		let mut config = ClusterConfig::fixture();
+		config.load_balancer = balancer;
+		config
+	}
+
+	/// The route of `ping` through the peer gateway `first`.
+	fn first_peer() -> ServletEntry {
+		let ping = ColonyNamespace::servlet_fixture("ping");
+		ServletEntry::peer_fixture(ping.canonical_bytes(), b"first", "192.0.2.1:9001")
+	}
+
+	// A draw refuses an index past the pool, and returns the entry the
+	// balancer selects. A fresh round robin selects the first entry.
+	tb_cases! {
+		fn a_draw_returns_what_the_balancer_selects((balancer, dialed): (Arc<dyn LoadBalancer>, Option<&[u8]>)) {
+			let entries = vec![Arc::new(first_peer())];
+			let picked = config_balancing_with(balancer).pick_instance(&entries);
+			assert_eq!(picked.map(|entry| entry.dial_target().as_bytes()), dialed);
+		}
+		cases {
+			out_of_range_refused => (Arc::new(RogueBalancer), None),
+			first_selected => (Arc::new(RoundRobin::default()), Some(b"192.0.2.1:9001".as_slice())),
+		}
 	}
 
 	/// A config built from TLS alone beats on the default heartbeat, applies
@@ -1334,77 +1320,6 @@ mod tests {
 			three_refreshes => (Duration::from_secs(20), Duration::from_secs(60)),
 			floored_at_the_default => (Duration::from_secs(5), Duration::from_secs(30)),
 		}
-	}
-
-	/// A config that dials two peers and allows the first alone.
-	fn config_with_two_peers() -> ClusterConfig {
-		let builder = ClusterConfig::builder(ClusterTlsConfig::fixture());
-		let builder = builder.with_peers(["127.0.0.1:9000", "127.0.0.1:9001"]);
-		let builder = builder.expect("each fixture peer parses");
-		let builder = builder.with_peer_dial_allowlist(["127.0.0.1:9000"]);
-		builder.expect("the fixture allowlist parses").build()
-	}
-
-	/// The builder takes its peers as string slices, and keeps them in the
-	/// order the operator wrote them.
-	#[test]
-	fn the_builder_takes_peers_as_str_slices() {
-		let config = config_with_two_peers();
-		let anchors = config.peer.peers();
-
-		let in_order = ["127.0.0.1:9000", "127.0.0.1:9001"].map(AdmittedDial::fixture);
-		assert_eq!(anchors, in_order);
-	}
-
-	// The allowlist admits a dial to the peer it names and refuses a dial to
-	// a peer it leaves out, even one the config dials.
-	tb_cases! {
-		fn the_allowlist_admits_only_what_it_names((peer, admitted): (&str, Result<PeerAddress, DialRefusal>)) {
-			let verdict = config_with_two_peers().peer.admit_dial(PeerAddress::fixture(peer));
-			assert_eq!(verdict.map(|dial| dial.address()), admitted);
-		}
-		cases {
-			a_listed_peer => ("127.0.0.1:9000", Ok(PeerAddress::fixture("127.0.0.1:9000"))),
-			an_unlisted_peer => ("127.0.0.1:9001", Err(DialRefusal::OffAllowlist)),
-		}
-	}
-
-	/// A builder setter that takes a socket spelling.
-	type SocketSetter = fn(ClusterConfigBuilder) -> Result<ClusterConfigBuilder, ClusterError>;
-
-	// The builder refuses a socket the operator mistyped where the operator
-	// wrote it, rather than drop a peer into a federation with no anchors or
-	// advertise an address no peer can dial.
-	tb_cases! {
-		fn a_socket_setter_refuses_a_spelling_that_names_no_socket(setter: SocketSetter) {
-			let refusal = setter(ClusterConfig::builder(ClusterTlsConfig::fixture()));
-			assert!(matches!(refusal, Err(ClusterError::InvalidPeerAddress)));
-		}
-		cases {
-			peers => |builder| builder.with_peers(["not-an-address"]),
-			advertise_addr => |builder| builder.with_advertise_addr("gateway.example"),
-		}
-	}
-
-	/// The builder parses the advertise address once, so the beat advertises
-	/// the canonical socket and a typo fails at build.
-	#[test]
-	fn with_advertise_addr_stores_the_canonical_socket() -> TestResult {
-		let builder = ClusterConfig::builder(ClusterTlsConfig::fixture());
-		let builder = builder.with_advertise_addr("[::ffff:192.0.2.1]:9000")?;
-		let config = builder.with_advertise_interval(Duration::from_secs(5)).build();
-
-		let advertised = config.peer.advertised_address(b"0.0.0.0:9000")?;
-		assert_eq!(advertised.as_ref(), b"192.0.2.1:9000");
-		Ok(())
-	}
-
-	/// The builder refuses an unroutable URN where the operator configures it.
-	#[test]
-	fn gossip_ingress_refuses_a_urn_no_route_can_answer() {
-		let instance = ColonyNamespace::instance_fixture("ping", "10.0.0.5:9100");
-		let refused = ClusterConfig::builder(ClusterTlsConfig::fixture()).with_gossip_ingress(instance);
-		assert!(matches!(refused, Err(ClusterError::UnknownServletType(_))));
 	}
 
 	/// The ingress key of a configuration is the route key of its ingress

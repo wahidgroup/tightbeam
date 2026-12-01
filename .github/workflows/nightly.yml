@@ -67,16 +67,26 @@ jobs:
         run: make setup
 
       # The runner exposes neither the crash-reporting sysctl nor the CPU
-      # governor, so both AFL preflight checks are waived here alone.
+      # governor, so both AFL preflight checks are waived here alone. An input
+      # counts as a hang past 10 s: a colony input that starts a failover
+      # probe and a stress burst runs for seconds and still ends.
       - name: Fuzz
+        env:
+          AFL_HANG_TMOUT: "10000"
         run: make fuzz-test seconds=600 skip-missing-crashes=1 skip-cpu-freq=1
+
+      # AFL names each finding with colons, which an artifact path refuses,
+      # so the findings travel as one archive.
+      - name: Pack findings
+        if: failure()
+        run: tar -czf fuzz-findings.tar.gz -C built/fuzz out
 
       - name: Upload findings
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings
-          path: built/fuzz/out/
+          path: fuzz-findings.tar.gz
           retention-days: 14
 
   miri:

@@ -1636,9 +1636,8 @@ mod tests {
 	use super::*;
 	use crate::clock::{Clock, ManualClock};
 	use crate::constants::{DEFAULT_MAX_ENCRYPTED_ENVELOPE, DEFAULT_REKEY_RECORD_LIMIT};
-	use crate::crypto::aead::SessionKeys;
 	use crate::crypto::profiles::DefaultCryptoProvider;
-	use crate::testing::{TestFrame, TestResult};
+	use crate::testing::{TestFrame, TestKey, TestResult};
 
 	#[cfg(feature = "testing")]
 	use crate::crypto::x509::CanonicalKey;
@@ -1823,7 +1822,7 @@ mod tests {
 		}
 		cases {
 			cleartext => (SessionPhase::Cleartext, true),
-			encrypted => (SessionPhase::encrypted(SessionKeys::insecure_client()), true),
+			encrypted => (SessionPhase::encrypted(TestKey::insecure_client_keys()), true),
 			provisioned => (SessionPhase::Provisioned, false),
 			handshaking => (SessionPhase::handshaking(), false),
 			failed => (SessionPhase::Failed, false),
@@ -1890,7 +1889,7 @@ mod tests {
 	#[cfg(any(feature = "tcp", feature = "async-transport"))]
 	crate::tb_cases! {
 		fn an_established_session_is_leasable_while_its_cipher_has_a_record((ceiling, expected): (usize, bool)) {
-			let phase = SessionPhase::encrypted(SessionKeys::insecure_client().with_envelope_ceiling(ceiling));
+			let phase = SessionPhase::encrypted(TestKey::insecure_client_keys().with_envelope_ceiling(ceiling));
 			let state = SessionState::at(EncryptionConfig::provisioned(), phase);
 			assert_eq!(state.is_leasable(), expected);
 		}
@@ -1908,7 +1907,7 @@ mod tests {
 		let ceiling = crate::constants::RENEWAL_VOLUME_BYTES as usize;
 		let state = SessionState::at(
 			EncryptionConfig::provisioned(),
-			SessionPhase::encrypted(SessionKeys::insecure_client().with_envelope_ceiling(ceiling)),
+			SessionPhase::encrypted(TestKey::insecure_client_keys().with_envelope_ceiling(ceiling)),
 		);
 
 		let before = state.is_leasable();
@@ -2292,7 +2291,7 @@ mod tests {
 	#[cfg(feature = "testing")]
 	fn session_of(certificate: Certificate) -> EstablishedSession {
 		let peer = SessionPeer::try_from(Arc::new(certificate)).expect("a test certificate records its peer");
-		EstablishedSession::forged(SessionKeys::insecure_client(), None, Some(peer))
+		EstablishedSession::forged(TestKey::insecure_client_keys(), None, Some(peer))
 	}
 
 	#[cfg(feature = "testing")]

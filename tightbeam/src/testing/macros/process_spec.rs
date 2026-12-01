@@ -674,15 +674,17 @@ mod tests {
 	#[cfg(feature = "testing-timing")]
 	use std::collections::HashMap;
 
+	use crate::testing::fixtures::TestTrace;
 	use crate::testing::specs::csp::ProcessSpec;
 	use crate::testing::TestResult;
-	use crate::trace::ConsumedTrace;
 	use crate::urn::Urn;
 
 	#[cfg(feature = "testing-timing")]
+	use crate::testing::fixtures::TestProcess;
+	#[cfg(feature = "testing-timing")]
 	use crate::testing::specs::csp::{Event, Process, ProcessBuildError, State, Successor};
 	#[cfg(feature = "testing-timing")]
-	use crate::testing::timing::{TimedTransition, TimingGuard};
+	use crate::testing::timing::TimedTransition;
 
 	const ARM: Urn<'static> = crate::urn!("test", "event:process-spec/arm");
 	const FIRE: Urn<'static> = crate::urn!("test", "event:process-spec/fire");
@@ -808,7 +810,7 @@ mod tests {
 	// its process enable.
 	crate::tb_cases! {
 		fn a_spec_decides_the_validity_of((events, valid): (&[Urn<'static>], bool)) -> TestResult {
-			let trace = ConsumedTrace::recording(events);
+			let trace = TestTrace::recording(events);
 			let result = PlainProcess.validate_trace(&PlainProcess::process()?, &trace);
 			assert_eq!(result.valid, valid);
 			Ok(())
@@ -863,7 +865,7 @@ mod tests {
 		let transition = timed_transition("S0", ARM);
 		assert_eq!(
 			(transition.guard, transition.to),
-			(Some(TimingGuard::clk_within(5)), State("S1"))
+			(Some(TestProcess::clk_within(5)), State("S1"))
 		);
 	}
 

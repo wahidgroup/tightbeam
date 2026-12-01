@@ -1991,32 +1991,12 @@ impl ProcessBuilder {
 
 #[cfg(test)]
 mod tests {
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use std::sync::Arc;
-
 	use super::*;
 	use crate::der::Decode;
-	use crate::testing::fixtures::TestProcess;
+	use crate::testing::fixtures::{TestProcess, TestTrace};
 	use crate::testing::{ScenarioConfig, SetupEnv};
 	use crate::urn::Urn;
 	use crate::{exactly, tb_assert_spec, tb_process_spec, tb_scenario};
-
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use crate::servlet;
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use crate::testing::macros::fixtures::send_one;
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use crate::testing::{ClientEnv, TestFrame};
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use crate::trace::{Exchange, TraceCollector};
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use crate::transport::tcp::r#async::TokioListener;
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use crate::transport::tcp::TightBeamSocketAddr;
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use crate::transport::Protocol;
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	use crate::TightBeamError;
 
 	#[cfg(feature = "testing-timing")]
 	use crate::testing::TestResult;
@@ -2229,14 +2209,14 @@ mod tests {
 		cases {
 			through_the_first_branch_of_a_choice => (
 				declared_branching(),
-				ConsumedTrace::recording([Event("go"), Event("x")]),
+				TestTrace::recording([Event("go"), Event("x")]),
 			),
 			through_the_second_branch_of_a_choice => (
 				declared_branching(),
-				ConsumedTrace::recording([Event("go"), Event("y")]),
+				TestTrace::recording([Event("go"), Event("y")]),
 			),
-			across_a_hidden_step => (tau_bridge(), ConsumedTrace::recording([Event("a")])),
-			across_a_run_of_hidden_steps => (tau_chain(), ConsumedTrace::recording([Event("a"), Event("b")])),
+			across_a_hidden_step => (tau_bridge(), TestTrace::recording([Event("a")])),
+			across_a_run_of_hidden_steps => (tau_chain(), TestTrace::recording([Event("a"), Event("b")])),
 		}
 	}
 
@@ -2250,7 +2230,7 @@ mod tests {
 		cases {
 			through_an_undeclared_choice => (
 				BRANCHING.build(),
-				ConsumedTrace::recording([Event("go"), Event("x")]),
+				TestTrace::recording([Event("go"), Event("x")]),
 				CspViolation::NondeterministicChoice {
 					event: Event("go"),
 					state: State("S0"),
@@ -2259,7 +2239,7 @@ mod tests {
 			),
 			of_an_event_that_a_hidden_action_alone_enables => (
 				hidden_only(),
-				ConsumedTrace::recording([Event("tau")]),
+				TestTrace::recording([Event("tau")]),
 				CspViolation::EventNotEnabled {
 					event: Event("tau"),
 					state: State("S0"),
@@ -2295,7 +2275,7 @@ mod tests {
 	/// takes `S1` back to `S0` and resets the clock `reset`.
 	#[cfg(feature = "testing-timing")]
 	fn clocked(declared: &str, reset: &str) -> ProcessBuilder {
-		let guard = Some(TimingGuard::clk_within(5));
+		let guard = Some(TestProcess::clk_within(5));
 		Process::builder("Clocked")
 			.initial_state(State("S0"))
 			.clock(declared)
@@ -2626,125 +2606,6 @@ mod tests {
 				trace.event(STEP2)?;
 				Ok(())
 			}
-		}
-	}
-
-	const RECEIVED: Urn<'static> = crate::urn!("test", "event:csp/received");
-	const RESPONDED: Urn<'static> = crate::urn!("test", "event:csp/responded");
-
-	// The assertion spec counts the events that the run must record, and
-	// requires the answer of the server.
-	tb_assert_spec! {
-		pub ClientServerFlowSpec,
-		V(1,0,0): {
-			mode: Accept,
-			response: Present,
-			assertions: [
-				(RECEIVED, exactly!(2)),
-				(RESPONDED, exactly!(2))
-			]
-		},
-	}
-
-	// The CSP process models the client and server events of one
-	// request-response flow.
-	tb_process_spec! {
-		pub ClientServerFlowProc,
-		events {
-			observable { RECEIVED, RESPONDED }
-			hidden { }
-		}
-		states {
-			S0 => { RESPONDED => S1 },
-			S1 => { RECEIVED => S2 },
-			S2 => { RESPONDED => S3 },
-			S3 => { RECEIVED => S4 }
-		}
-		terminal { S4 }
-		annotations { description: "Client-server request-response with 2 client + 2 server assertions" }
-	}
-
-	/// Sends one request to the server at `addr`, records `RESPONDED` before
-	/// it and `RECEIVED` after the answer, and records the exchange.
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	async fn send_one_and_record(trace: TraceCollector, addr: TightBeamSocketAddr) -> Result<(), TightBeamError> {
-		let request = TestFrame::v0(None, Some("test"));
-
-		// The client records its first event before it sends.
-		trace.event(RESPONDED)?;
-
-		let response = send_one(addr, request.clone()).await?;
-
-		// The client records its second event after the reply arrives.
-		trace.event(RECEIVED)?;
-		trace.record_exchange(Exchange::Accepted { request, response: response.map(Box::new) });
-		Ok(())
-	}
-
-	// A client and a server that each record both events of one exchange meet
-	// the spec and the process of the flow.
-	#[cfg(all(feature = "tcp", feature = "tokio"))]
-	crate::tb_scenario! {
-		name: a_client_and_server_run_meets_its_spec_and_process,
-		config: ScenarioConfig::builder()
-			.with_spec(ClientServerFlowSpec::latest())
-			.with_csp(ClientServerFlowProc)
-			.build(),
-		environment ServiceClient {
-			worker_threads: 2,
-			server: |SetupEnv { trace, .. }| async move {
-				let loopback = <TokioListener as Protocol>::default_bind_address()?;
-				let (listener, addr) = <TokioListener as Protocol>::bind_cleartext(loopback).await?;
-
-				let handle = crate::server! {
-					protocol TokioListener: listener,
-					assertions: trace.share(),
-					handle: |frame, trace| async move {
-						// The server records both events of the request.
-						trace.event(RECEIVED)?;
-						trace.event(RESPONDED)?;
-						Ok(Some(frame))
-					}
-				};
-
-				Ok((handle, addr))
-			},
-			client: |ClientEnv { trace, addr, .. }| send_one_and_record(trace, addr)
-		}
-	}
-
-	// The servlet scenario below starts this servlet.
-	#[cfg(all(feature = "testing-csp", feature = "tcp", feature = "tokio"))]
-	servlet! {
-		pub TestServletForScenario<crate::testing::fixtures::TestMessage, EnvConfig = ()>,
-		protocol: TokioListener,
-		handle: |_msg, frame, ctx| async move {
-			let trace = ctx.trace();
-			// The server records both events of the request.
-			trace.event(RECEIVED)?;
-			trace.event(RESPONDED)?;
-			Ok(Some(frame))
-		}
-	}
-
-	// The scenario serves the flow from the servlet in the ServiceClient
-	// environment, and the run meets the spec and the process of the flow.
-	#[cfg(all(feature = "testing-csp", feature = "tcp", feature = "tokio"))]
-	tb_scenario! {
-		name: a_servlet_run_meets_its_spec_and_process,
-		config: ScenarioConfig::builder()
-			.with_spec(ClientServerFlowSpec::latest())
-			.with_csp(ClientServerFlowProc)
-			.build(),
-		environment ServiceClient {
-			worker_threads: 1,
-			server: |SetupEnv { trace, .. }| async move {
-				let servlet = TestServletForScenario::start(Arc::new(trace), crate::colony::servlet::ServletConfig::cleartext()).await?;
-				let addr = servlet.addr().to_owned();
-				let server_handle = tokio::spawn(servlet.join());
-				Ok((server_handle, addr))
-			},
-			client: |ClientEnv { trace, addr, .. }| send_one_and_record(trace, addr)
 		}
 	}
 }

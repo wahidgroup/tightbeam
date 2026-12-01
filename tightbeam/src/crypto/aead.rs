@@ -1060,22 +1060,6 @@ impl SessionKeys {
 	pub fn into_parts(self) -> (SendCipher, RecvCipher) {
 		(self.send, self.recv)
 	}
-
-	/// The keys of a client session over the test directional keys.
-	#[cfg(all(test, feature = "transport"))]
-	pub(crate) fn insecure_client() -> Self {
-		Self::for_client(crate::testing::TestKey::insecure_directional_keys())
-	}
-
-	/// The keys of a server session over the test directional keys.
-	#[cfg(all(
-		test,
-		feature = "tokio",
-		any(feature = "transport-cms", feature = "transport-hpke")
-	))]
-	pub(crate) fn insecure_server() -> Self {
-		Self::for_server(crate::testing::TestKey::insecure_directional_keys())
-	}
 }
 
 #[cfg(all(

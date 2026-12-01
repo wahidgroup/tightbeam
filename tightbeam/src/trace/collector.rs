@@ -2373,51 +2373,6 @@ impl ConsumedTrace {
 		}
 	}
 
-	/// The trace that drains `collector`, as a scenario takes it once its run
-	/// completes ([`Self::populate_from_collector`]).
-	#[cfg(test)]
-	pub(crate) fn drained_from(collector: &TraceCollector) -> Self {
-		let mut trace = Self::new();
-		trace.populate_from_collector(collector);
-		trace
-	}
-
-	/// The trace of a run that records each of `urns` once, in order, drained
-	/// as [`Self::drained_from`] drains it.
-	#[cfg(test)]
-	pub(crate) fn recording(urns: impl IntoIterator<Item = impl IntoEventLabel>) -> Self {
-		let collector = TraceCollector::new();
-		for urn in urns {
-			collector.event(urn).expect("the run injects no fault").emit();
-		}
-
-		Self::drained_from(&collector)
-	}
-
-	/// The trace of `records` on a collector that keeps durations, each record
-	/// a kind, a label, and a measure in nanoseconds, or `None` for a record
-	/// that its sink files with no measure.
-	///
-	/// A deadline marker carries its measure as a timestamp, and every other
-	/// record carries it as a duration. A measure is a `u64` or an
-	/// `Option<u64>`, so a table of measured records names no `Some`.
-	#[cfg(all(test, feature = "testing-timing"))]
-	pub(crate) fn timed<M: Into<Option<u64>> + Copy>(records: &[(Urn<'static>, &'static str, M)]) -> Self {
-		let config = TbInstrumentationConfig { record_durations: true, ..TbInstrumentationConfig::default() };
-		let collector = crate::testing::fixtures::TestTrace::with_config(config);
-		for (urn, label, measure) in records {
-			let (urn, label) = (urn.clone(), *label);
-			let measure: Option<u64> = (*measure).into();
-			match measure.map(Duration::from_nanos) {
-				None => collector.emit(urn, label),
-				Some(at) if urn == events::TIMING_DEADLINE => collector.emit_with_timestamp(urn, label, at),
-				Some(span) => collector.emit_with_timing(urn, label, span),
-			}
-		}
-
-		Self::drained_from(&collector)
-	}
-
 	/// Marks the trace as one whose sink dropped events, so a test of a
 	/// reader can refuse an incomplete record without a dropping sink.
 	#[cfg(all(test, feature = "testing-timing"))]
@@ -2764,7 +2719,7 @@ mod tests {
 	mod overflow {
 		use crate::instrumentation::{events, TbInstrumentationConfig};
 		use crate::testing::fixtures::TestTrace;
-		use crate::trace::{ConsumedTrace, EventRecordTruncated, TraceCollector};
+		use crate::trace::{EventRecordTruncated, TraceCollector};
 
 		/// A trace whose sink holds `max_events` events, after it records
 		/// `count` events: one [`events::START`], then [`events::END`] for each
@@ -2816,7 +2771,7 @@ mod tests {
 		// whose sink dropped an event is not.
 		crate::tb_cases! {
 			fn a_drained_trace_is_complete_unless_its_sink_dropped((max_events, complete): (u32, bool)) {
-				let trace = ConsumedTrace::drained_from(&emitted(max_events, 2));
+				let trace = TestTrace::drained_from(&emitted(max_events, 2));
 				assert_eq!(trace.is_complete(), complete);
 			}
 			cases {
@@ -2834,7 +2789,7 @@ mod tests {
 
 			collector.emit(events::END, "left");
 
-			let trace = ConsumedTrace::drained_from(&collector);
+			let trace = TestTrace::drained_from(&collector);
 			assert_eq!((collector.overflowed(), trace.is_complete()), (false, false));
 		}
 
@@ -2842,7 +2797,7 @@ mod tests {
 		/// any event.
 		#[test]
 		fn a_truncated_trace_counts_no_event() {
-			let trace = ConsumedTrace::drained_from(&emitted(1, 2));
+			let trace = TestTrace::drained_from(&emitted(1, 2));
 			assert_eq!(trace.count_event_urn(events::START), Err(EventRecordTruncated));
 		}
 	}
@@ -2912,7 +2867,7 @@ mod tests {
 			let sink = Lossy { keeps, kept: BoundedMemorySink::new(u32::MAX) };
 			let collector = TraceCollector::from(TraceConfig::default().with_sink(sink));
 			collector.emit(events::START, "only");
-			ConsumedTrace::drained_from(&collector)
+			TestTrace::drained_from(&collector)
 		}
 
 		// A trace over a sink that keeps no event, or over one that reports a
@@ -3455,6 +3410,85 @@ mod tests {
 			let forwarded = destination.drain().into_iter().filter(|event| event.urn == ALPHA).count();
 			assert_eq!(forwarded, 1);
 			Ok(())
+		}
+	}
+
+	/// The exchanges that a client records, and the response that a trace
+	/// reads from them.
+	mod exchanges {
+		use crate::testing::fixtures::TestTrace;
+		use crate::testing::TestFrame;
+		use crate::trace::{ConsumedTrace, Exchange, Presence, TraceCollector};
+		use crate::Frame;
+
+		/// The request and the response of one exchange, as distinct frames.
+		fn frames() -> (Frame, Frame) {
+			(TestFrame::v0(None, Some("request")), TestFrame::v0(None, Some("response")))
+		}
+
+		/// The exchange in which `response` answered `request`.
+		fn answered(request: &Frame, response: &Frame) -> Exchange {
+			Exchange::Accepted { request: request.clone(), response: Some(Box::new(response.clone())) }
+		}
+
+		/// The trace of a run whose client recorded `exchanges` in order.
+		fn traced(exchanges: Vec<Exchange>) -> ConsumedTrace {
+			let collector = TraceCollector::new();
+			exchanges.into_iter().for_each(|exchange| collector.record_exchange(exchange));
+			TestTrace::drained_from(&collector)
+		}
+
+		/// An accepted exchange records its request and its response.
+		#[test]
+		fn an_accepted_exchange_records_its_request_and_its_response() {
+			let (request, response) = frames();
+			let trace = traced(vec![answered(&request, &response)]);
+			assert_eq!((trace.accepted_frame(), trace.response()), (Some(&request), Some(&response)));
+		}
+
+		/// A rejected exchange records its request as the rejected frame alone.
+		#[test]
+		fn a_rejected_exchange_records_its_request() {
+			let (request, _) = frames();
+			let trace = traced(vec![Exchange::Rejected { request: request.clone() }]);
+			assert_eq!((trace.rejected_frame(), trace.accepted_frame()), (Some(&request), None));
+		}
+
+		/// The response of a run is the first response that arrived.
+		#[test]
+		fn the_response_of_a_run_is_the_first_that_arrived() {
+			let (request, response) = frames();
+			let trace = traced(vec![answered(&request, &response), answered(&request, &request)]);
+			assert_eq!(trace.response(), Some(&response));
+		}
+
+		/// A trace that already holds a response keeps it over the response of
+		/// the collector it drains.
+		#[test]
+		fn a_trace_keeps_its_own_response_over_a_drained_one() {
+			let (request, response) = frames();
+			let collector = TraceCollector::new();
+			collector.record_exchange(answered(&request, &request));
+
+			let mut trace = ConsumedTrace::new();
+			trace.record_accepted(response.clone(), Some(response.clone()));
+			trace.populate_from_collector(&collector);
+			assert_eq!(trace.response(), Some(&response));
+		}
+
+		// A run reports whether a response arrived from the exchanges that its
+		// client recorded.
+		crate::tb_cases! {
+			fn a_run_reports_the_presence_of_its_response((exchanges, presence): (Vec<Exchange>, Option<Presence>)) {
+				let trace = traced(exchanges);
+				let reported = trace.response_presence();
+				assert_eq!(reported, presence);
+			}
+
+			cases {
+				with_no_exchange => (Vec::new(), None),
+				after_a_refused_request => (vec![Exchange::Rejected { request: frames().0 }], Some(Presence::Absent)),
+			}
 		}
 	}
 }

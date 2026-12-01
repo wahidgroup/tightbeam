@@ -1462,6 +1462,9 @@ mod tests {
 	use crate::testing::{TestCertificate, TestResult};
 	use crate::transport::handshake::tests::{create_default_test_profile, fixture_receipt, foreign_profile};
 
+	#[cfg(feature = "preview-pqc")]
+	use crate::crypto::profiles::{PreviewPqcProfile, TightbeamProfile};
+
 	/// A SHA3-256 descriptor that wraps keys under `key_wrap`.
 	fn profile(key_wrap: ObjectIdentifier) -> SecurityProfileDesc {
 		SecurityProfileDesc {
@@ -1602,6 +1605,18 @@ mod tests {
 			),
 			empty => (Vec::new(), vec![profile(AES_128_WRAP)], NegotiationError::EmptyOffer),
 		}
+	}
+
+	/// A server that supports the preview profile alone finds no profile in an
+	/// offer of the house profile alone, since the two name other exchanges.
+	#[cfg(feature = "preview-pqc")]
+	#[test]
+	fn a_house_offer_finds_no_profile_on_a_preview_server() {
+		let offer = SecurityOffer::new(Vec::from([SecurityProfileDesc::from(&TightbeamProfile)]));
+		let supported = [SecurityProfileDesc::from(&PreviewPqcProfile)];
+
+		let selected = offer.select_profile(supported);
+		assert!(matches!(selected, Err(NegotiationError::NoMutualProfile)));
 	}
 
 	/// The budgets a client requests.
