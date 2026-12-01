@@ -1,6 +1,6 @@
-//! The transport fixtures that the transport, security, colony, and seams
-//! suites share: loopback listeners and clients, handshake drivers, and the
-//! encryption config of a CMS test server.
+//! The transport fixtures that the suites share: loopback listeners and
+//! clients, handshake drivers, the encryption config of a CMS test server, and
+//! the send of one frame to a cleartext server.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -17,11 +17,11 @@ use tightbeam::transport::handshake::receipt::{ReceiptApprover, SessionObserver}
 use tightbeam::transport::state::CollectStep;
 use tightbeam::transport::tcp::r#async::{TcpTransport, TokioListener, TokioStream};
 use tightbeam::transport::{
-	ClientBuilder, ConnectionBuilder, EncryptedMessageIO, EncryptedProtocol, MessageCollector,
-	TransportEncryptionConfig, TransportError,
+	ClientBuilder, ConnectionBuilder, EncryptedMessageIO, EncryptedProtocol, EndpointConfig, MessageCollector,
+	MessageEmitter, Protocol, TransportEncryptionConfig, TransportError,
 };
 use tightbeam::x509::Certificate;
-use tightbeam::TightBeamError;
+use tightbeam::{Frame, TightBeamError};
 
 #[cfg(feature = "transport-multiplex")]
 use core::time::Duration;
@@ -72,9 +72,20 @@ where
 /// Serves one single-flight request. The reply carries the gate's status, and
 /// the accepted frame back when that status is `Ok`.
 pub async fn respond_echo<T: MessageCollector + Send>(mut transport: T) -> Result<(), TransportError> {
+	respond_with(&mut transport, Some).await
+}
+
+/// Serves one single-flight request. It applies `reply` to an accepted
+/// frame and answers with the gate's status.
+pub async fn respond_with<T, F>(transport: &mut T, reply: F) -> Result<(), TransportError>
+where
+	T: MessageCollector + Send,
+	F: Fn(Frame) -> Option<Frame>,
+{
 	let (request, status) = transport.collect_message().await?;
+	let frame = Arc::try_unwrap(request).unwrap_or_else(|shared| (*shared).clone());
 	let message = match status {
-		TransitStatus::Ok => Some(Arc::try_unwrap(request).unwrap_or_else(|shared| (*shared).clone())),
+		TransitStatus::Ok => reply(frame),
 		_ => None,
 	};
 
@@ -304,4 +315,12 @@ pub async fn accept_handshaken(
 pub fn pinned_client(server_certificate: &Certificate) -> ClientBuilder<TokioListener> {
 	let trust_store = combined_trust(&[server_certificate]);
 	ClientBuilder::<TokioListener>::builder().with_trust_store(trust_store)
+}
+
+/// Sends `request` to the server at `addr` over a cleartext connection, and
+/// returns the answer of the server.
+pub async fn send_one(addr: TightBeamSocketAddr, request: Frame) -> Result<Option<Frame>, TightBeamError> {
+	let stream = <TokioListener as Protocol>::connect(addr).await?;
+	let mut client = <TokioListener as Protocol>::create_transport(stream, EndpointConfig::cleartext());
+	Ok(client.emit(request, None).await?)
 }

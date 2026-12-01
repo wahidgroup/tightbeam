@@ -490,7 +490,8 @@ mod tests {
 	fn trace_cspm() -> String {
 		use crate::instrumentation::events::GATE_ACCEPT;
 		use crate::testing::fdr::FdrTraceExt;
-		use crate::trace::{ConsumedTrace, TraceCollector};
+		use crate::testing::fixtures::TestTrace;
+		use crate::trace::TraceCollector;
 
 		let collector = TraceCollector::new();
 		collector.event(CONNECT).expect("the run injects no fault").emit();
@@ -500,7 +501,7 @@ mod tests {
 
 		collector.event(DISCONNECT).expect("the run injects no fault").emit();
 
-		let trace = ConsumedTrace::drained_from(&collector);
+		let trace = TestTrace::drained_from(&collector);
 		written(|script| trace.export_cspm(script))
 	}
 

@@ -598,7 +598,9 @@ impl ClusterConfigBuilder {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::colony::cluster::AdmittedDial;
 	use crate::colony::urn::ServletTypeKey;
+	use crate::tb_cases;
 	use crate::testing::TestResult;
 
 	/// The gossip ingress set before the gossip section survives the section.
@@ -637,5 +639,61 @@ mod tests {
 		let config = builder.with_peer_config(PeerConfig::default()).build();
 		assert_eq!((config.peer.peers().len(), config.peer.max_hops), (1, 2));
 		Ok(())
+	}
+
+	/// A config that dials two peers.
+	fn config_with_two_peers() -> ClusterConfig {
+		let builder = ClusterConfig::builder(ClusterTlsConfig::fixture());
+		let builder = builder.with_peers(["127.0.0.1:9000", "127.0.0.1:9001"]);
+		builder.expect("each fixture peer parses").build()
+	}
+
+	/// The builder takes its peers as string slices, and keeps them in the
+	/// order the operator wrote them.
+	#[test]
+	fn the_builder_takes_peers_as_str_slices() {
+		let config = config_with_two_peers();
+		let anchors = config.peer.peers();
+
+		let in_order = ["127.0.0.1:9000", "127.0.0.1:9001"].map(AdmittedDial::fixture);
+		assert_eq!(anchors, in_order);
+	}
+
+	/// A builder setter that takes a socket spelling.
+	type SocketSetter = fn(ClusterConfigBuilder) -> Result<ClusterConfigBuilder, ClusterError>;
+
+	// The builder refuses a socket the operator mistyped where the operator
+	// wrote it, rather than drop a peer into a federation with no anchors or
+	// advertise an address no peer can dial.
+	tb_cases! {
+		fn a_socket_setter_refuses_a_spelling_that_names_no_socket(setter: SocketSetter) {
+			let refusal = setter(ClusterConfig::builder(ClusterTlsConfig::fixture()));
+			assert!(matches!(refusal, Err(ClusterError::InvalidPeerAddress)));
+		}
+		cases {
+			peers => |builder| builder.with_peers(["not-an-address"]),
+			advertise_addr => |builder| builder.with_advertise_addr("gateway.example"),
+		}
+	}
+
+	/// The builder parses the advertise address once, so the beat advertises
+	/// the canonical socket and a typo fails at build.
+	#[test]
+	fn with_advertise_addr_stores_the_canonical_socket() -> TestResult {
+		let builder = ClusterConfig::builder(ClusterTlsConfig::fixture());
+		let builder = builder.with_advertise_addr("[::ffff:192.0.2.1]:9000")?;
+		let config = builder.with_advertise_interval(Duration::from_secs(5)).build();
+
+		let advertised = config.peer.advertised_address(b"0.0.0.0:9000")?;
+		assert_eq!(advertised.as_ref(), b"192.0.2.1:9000");
+		Ok(())
+	}
+
+	/// The builder refuses an unroutable URN where the operator configures it.
+	#[test]
+	fn gossip_ingress_refuses_a_urn_no_route_can_answer() {
+		let instance = ColonyNamespace::instance_fixture("ping", "10.0.0.5:9100");
+		let refused = ClusterConfig::builder(ClusterTlsConfig::fixture()).with_gossip_ingress(instance);
+		assert!(matches!(refused, Err(ClusterError::UnknownServletType(_))));
 	}
 }

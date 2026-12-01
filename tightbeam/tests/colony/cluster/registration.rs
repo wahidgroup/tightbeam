@@ -1641,6 +1641,26 @@ async fn certified_work_records_on_the_trace_of_a_gateway() {
 	assert_eq!(records_of_certified_work().await, (1, 0));
 }
 
+/// A gateway records on its connection trace the gate verdict of each
+/// request its colony plane answers, and its own trace records none.
+#[cfg(feature = "instrument")]
+#[tokio::test]
+async fn a_gateway_records_the_gate_verdicts_of_its_colony_plane_on_its_connection_trace() -> TestResult {
+	let certs = cluster_certs();
+	let conf = with_mux_offer(ClusterConfig::new(certs.cluster_tls()));
+	let gateway = start_cluster(&TraceCollector::new(), conf).await?;
+	let types: Vec<Urn<'static>> = Vec::new();
+	advertise_peer(&certs, &gateway, b"127.0.0.1:1", types).await?;
+
+	let kept = [events::GATE_ACCEPT, events::GATE_REJECT];
+	let own = TestTrace::trail(&gateway.trace(), &kept);
+	let connections = TestTrace::trail(&gateway.connection_trace(), &kept);
+	gateway.stop();
+
+	assert_eq!((own, connections), (vec![], vec![events::GATE_ACCEPT]));
+	Ok(())
+}
+
 /// The refused certificates that reach the sink of a gateway's trace after
 /// [`REFUSED_STRANGERS`] strangers fail the handshake of its colony plane.
 #[cfg(feature = "instrument")]

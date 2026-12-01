@@ -1071,7 +1071,7 @@ mod tests {
 			let settings = TbInstrumentationConfig { sample_enabled_sets: true, ..TbInstrumentationConfig::default() };
 			let config = exploring(TestTrace::with_config(settings)).build()?;
 
-			let verdict = config.verify(&ConsumedTrace::recording([SEND, DONE]), Ok(()))?;
+			let verdict = config.verify(&TestTrace::recording([SEND, DONE]), Ok(()))?;
 			assert_eq!(labels(verdict.exploration(), ENABLED_SET_SAMPLE), OFFERS);
 			Ok(())
 		}

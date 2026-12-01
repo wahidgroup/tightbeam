@@ -284,6 +284,26 @@ mod tests {
 		}
 	}
 
+	/// A plane that dials two peers and allows the first alone.
+	fn dialing_two_peers() -> PeerConfig {
+		let peers = PeerConfig::anchors(["127.0.0.1:9000", "127.0.0.1:9001"]);
+		let peers = peers.expect("each fixture peer parses");
+		PeerConfig { peers, ..PeerConfig::allowing(["127.0.0.1:9000"]) }
+	}
+
+	// The allowlist admits a dial to the peer it names and refuses a dial to
+	// a peer it leaves out, even one the config dials.
+	tb_cases! {
+		fn the_allowlist_admits_only_what_it_names((peer, admitted): (&str, Result<PeerAddress, DialRefusal>)) {
+			let verdict = dialing_two_peers().admit_dial(PeerAddress::fixture(peer));
+			assert_eq!(verdict.map(|dial| dial.address()), admitted);
+		}
+		cases {
+			a_listed_peer => ("127.0.0.1:9000", Ok(PeerAddress::fixture("127.0.0.1:9000"))),
+			an_unlisted_peer => ("127.0.0.1:9001", Err(DialRefusal::OffAllowlist)),
+		}
+	}
+
 	// The one parse decides which bytes spell a socket, and its refusal
 	// arrives here as the claim's refusal.
 	tb_cases! {

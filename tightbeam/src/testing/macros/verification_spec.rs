@@ -1286,6 +1286,7 @@ mod tests {
 	use std::borrow::Cow;
 
 	use super::*;
+	use crate::testing::fixtures::TestTrace;
 	use crate::testing::specs::AssertionViolationDetail;
 	use crate::testing::TestResult;
 	use crate::trace::TraceCollector;
@@ -1447,7 +1448,7 @@ mod tests {
 		let collector = TraceCollector::new();
 		collector.event_with(OLDER_KEY, &["cold"], ())?.emit();
 
-		let trace = ConsumedTrace::drained_from(&collector);
+		let trace = TestTrace::drained_from(&collector);
 		let verdict = hot_once.verify(&trace, &Ok(()));
 		assert!(matches!(
 			verdict,

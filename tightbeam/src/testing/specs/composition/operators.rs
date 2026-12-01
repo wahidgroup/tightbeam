@@ -397,9 +397,6 @@ mod tests {
 	use crate::testing::specs::composition::ProcessExpr;
 	use crate::testing::TestResult;
 
-	#[cfg(feature = "testing-timing")]
-	use crate::testing::timing::TimingGuard;
-
 	/// One parallel operator over two processes.
 	type Compose = fn(&Process, &Process) -> Result<Process, CompositionError>;
 
@@ -519,7 +516,7 @@ mod tests {
 	#[cfg(feature = "testing-timing")]
 	#[test]
 	fn a_timed_operand_does_not_compose_in_parallel() -> TestResult {
-		let guard = Some(TimingGuard::clk_within(5));
+		let guard = Some(TestProcess::clk_within(5));
 		let guarded = Process::builder("T")
 			.initial_state(State("t0"))
 			.clock("clk")

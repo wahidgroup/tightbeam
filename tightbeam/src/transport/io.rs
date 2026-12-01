@@ -946,10 +946,9 @@ pub(crate) mod fixtures {
 mod tests {
 	use super::*;
 	use crate::clock::ManualClock;
-	use crate::crypto::aead::SessionKeys;
 	use crate::crypto::profiles::DefaultCryptoProvider;
 	use crate::der::{ErrorKind, Tag};
-	use crate::testing::{TestFrame, TestResult};
+	use crate::testing::{TestFrame, TestKey, TestResult};
 	use crate::transport::envelopes::{RequestPackage, ResponsePackage};
 	use crate::transport::error::TransportFailure;
 	use crate::transport::state::{EncryptionConfig, SessionPhase, SessionState};
@@ -1261,7 +1260,7 @@ mod tests {
 			provisioned_before_the_handshake => (SessionPhase::Provisioned, TransportError::PeerClosedBeforeHandshake),
 			handshake_in_flight => (SessionPhase::handshaking(), TransportError::PeerClosedBeforeHandshake),
 			established_session => (
-				SessionPhase::encrypted(SessionKeys::insecure_client()),
+				SessionPhase::encrypted(TestKey::insecure_client_keys()),
 				TransportError::ConnectionClosed,
 			),
 		}
@@ -1289,7 +1288,7 @@ mod tests {
 			),
 			undecodable_cleartext_to_an_established_session => (
 				StreamProbe::reading_bytes(
-					SessionPhase::encrypted(SessionKeys::insecure_client()),
+					SessionPhase::encrypted(TestKey::insecure_client_keys()),
 					&UNDECODABLE_CLEARTEXT,
 				),
 				|error| matches!(error, TransportError::MissingEncryption),
@@ -1305,7 +1304,7 @@ mod tests {
 	/// established session refuses a cleartext answer before it decodes.
 	#[tokio::test]
 	async fn an_established_session_refuses_a_cleartext_answer_before_it_decodes() {
-		let mut probe = StreamProbe::at(SessionPhase::encrypted(SessionKeys::insecure_client()));
+		let mut probe = StreamProbe::at(SessionPhase::encrypted(TestKey::insecure_client_keys()));
 		let refusal = probe.decrypt_response(UNDECODABLE_CLEARTEXT).await;
 		assert!(matches!(refusal, Err(TransportError::MissingEncryption)));
 	}
@@ -1314,7 +1313,7 @@ mod tests {
 	/// circuit breaker, as a record on the inbound collector does.
 	#[tokio::test]
 	async fn an_answer_that_fails_to_open_trips_the_breaker() {
-		let mut probe = StreamProbe::at(SessionPhase::encrypted(SessionKeys::insecure_client()));
+		let mut probe = StreamProbe::at(SessionPhase::encrypted(TestKey::insecure_client_keys()));
 		let refusal = probe.decrypt_response(UNOPENED_RECORD).await;
 		assert!(matches!(refusal, Err(TransportError::InvalidMessage)));
 		assert!(matches!(probe.session_state().phase(), SessionPhase::Provisioned));
@@ -1395,7 +1394,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_traced_session_records_the_answer_it_refuses() {
 		let trace = TestTrace::with_payloads();
-		let (phase, peer_key) = SessionPhase::peered(SessionKeys::insecure_client());
+		let (phase, peer_key) = SessionPhase::peered(TestKey::insecure_client_keys());
 		let mut probe = StreamProbe::at(phase).with_trace(trace.share());
 		let expected = (Some(String::from("MissingEncryption")), Some(peer_key));
 
@@ -1463,7 +1462,7 @@ mod tests {
 	crate::tb_cases! {
 		async fn a_traced_session_records_an_arrival_it_refuses((arrival, cause, returned): RefusedArrivalCase) {
 			let trace = TestTrace::with_payloads();
-			let (phase, peer_key) = SessionPhase::peered(SessionKeys::insecure_client());
+			let (phase, peer_key) = SessionPhase::peered(TestKey::insecure_client_keys());
 			let mut probe = StreamProbe::reading_bytes(phase, &arrival).with_trace(trace.share());
 			let expected = (Some(String::from(cause)), Some(peer_key));
 
@@ -1507,7 +1506,7 @@ mod tests {
 	fn spent_phase() -> SessionPhase {
 		// A ceiling larger than the renewal volume sets the record limit of
 		// the send cipher to zero.
-		SessionPhase::encrypted(SessionKeys::insecure_client().with_envelope_ceiling(usize::MAX))
+		SessionPhase::encrypted(TestKey::insecure_client_keys().with_envelope_ceiling(usize::MAX))
 	}
 
 	/// A traced session records a send that its cipher refuses at the record

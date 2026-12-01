@@ -1006,31 +1006,5 @@ mod tests {
 				relayed => (true, "PermissionDenied/relayed"),
 			}
 		}
-
-		/// The fingerprint of the signer that `gateway` proves on its peer
-		/// plane for `frame`.
-		fn verified_signer(gateway: &ColonyConfig<TokioListener>, frame: &Frame) -> VerifiedSignerId {
-			let verified = gateway.verify_peer(frame).map(|verified| verified.fingerprint());
-			verified.expect("the peer plane enrolls the signer of the frame")
-		}
-
-		/// A refusal after the frame verified on its plane names the
-		/// fingerprint of the signer that the verification proved.
-		#[test]
-		fn a_verified_refusal_names_its_signer() -> TestResult {
-			use crate::colony::cluster::runtime::refuse::Refusal;
-			use crate::instrumentation::events::CLUSTER_GOSSIP_REFUSED;
-
-			let (trace, connections) = (Arc::new(TestTrace::with_payloads()), Arc::new(TraceCollector::new()));
-			let frame = signed_control_frame(&peer_key());
-			let signer = verified_signer(&peer_enrolling(), &frame);
-			let audit = RequestAudit::of(&trace, &connections, &SessionContext::default());
-			let refusal = Refusal::to(&frame, &audit).by(&signer);
-			refusal.gossip(TransitStatus::PermissionDenied)?;
-
-			let expected: [u8; 32] = Sha3_256::digest(signer.as_shared().as_ref()).into();
-			assert_eq!(TestTrace::payloads(&trace, CLUSTER_GOSSIP_REFUSED), [Some(expected)]);
-			Ok(())
-		}
 	}
 }

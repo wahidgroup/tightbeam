@@ -288,3 +288,140 @@ impl<S: MuxService> MuxDispatch for GatedService<S> {
 		}
 	}
 }
+
+/// The gated services that the tests of this module and of the responder
+/// serve through.
+#[cfg(all(test, feature = "instrument"))]
+pub(super) mod fixtures {
+	use futures::future::ready;
+
+	use super::*;
+	use crate::policy::AcceptAllGate;
+	use crate::transport::TransportError;
+
+	/// Wraps `service` in an accept-all gate on the connection that `handle`
+	/// serves.
+	pub(crate) fn gated(service: impl MuxService, handle: MuxHandle) -> GatedService<impl MuxService> {
+		let gate = Box::new(AcceptAllGate);
+		GatedService::new(service, gate, SessionContext::default(), handle)
+	}
+
+	/// An echo service, which serves unary calls and answers each
+	/// streaming kind with the refusal of its default method.
+	pub(crate) fn echo() -> impl MuxService {
+		|frame: Frame, _session: SessionContext| ready(Ok::<_, TightBeamError>(Some(frame)))
+	}
+
+	/// The refusal of every handler of [`Denying`].
+	fn denied() -> TightBeamError {
+		TransportError::from(TransitStatus::PermissionDenied).into()
+	}
+
+	/// A service whose every handler fails with `PermissionDenied`.
+	pub(crate) struct Denying;
+
+	impl MuxService for Denying {
+		fn unary(
+			&self,
+			_frame: Frame,
+			_cx: CallContext,
+		) -> impl Future<Output = Result<Option<Frame>, TightBeamError>> + Send {
+			ready(Err(denied()))
+		}
+
+		fn streaming(
+			&self,
+			_body: StreamBody,
+			_cx: CallContext,
+		) -> impl Future<Output = Result<Option<Frame>, TightBeamError>> + Send {
+			ready(Err(denied()))
+		}
+
+		fn duplex(
+			&self,
+			_body: StreamBody,
+			_reply: ReplySink,
+			_cx: CallContext,
+		) -> impl Future<Output = Result<(), TightBeamError>> + Send {
+			ready(Err(denied()))
+		}
+	}
+}
+
+#[cfg(all(test, feature = "instrument"))]
+mod tests {
+	use super::fixtures::{echo, gated, Denying};
+	use super::*;
+	use crate::instrumentation::events;
+	use crate::testing::fixtures::TestTrace;
+	use crate::trace::TraceCollector;
+	use crate::transport::multiplex::MuxResponder;
+	use crate::transport::TransportError;
+
+	/// The span of one handler that runs to its end.
+	const HANDLER_SPAN: [Urn<'static>; 2] = [events::HANDLER_ENTER, events::HANDLER_EXIT];
+
+	/// A label that names `status`.
+	fn label(status: TransitStatus) -> Option<String> {
+		Some(status.as_str().to_owned())
+	}
+
+	/// A gated streaming call runs its handler inside the span of the
+	/// handler. The echo service refuses the streaming kind, and the
+	/// refusal runs inside the span too.
+	#[tokio::test]
+	async fn a_streaming_call_records_its_handler_span() {
+		let trace = TestTrace::with_detail(true);
+		let (_responder, link, _wire) = MuxResponder::traced(&trace, Vec::new());
+		let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
+
+		let refused = MuxDispatch::streaming(&gated(echo(), MuxHandle::new(link)), body, StreamRoute::local()).await;
+		assert!(matches!(refused, Err(TransportError::NotServed)));
+		assert_eq!(TestTrace::trail(&trace, &HANDLER_SPAN), HANDLER_SPAN);
+	}
+
+	/// A gated duplex call runs its handler inside the span of the handler.
+	/// The echo service refuses the duplex kind, and the refusal runs
+	/// inside the span too.
+	#[tokio::test]
+	async fn a_duplex_call_records_its_handler_span() {
+		let trace = TestTrace::with_detail(true);
+		let (_responder, link, _wire) = MuxResponder::traced(&trace, Vec::new());
+		let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
+
+		let reply = ReplySink::new(1, link.clone());
+		let refused =
+			MuxDispatch::duplex(&gated(echo(), MuxHandle::new(link)), body, reply, StreamRoute::local()).await;
+		assert!(matches!(refused, Err(TransportError::NotServed)));
+		assert_eq!(TestTrace::trail(&trace, &HANDLER_SPAN), HANDLER_SPAN);
+	}
+
+	/// A gated streaming call whose handler fails records the failure,
+	/// with the status that the call answers.
+	#[tokio::test]
+	async fn a_streaming_call_whose_handler_fails_records_the_failure() -> crate::testing::TestResult {
+		let trace = TraceCollector::new();
+		let (_responder, link, _wire) = MuxResponder::traced(&trace, Vec::new());
+		let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
+		MuxDispatch::streaming(&gated(Denying, MuxHandle::new(link)), body, StreamRoute::local()).await?;
+
+		let failed = label(TransitStatus::PermissionDenied);
+		assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
+		Ok(())
+	}
+
+	/// A gated duplex call whose handler fails records the failure, with
+	/// the status that the call answers.
+	#[tokio::test]
+	async fn a_duplex_call_whose_handler_fails_records_the_failure() -> crate::testing::TestResult {
+		let trace = TraceCollector::new();
+		let (_responder, link, _wire) = MuxResponder::traced(&trace, Vec::new());
+		let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
+		let reply = ReplySink::new(1, link.clone());
+		MuxDispatch::duplex(&gated(Denying, MuxHandle::new(link)), body, reply, StreamRoute::local()).await?;
+
+		let failed = label(TransitStatus::PermissionDenied);
+		assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
+		Ok(())
+	}
+}

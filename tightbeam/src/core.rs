@@ -996,28 +996,8 @@ mod tests {
 		#[test]
 		fn a_borrowed_decode_refuses_an_encrypted_body() {
 			let frame = TestFrame::sealed("sealed");
-
 			let refused = frame.decode_message::<TestMessage>();
 			assert!(matches!(refused, Err(TightBeamError::OpaqueBody(BodyTransform::Decrypt))));
-		}
-
-		/// A V0 frame is below the V2 minimum of its type, so the typed
-		/// delivery of a servlet refuses it before the handler runs.
-		#[cfg(all(feature = "colony", feature = "instrument"))]
-		#[tokio::test]
-		async fn a_typed_servlet_delivery_refuses_a_frame_below_the_minimum_of_its_type() {
-			use std::sync::Arc;
-
-			use crate::colony::servlet::ServletContext;
-			use crate::testing::fixtures::TestTrace;
-
-			let ctx = ServletContext::new(Arc::new(TestTrace::with_detail(false)), Arc::new(()), [], None);
-			let frame = TestFrame::v0(None, Some("recent"));
-
-			let handler = |_: RecentNote, _: Frame, _: &ServletContext| async { Ok(None) };
-			let refused = frame.dispatch_typed_unary(&ctx, handler).await;
-			let below = RequirementError::Version((Version::V0, Version::V2).into());
-			assert!(matches!(refused, Err(TightBeamError::Requirement(error)) if error == below));
 		}
 	}
 }

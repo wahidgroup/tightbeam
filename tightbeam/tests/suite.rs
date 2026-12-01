@@ -81,7 +81,8 @@ mod gate;
 #[cfg(feature = "testing")]
 mod config;
 
-// Teardown on the panic path.
+// The service arm of `tb_scenario!`: teardown on the panic path, and the
+// grade of the answer of its server.
 #[cfg(feature = "testing")]
 mod teardown;
 

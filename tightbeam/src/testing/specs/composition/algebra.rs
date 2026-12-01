@@ -545,7 +545,7 @@ impl State {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::testing::fixtures::TestProcess;
+	use crate::testing::fixtures::{TestProcess, TestTrace};
 	use crate::testing::specs::lts::CspValidationResult;
 	use crate::testing::TestResult;
 	use crate::trace::ConsumedTrace;
@@ -695,10 +695,10 @@ mod tests {
 		}
 
 		cases {
-			an_internal_choice => (Process::internal_choice, ConsumedTrace::recording([Event("a"), Event("b")])),
+			an_internal_choice => (Process::internal_choice, TestTrace::recording([Event("a"), Event("b")])),
 			a_sequential_composition => (
 				Process::sequential,
-				ConsumedTrace::recording([Event("a"), Event("b"), Event("a"), Event("b")]),
+				TestTrace::recording([Event("a"), Event("b"), Event("a"), Event("b")]),
 			),
 		}
 	}
@@ -708,9 +708,9 @@ mod tests {
 	#[cfg(feature = "testing-timing")]
 	crate::tb_cases! {
 		fn the_guard_of_a_first_event_survives(transform: Transform) -> TestResult {
-			let guarded = guarded_process(TimingGuard::clk_within(5));
+			let guarded = guarded_process(TestProcess::clk_within(5));
 			let copy = transform(&guarded)?;
-			assert_eq!(guards_of(&copy, copy.initial), [Some(TimingGuard::clk_within(5))]);
+			assert_eq!(guards_of(&copy, copy.initial), [Some(TestProcess::clk_within(5))]);
 			Ok(())
 		}
 

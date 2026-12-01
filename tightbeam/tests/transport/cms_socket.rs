@@ -1,7 +1,7 @@
 //! The socket-level integration test of the CMS handshake.
 //!
-//! Every other wire test negotiates HPKE. This scenario runs the CMS
-//! handshake over a real TCP socket through public interfaces only:
+//! This scenario runs the CMS handshake over a real TCP socket through public
+//! interfaces only:
 //!
 //! - the `server!` policy list selects the protocol per accepted connection, and
 //! - [`ClientBuilder`] pins the server's key-agreement certificate: the

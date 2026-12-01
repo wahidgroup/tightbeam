@@ -1273,8 +1273,6 @@ macro_rules! server {
 mod tests {
 	use core::future::ready;
 	use core::sync::atomic::{AtomicBool, Ordering};
-	#[cfg(feature = "tcp")]
-	use std::net::{SocketAddr, TcpListener as NetTcpListener, TcpStream as NetTcpStream};
 
 	use tokio::net::TcpStream;
 
@@ -1284,22 +1282,14 @@ mod tests {
 	use crate::transport::tcp::r#async::{TcpTransport, TokioStream};
 	use crate::transport::EndpointConfig;
 
-	#[cfg(feature = "tcp")]
-	use crate::crypto::profiles::DefaultCryptoProvider;
 	#[cfg(feature = "instrument")]
 	use crate::instrumentation::events;
 	#[cfg(feature = "instrument")]
 	use crate::testing::fixtures::TestTrace;
-	#[cfg(any(feature = "instrument", feature = "tcp"))]
+	#[cfg(feature = "instrument")]
 	use crate::testing::TestResult;
 	#[cfg(feature = "instrument")]
 	use crate::trace::TraceCollector;
-	#[cfg(feature = "tcp")]
-	use crate::transport::handshake::HandshakeProvider;
-	#[cfg(feature = "tcp")]
-	use crate::transport::tcp::sync::{TcpListener as BlockingListener, TcpTransport as BlockingTransport};
-	#[cfg(feature = "tcp")]
-	use crate::transport::MessageEmitter;
 	#[cfg(all(feature = "instrument", feature = "testing-fault"))]
 	use crate::transport::TransportError;
 
@@ -1459,76 +1449,6 @@ mod tests {
 		let trace = TestTrace::with_payloads();
 		serve_connection(transport.with_trace(trace.share()), echo_handler(), None, None).await;
 		assert_eq!(TestTrace::payloads(&trace, events::CONNECTION_ACCEPTED), [Some(expected)]);
-		Ok(())
-	}
-
-	/// Serves `listener` with the blocking `server!` form on a std thread
-	/// outside a tokio runtime, and answers each frame with itself.
-	///
-	/// The thread runs until the test process exits, because
-	/// [`BlockingAcceptPlane::accept_on`] accepts for as long as its thread
-	/// runs.
-	///
-	/// [`BlockingAcceptPlane::accept_on`]: crate::transport::accept::BlockingAcceptPlane::accept_on
-	#[cfg(feature = "tcp")]
-	fn serve_blocking<P: HandshakeProvider>(listener: BlockingListener<NetTcpListener, P>) {
-		std::thread::spawn(move || {
-			crate::server! {
-				BlockingListener<NetTcpListener, P>: listener,
-				handle: |frame: Frame| async move { Ok(Some(frame)) }
-			}
-		});
-	}
-
-	/// A loopback socket on a free port, and the address it binds.
-	#[cfg(feature = "tcp")]
-	fn loopback_socket() -> (NetTcpListener, SocketAddr) {
-		let socket = NetTcpListener::bind("127.0.0.1:0").expect("a loopback port binds");
-		let addr = socket.local_addr().expect("a bound socket has an address");
-		(socket, addr)
-	}
-
-	/// A blocking `server!` form serves a cleartext connection on the threads
-	/// of its accept plane, which run outside a tokio runtime.
-	#[cfg(feature = "tcp")]
-	#[tokio::test]
-	async fn a_blocking_server_serves_in_the_clear_with_no_runtime() -> TestResult {
-		let (socket, addr) = loopback_socket();
-		serve_blocking(BlockingListener::<_, DefaultCryptoProvider>::from_listener_cleartext(socket));
-
-		let stream = NetTcpStream::connect(addr)?;
-		let mut client = BlockingTransport::new(stream, EndpointConfig::<DefaultCryptoProvider>::cleartext());
-		let frame = TestFrame::v0(Some("blocking-clear"), None);
-
-		let echoed = client.emit(frame.clone(), None).await?;
-		assert_eq!(echoed, Some(frame));
-		Ok(())
-	}
-
-	/// A blocking `server!` form completes the server handshake on the
-	/// threads of its accept plane, which run outside a tokio runtime, and
-	/// serves the frame that follows it.
-	#[cfg(all(feature = "tcp", feature = "transport-hpke"))]
-	#[tokio::test]
-	async fn a_blocking_server_runs_the_handshake_with_no_runtime() -> TestResult {
-		use crate::testing::fixtures::TestStore;
-		use crate::testing::TestIdentity;
-		use crate::transport::client::ClientBuilder;
-		use crate::transport::TransportEncryptionConfig;
-
-		let (socket, addr) = loopback_socket();
-		let identity = TestIdentity::insecure_fixed();
-		let trust = TestStore::holding([identity.certificate().to_owned()]);
-		let config = TransportEncryptionConfig::<DefaultCryptoProvider>::new(identity);
-
-		serve_blocking(BlockingListener::from_listener_with(socket, config)?);
-
-		let client = ClientBuilder::<BlockingListener<NetTcpListener>>::builder().with_trust_store(Arc::new(trust));
-		let mut client = client.adopt(NetTcpStream::connect(addr)?)?.into_transport();
-		let frame = TestFrame::v0(Some("blocking-sealed"), None);
-
-		let echoed = client.emit(frame.clone(), None).await?;
-		assert_eq!(echoed, Some(frame));
 		Ok(())
 	}
 }

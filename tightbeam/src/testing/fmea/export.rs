@@ -63,10 +63,9 @@ impl FailureMode {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::testing::fixtures::der_round_trip;
+	use crate::testing::fixtures::{der_round_trip, TestTrace};
 	use crate::testing::fmea::SeverityScale;
 	use crate::testing::TestResult;
-	use crate::trace::ConsumedTrace;
 	use crate::urn::Urn;
 
 	const STEP: Urn<'static> = crate::urn!("test", "event:fmea-export/step");
@@ -75,7 +74,7 @@ mod tests {
 	/// the evidence of a recorded trace and a report of two failure modes.
 	#[test]
 	fn an_fmea_artifact_decodes_to_the_artifact_it_encodes() -> TestResult {
-		let evidence = EvidenceArtifact::of([7u8; 32], &ConsumedTrace::recording([STEP]))?;
+		let evidence = EvidenceArtifact::of([7u8; 32], &TestTrace::recording([STEP]))?;
 		let effects = ["Can reach terminal state(s): Done".to_string()];
 		let modes = [
 			FailureMode::new("Link.Ready", "send", effects, 8, 50, 6),

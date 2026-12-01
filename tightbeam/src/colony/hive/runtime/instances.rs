@@ -528,20 +528,6 @@ mod tests {
 		assert!(stopped.load(Ordering::SeqCst));
 	}
 
-	/// The map registry hands back the registration it replaces as a value
-	/// whose drop stops the servlet, so a caller that drops it leaves no
-	/// servlet running.
-	#[test]
-	fn a_replaced_registration_that_its_caller_drops_stops_its_servlet() {
-		let replaced = Arc::new(AtomicBool::new(false));
-		let servlets = HashMapRegistry::holding(b"echo".to_vec(), probe(&replaced, None));
-
-		let second = servlets.insert(b"echo".to_vec(), idle());
-		drop(second);
-
-		assert!(replaced.load(Ordering::SeqCst));
-	}
-
 	/// A registration of an instance the hive holds replaces it, and the
 	/// replaced servlet stops the one way the trait names.
 	#[test]

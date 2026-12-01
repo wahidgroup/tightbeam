@@ -1766,7 +1766,7 @@ mod tests {
 		let client = TestIdentity::of(&TestKey::fixed(0x27));
 		let stored = dual_signed_receipt(&server.signing_identity(), &client);
 
-		let keys = SessionKeys::for_client(TestKey::insecure_directional_keys());
+		let keys = TestKey::insecure_client_keys();
 		let signing = Arc::new(server.signing.to_owned());
 		let key_agreement = Arc::new(server.key_agreement.to_owned());
 		let peer = SessionPeer::paired(signing, key_agreement).expect("the pair records its peer");
@@ -1863,7 +1863,7 @@ mod tests {
 	// materials where it is built.
 	crate::tb_cases! {
 		fn a_session_releases_its_epoch((receipt, peer): (Option<StoredReceipt>, Option<SessionPeer>)) {
-			let keys = SessionKeys::for_client(TestKey::insecure_directional_keys());
+			let keys = TestKey::insecure_client_keys();
 
 			let session = EstablishedSession::forged(keys, receipt.map(Arc::new), peer);
 			let session = session.with_forged_epoch(sample_epoch());

@@ -519,7 +519,7 @@ impl ColonyCertificate for Certificate {
 mod tests {
 	use super::super::RouteKind;
 	use super::*;
-	use crate::colony::cluster::{ColonyDigest, PeerAddress};
+	use crate::colony::cluster::ColonyDigest;
 	use crate::colony::protocol::ClusterRequest;
 	use crate::constants::DEFAULT_MAX_HOPS;
 	use crate::tb_cases;
@@ -683,30 +683,6 @@ mod tests {
 		Arc::from([fill; 32].as_slice())
 	}
 
-	/// One socket spelled two ways is one entry, so an address that passes the
-	/// hint gate also passes the advertisement gate. An ad that spells its
-	/// socket verbosely installs routes under the canonical key, so a later
-	/// score or eviction lookup by that address finds them.
-	#[test]
-	fn an_ad_spelling_its_socket_verbosely_routes_under_the_canonical_key() {
-		let verbose = PeerAddress::fixture("[0:0:0:0:0:0:0:1]:9000");
-		let canonical = PeerAddress::fixture("[::1]:9000");
-		assert_eq!(verbose.route_bytes(), canonical.route_bytes());
-		assert_eq!(verbose.route_bytes().as_ref(), b"[::1]:9000");
-	}
-
-	// An advertisement names bare servlet types alone, so a list that holds
-	// an instance locator refuses as a whole.
-	tb_cases! {
-		fn advertised_types_admit_bare_types_alone((types, admitted): (Vec<Urn<'static>>, bool)) {
-			assert_eq!(ColonyNamespace::default().all_bare_servlet_types(&types), admitted);
-		}
-		cases {
-			bare => (vec![ping_type()], true),
-			instance => (vec![ColonyNamespace::instance_fixture("ping", "127.0.0.1:1")], false),
-		}
-	}
-
 	/// The slate of an advertisement of `types` by the hive `origin`, which
 	/// peers dial at the fixture socket `127.0.0.1:9000`.
 	fn slate_of(origin: &SharedId, types: &[Urn<'static>]) -> Vec<ServletEntry> {
@@ -717,25 +693,6 @@ mod tests {
 	fn sole(slate: &[ServletEntry]) -> &ServletEntry {
 		let [route] = slate else { panic!("the slate holds one route") };
 		route
-	}
-
-	/// A peer slate holds one peer route per type, owned by the hive and keyed
-	/// by the hive, a separator octet, and the type.
-	#[test]
-	fn a_peer_slate_keys_each_route_by_its_hive_and_type() {
-		let slate = slate_of(&hive_id(1), &[ping_type()]);
-		let route = sole(&slate);
-
-		let key = [[1u8; 32].as_slice(), &[0], b"urn:tightbeam::servlet:ping"].concat();
-		let read = (route.route_kind(), route.owner_id().as_ref(), route.route_key().as_ref());
-		assert_eq!(read, (RouteKind::Peer, [1u8; 32].as_slice(), key.as_slice()));
-	}
-
-	/// Each route of a peer slate dials the socket its advertisement claims.
-	#[test]
-	fn a_peer_slate_dials_the_advertised_socket() {
-		let slate = slate_of(&hive_id(1), &[ping_type()]);
-		assert_eq!(sole(&slate).dial_target().as_bytes(), b"127.0.0.1:9000");
 	}
 
 	/// The advertisement of `types` by the hive `origin` at the fixture socket

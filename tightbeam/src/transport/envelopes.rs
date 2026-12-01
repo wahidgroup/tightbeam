@@ -1846,10 +1846,9 @@ mod tests {
 	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 	#[test]
 	fn an_encrypted_wire_envelope_with_a_trailing_octet_is_refused() -> TestResult {
-		use crate::crypto::aead::SessionKeys;
 		use crate::testing::TestKey;
 
-		let keys = SessionKeys::for_client(TestKey::insecure_directional_keys());
+		let keys = TestKey::insecure_client_keys();
 		let record = keys.send().encrypt_next(b"record".to_vec())?;
 		let mut wire = [WireEnvelope::Encrypted(record).to_der()?, vec![0x00]].concat();
 

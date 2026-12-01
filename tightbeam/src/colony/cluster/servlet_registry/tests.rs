@@ -16,7 +16,7 @@ use crate::clock::{Clock, ManualClock, UnixMillis};
 use crate::cms::signed_data::SignerIdentifier;
 use crate::colony::cluster::peer::{AdmittedPeerAd, RelayTrail};
 use crate::colony::cluster::MAX_PHEROMONE;
-use crate::colony::cluster::{AdmittedDial, PeerAddress};
+use crate::colony::cluster::{AdmittedDial, ClusterConfig, PeerAddress};
 use crate::colony::protocol::ServletInfo;
 use crate::colony::urn::ColonyNamespace;
 use crate::colony::urn::ServletTypeKey;
@@ -397,6 +397,42 @@ fn entry_peer_dials_gateway_not_route_key() {
 	assert_ne!(entry.dial_target().as_bytes(), entry.route_key().as_ref());
 	assert_eq!(entry.route_key().first(), Some(&b'f'));
 	assert_eq!(entry.route_key().get(2), Some(&0));
+}
+
+/// A servlet that advertises one address under the locator of another
+/// gets no slate, so no route can redirect that locator's traffic.
+#[test]
+fn a_slate_refuses_a_locator_that_names_another_address() {
+	let hive_addr: SharedId = Arc::from(b"127.0.0.1:9000".as_slice());
+	let mismatched = ServletInfo { address: b"127.0.0.1:9002".to_vec(), ..ServletInfo::fixture("127.0.0.1:9001") };
+
+	let refused = ClusterConfig::fixture().servlet_slate(&[mismatched], &hive_addr);
+	assert!(matches!(refused, Err(ClusterError::InvalidAddress(address)) if address == b"127.0.0.1:9002"));
+}
+
+/// A peer slate holds one peer route per type, owned by the hive and keyed
+/// by the hive, a separator octet, and the type.
+#[test]
+fn a_peer_slate_keys_each_route_by_its_hive_and_type() {
+	let hive = SharedId::from([1u8; 32].as_slice());
+	let types = [ColonyNamespace::servlet_fixture("ping")];
+	let slate = PheromoneConfig::default().peer_slate(&hive, admitted_dial(b"127.0.0.1:9000"), types);
+	let routes: Vec<Arc<ServletEntry>> = slate.into_iter().map(Arc::new).collect();
+
+	let key = SharedId::from([[1u8; 32].as_slice(), &[0], b"urn:tightbeam::servlet:ping"].concat());
+	let read = (kinds(&routes), owners(&routes), route_keys(&routes));
+	assert_eq!(read, (vec![RouteKind::Peer], vec![hive], vec![key]));
+}
+
+/// Each route of a peer slate dials the socket its advertisement claims.
+#[test]
+fn a_peer_slate_dials_the_advertised_socket() {
+	let hive = SharedId::from([1u8; 32].as_slice());
+	let types = [ColonyNamespace::servlet_fixture("ping")];
+	let slate = PheromoneConfig::default().peer_slate(&hive, admitted_dial(b"127.0.0.1:9000"), types);
+
+	let dials: Vec<&[u8]> = slate.iter().map(|entry| entry.dial_target().as_bytes()).collect();
+	assert_eq!(dials, vec![b"127.0.0.1:9000".as_slice()]);
 }
 
 /// The peer entries hold the peer routes alone.

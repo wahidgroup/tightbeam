@@ -4,15 +4,22 @@
 //! server that records into the scenario trace: the gate verdict and the
 //! handler span of the request that the server serves.
 
-#![cfg(all(feature = "tokio", feature = "tcp", feature = "testing"))]
+#![cfg(all(
+	feature = "tokio",
+	feature = "tcp",
+	feature = "testing",
+	feature = "transport-hpke"
+))]
 
 use tightbeam::instrumentation::{events, TbInstrumentationConfig};
 use tightbeam::testing::{ClientEnv, ScenarioConfig, SetupEnv, TestMessage};
 use tightbeam::trace::TraceConfig;
 use tightbeam::transport::tcp::r#async::TokioListener;
 use tightbeam::transport::tcp::TightBeamSocketAddr;
-use tightbeam::transport::{EndpointConfig, MessageEmitter, Protocol};
+use tightbeam::transport::Protocol;
 use tightbeam::{compose, exactly, server, tb_assert_spec, tb_process_spec, tb_scenario};
+
+use crate::common::transport::send_one;
 
 tb_assert_spec! {
 	pub AutoInstrSpec,
@@ -183,16 +190,12 @@ tb_scenario! {
 			Ok((handle, addr))
 		},
 		client: |ClientEnv { addr, .. }| async move {
-			let stream = <TokioListener as Protocol>::connect(addr).await?;
-			let mut client = <TokioListener as Protocol>::create_transport(stream, EndpointConfig::cleartext());
-
 			let test_message = TestMessage::sample(None);
 			let test_frame = compose! {
 				V0: id: "test", order: 1u64, message: test_message
 			}?;
 
-			let response = client.emit(test_frame, None).await?;
-
+			let response = send_one(addr, test_frame).await?;
 			assert!(response.is_some(), "the echo handler must return the frame it received");
 			Ok(())
 		}

@@ -44,7 +44,7 @@ pub mod x509;
 #[cfg(feature = "testing")]
 pub mod security;
 
-// The transport fixtures of the transport, security, colony, and seam suites.
+// The transport fixtures that the suites share.
 #[cfg(all(
 	feature = "transport-hpke",
 	feature = "tcp",

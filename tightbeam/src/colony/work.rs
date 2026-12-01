@@ -391,4 +391,65 @@ mod tests {
 		let bodiless = ClusterWorkResponse { status: TransitStatus::Ok, payload: None }.into_served_der();
 		assert!(matches!(bodiless, Err(TightBeamError::MissingResponse)));
 	}
+
+	fn work_frame() -> Frame {
+		Frame::v0(b"work-1", vec![0x02, 0x01, 0x2A])
+	}
+
+	/// The `Ok` work response whose payload is the encoding of
+	/// [`work_frame`].
+	fn ok_response() -> ClusterWorkResponse {
+		ClusterWorkResponse::ok(encode(&work_frame()).expect("the fixture frame encodes"))
+	}
+
+	// The status and the payload of a work response are the ones its
+	// constructor names, from owned bytes or a byte slice.
+	crate::tb_cases! {
+		fn a_work_response_carries((response, status, payload): (ClusterWorkResponse, TransitStatus, Option<Vec<u8>>)) {
+			assert_eq!((response.status, response.payload), (status, payload));
+		}
+		cases {
+			ok_of_owned_bytes => (ClusterWorkResponse::ok(b"test".to_vec()), TransitStatus::Ok, Some(b"test".to_vec())),
+			ok_of_a_byte_slice => (ClusterWorkResponse::ok(b"test"), TransitStatus::Ok, Some(b"test".to_vec())),
+			err => (ClusterWorkResponse::err(TransitStatus::PermissionDenied), TransitStatus::PermissionDenied, None),
+		}
+	}
+
+	// An `Ok` response yields the frame its payload encodes, and a refusal
+	// yields none.
+	crate::tb_cases! {
+		fn a_work_response_into_frame_yields_its_payload((response, frame): (ClusterWorkResponse, Option<Frame>))
+			-> TestResult
+		{
+			let yielded = response.into_frame()?;
+			assert_eq!(yielded, frame);
+			Ok(())
+		}
+		cases {
+			ok => (ok_response(), Some(work_frame())),
+			err => (ClusterWorkResponse::err(TransitStatus::Unavailable), None),
+		}
+	}
+
+	/// An `Ok` work response serves the frame its payload encodes.
+	#[test]
+	fn work_response_served_yields_frame() -> TestResult {
+		let served = ok_response().served()?;
+		assert_eq!(served, work_frame());
+		Ok(())
+	}
+
+	/// A refusal serves as a work refusal that names its status.
+	#[test]
+	fn work_response_served_maps_refusal_to_work_refused() {
+		let served = ClusterWorkResponse::err(TransitStatus::Unavailable).served();
+		assert!(matches!(served, Err(TightBeamError::WorkRefused(TransitStatus::Unavailable))));
+	}
+
+	/// An `Ok` work response with no payload serves no frame.
+	#[test]
+	fn work_response_served_rejects_ok_without_payload() {
+		let response = ClusterWorkResponse { status: TransitStatus::Ok, payload: None };
+		assert!(matches!(response.served(), Err(TightBeamError::MissingResponse)));
+	}
 }

@@ -1079,30 +1079,19 @@ impl<P: CryptoProvider + Send + Sync + 'static> PersistentConnection for TokioLi
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
 
-	use core::time::Duration;
 	use std::sync::Arc;
-
-	#[cfg(feature = "transport-hpke")]
-	use std::sync::atomic::{AtomicBool, Ordering};
 
 	use super::*;
 	use crate::clock::{ManualClock, SystemClock};
 	use crate::crypto::x509::store::CertificateTrust;
-	use crate::policy::TransitStatus;
 	use crate::testing::fixtures::{TestLoopback, TestStore};
 	use crate::testing::*;
 	use crate::transport::error::TransportFailure;
 	use crate::transport::handshake::{HandshakeError, HandshakeProtocolKind};
 	use crate::transport::io::EncryptedMessageIO;
 	use crate::transport::state::{DialableEncryption, EncryptionConfig};
-	use crate::transport::{MessageCollector, MessageEmitter, TransportEncryptionConfig, TransportLimits};
+	use crate::transport::TransportEncryptionConfig;
 
-	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	use crate::crypto::aead::SessionKeys;
-	#[cfg(feature = "transport-hpke")]
-	use crate::crypto::key::Secp256k1KeyProvider;
-	#[cfg(feature = "transport-hpke")]
-	use crate::crypto::sign::SigningIdentity;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	use crate::crypto::x509::error::CertificateValidationError::{CertificateNotTrusted, Expired};
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
@@ -1111,10 +1100,12 @@ mod tests {
 	use crate::crypto::x509::store::TrustBuilder;
 	#[cfg(feature = "instrument")]
 	use crate::instrumentation::events;
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use crate::policy::TransitStatus;
 	#[cfg(feature = "instrument")]
 	use crate::testing::fixtures::TestTrace;
-	#[cfg(feature = "transport-hpke")]
-	use crate::transport::client::ClientBuilder;
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use crate::testing::TestKey;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	use crate::transport::handshake::tests::create_test_signed_data;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
@@ -1125,47 +1116,8 @@ mod tests {
 	use crate::transport::handshake::ValidatorChain;
 	#[cfg(feature = "instrument")]
 	use crate::transport::state::{SessionPhase, SessionState};
-
-	/// Serves one single-flight request. It applies `reply` to an accepted
-	/// frame and answers with the gate's status.
-	async fn respond_with<T, F>(transport: &mut T, reply: F) -> TransportResult<()>
-	where
-		T: MessageCollector + Send,
-		F: Fn(Frame) -> Option<Frame>,
-	{
-		let (request, status) = transport.collect_message().await?;
-		let frame = Arc::try_unwrap(request).unwrap_or_else(|shared| (*shared).clone());
-		let message = match status {
-			TransitStatus::Ok => reply(frame),
-			_ => None,
-		};
-
-		transport.send_response(status, message).await
-	}
-
-	/// A reply that records each frame it serves and answers with `answer`,
-	/// beside the receiver of the recorded frames.
-	fn recording(
-		answer: Option<Frame>,
-	) -> (
-		impl Fn(Frame) -> Option<Frame> + Send + 'static,
-		tokio::sync::mpsc::Receiver<Frame>,
-	) {
-		let (recorded, received) = tokio::sync::mpsc::channel(2);
-		let reply = move |frame: Frame| {
-			// The receiver lives for the whole test, so a refused send shows
-			// as the missing frame the assertion reads.
-			let _ = recorded.try_send(frame);
-			answer.clone()
-		};
-
-		(reply, received)
-	}
-
-	#[cfg(feature = "transport-hpke")]
-	use crate::policy::SessionContext;
-	#[cfg(feature = "transport-hpke")]
-	use crate::transport::policy::CollectorGateConfig;
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use crate::transport::MessageCollector;
 
 	mod cipher_install {
 		use core::future::Future;
@@ -1684,83 +1636,18 @@ mod tests {
 		}
 	}
 
-	/// A cleartext exchange carries the request to the server and its
-	/// response back.
-	#[tokio::test]
-	async fn a_cleartext_exchange_carries_the_request_and_its_response() -> TestResult {
-		let (listener, client_stream) = bind_and_connect().await;
-		let request = TestFrame::v0(None, None);
-		let expected_response = TestFrame::v0(None, None);
-		let (reply, mut received) = recording(Some(expected_response.to_owned()));
-		let server_handle = tokio::spawn(async move {
-			let (mut transport, _peer) = listener.accept().await?;
-			respond_with(&mut transport, reply).await
-		});
-
-		let mut transport = tcp_transport_from(client_stream);
-		let response = transport.emit(request.to_owned(), None).await?;
-		assert_eq!(received.recv().await, Some(request));
-		assert_eq!(response, Some(expected_response));
-		server_handle.await??;
-		Ok(())
-	}
-
-	struct EncryptedTestServer {
-		server: TestCmsServer,
-		config: TransportEncryptionConfig<DefaultCryptoProvider>,
-	}
-
 	/// An endpoint of a fresh test server that signs with its signing
 	/// identity and opens the CMS opening with its key-agreement identity.
-	fn encrypted_test_server() -> EncryptedTestServer {
+	fn encrypted_test_server() -> TransportEncryptionConfig<DefaultCryptoProvider> {
 		let server = TestCmsServer::generate("Test Server");
 		let config = TransportEncryptionConfig::new(server.signing_identity());
 		let config = config.with_key_agreement(server.key_agreement_identity());
-		let config = config.expect("the test server holds a key-agreement identity");
-		EncryptedTestServer { server, config }
-	}
-
-	/// A store that holds the authority of `server`'s two certificates.
-	fn trust_store_for(server: &TestCmsServer) -> Arc<dyn CertificateTrust> {
-		Arc::new(server.store())
+		config.expect("the test server holds a key-agreement identity")
 	}
 
 	#[cfg(feature = "transport-cms")]
 	fn empty_trust_store() -> Arc<dyn CertificateTrust> {
 		Arc::new(TestStore::empty().build())
-	}
-
-	async fn bind_encrypted(
-		config: TransportEncryptionConfig<DefaultCryptoProvider>,
-	) -> (TokioListener<DefaultCryptoProvider>, SocketAddr) {
-		let bind_addr = <TokioListener as Protocol>::default_bind_address().expect("the loopback address parses");
-		let bound = TokioListener::bind_with(bind_addr, config).await;
-
-		let (listener, socket_addr) = bound.expect("a loopback port binds");
-		(listener, *socket_addr)
-	}
-
-	fn spawn_accept_handle_request(
-		listener: TokioListener<DefaultCryptoProvider>,
-	) -> tokio::task::JoinHandle<TransportResult<()>> {
-		tokio::spawn(async move {
-			let (mut transport, _peer) = listener.accept().await?;
-			respond_with(&mut transport, |_| None).await
-		})
-	}
-
-	/// The task of a server of `config` that handles one request, beside a
-	/// raw stream that dialed it.
-	async fn dial_handling_server(
-		config: TransportEncryptionConfig<DefaultCryptoProvider>,
-	) -> (tokio::task::JoinHandle<TransportResult<()>>, TcpStream) {
-		let (listener, server_addr) = bind_encrypted(config).await;
-
-		let server = spawn_accept_handle_request(listener);
-		let dialed = TcpStream::connect(server_addr)
-			.await
-			.expect("the loopback server takes the dial");
-		(server, dialed)
 	}
 
 	async fn bind_and_connect() -> (TokioListener, TcpStream) {
@@ -1790,18 +1677,6 @@ mod tests {
 		let encryption = DialableEncryption::new(encryption).expect("the fixture names a peer authority or cleartext");
 		let endpoint = EndpointConfig::new(encryption, Arc::new(SystemClock));
 		TcpTransport::new(TokioStream::from(stream), endpoint)
-	}
-
-	/// A client that validates the server against `trust_store`.
-	fn trusting_client(stream: TcpStream, trust_store: Arc<dyn CertificateTrust>) -> TcpTransport<TokioStream> {
-		client_over(
-			stream,
-			EncryptionConfig { trust_store: Some(trust_store), ..EncryptionConfig::unconfigured() },
-		)
-	}
-
-	fn tcp_transport_from(stream: TcpStream) -> TcpTransport<TokioStream> {
-		TcpTransport::new(TokioStream::from(stream), EndpointConfig::cleartext())
 	}
 
 	/// A CMS client that holds a signing identity, and `trust_store` when the
@@ -2008,159 +1883,6 @@ mod tests {
 		ValidatorChain::new([refusing_validator()])
 	}
 
-	/// A mutual server reads the validity period of a client certificate on
-	/// the clock of its endpoint, so a clock past the end of the period
-	/// refuses a client that the host clock reads as current.
-	#[cfg(feature = "transport-hpke")]
-	#[tokio::test]
-	async fn a_mutual_server_reads_validity_on_the_clock_of_its_endpoint() -> TestResult {
-		let (stream, peer) = TestLoopback::tokio_pair().await;
-		let EncryptedTestServer { server, config } = encrypted_test_server();
-		let anchor = TestCertificate::insecure_fixed();
-		let anchored: Arc<dyn CertificateValidation> =
-			Arc::new(DirectTrustValidator::default().with_trust_chain([anchor])?);
-
-		let endpoint = EndpointConfig::try_from(config.with_client_validators([anchored]))?;
-		let endpoint = endpoint.with_clock(TestCertificate::clock_past_validity());
-		let mut accepted = TcpTransport::new(TokioStream::from(stream), endpoint);
-		let served = tokio::spawn(async move { respond_with(&mut accepted, |_| None).await });
-
-		let encryption = EncryptionConfig {
-			trust_store: Some(trust_store_for(&server)),
-			client_identity: Some(TestIdentity::insecure_fixed()),
-			..EncryptionConfig::unconfigured()
-		};
-
-		let mut client = client_over(peer, encryption);
-		// The verdict on the closing is the server's, so the outcome of the
-		// dial drops here. The close ends a server that admitted the client.
-		let _ = client.ensure_handshake_complete().await;
-		drop(client);
-
-		let served = served.await?;
-		assert!(matches!(
-			served,
-			Err(TransportError::HandshakeError(HandshakeError::CertificateValidationError(
-				Expired
-			)))
-		));
-		Ok(())
-	}
-
-	/// An HPKE client carries its server policy into the handshake, so a
-	/// policy that refuses the server's certificate refuses the server that
-	/// its store admits.
-	#[cfg(feature = "transport-hpke")]
-	#[tokio::test]
-	async fn an_hpke_client_runs_its_server_policy_at_the_reply() {
-		let EncryptedTestServer { server, config } = encrypted_test_server();
-		let (_server, client_stream) = dial_handling_server(config).await;
-		let encryption = EncryptionConfig {
-			trust_store: Some(trust_store_for(&server)),
-			server_policy: refusing_policy(),
-			..EncryptionConfig::unconfigured()
-		};
-
-		let mut transport = client_over(client_stream, encryption);
-		let dial = transport.ensure_handshake_complete().await;
-		assert!(matches!(
-			dial,
-			Err(TransportError::HandshakeError(HandshakeError::CertificateValidationError(
-				CertificateNotTrusted
-			)))
-		));
-	}
-
-	/// An HPKE client whose store holds the root alone admits a server whose
-	/// signing certificate an intermediate issued, because the endpoint's trust
-	/// validates the path the reply presents to that root (RFC 5280 § 6.1).
-	#[cfg(feature = "transport-hpke")]
-	#[tokio::test]
-	async fn an_hpke_client_of_the_root_alone_admits_an_intermediate() -> TestResult {
-		let TestCertificateChain { root, intermediate, leaf, leaf_key, .. } = TestCertificate::insecure_fixed_chain()?;
-		let identity = SigningIdentity::new(leaf.to_owned(), Arc::new(Secp256k1KeyProvider::from(leaf_key)))?;
-		let config = TransportEncryptionConfig::new(identity.with_chain([intermediate])?);
-		let (_server, client_stream) = dial_handling_server(config).await;
-
-		let mut transport = trusting_client(client_stream, Arc::new(TestStore::holding([root])));
-		transport.ensure_handshake_complete().await?;
-		assert_eq!(transport.session_state().peer_certificate(), Some(&leaf));
-		Ok(())
-	}
-
-	/// `ClientBuilder::with_server_policy` carries its policy into the dial,
-	/// so a policy that refuses the server's certificate refuses the server
-	/// that the builder's store admits, at the first exchange.
-	#[cfg(feature = "transport-hpke")]
-	#[tokio::test]
-	async fn a_client_builder_runs_its_server_policy_on_the_dial() -> TestResult {
-		let EncryptedTestServer { server, config } = encrypted_test_server();
-		let (listener, server_addr) = bind_encrypted(config).await;
-		let _server = spawn_accept_handle_request(listener);
-
-		let builder = ClientBuilder::<TokioListener>::builder().with_trust_store(trust_store_for(&server));
-		let mut client = builder.with_server_policy([refusing_validator()]).connect(server_addr).await?;
-
-		let exchange = client.emit(TestFrame::v0(None, None), None).await;
-		assert!(matches!(
-			exchange,
-			Err(TransportError::HandshakeError(HandshakeError::CertificateValidationError(
-				CertificateNotTrusted
-			)))
-		));
-		Ok(())
-	}
-
-	/// A CMS exchange carries the request to the server and its response
-	/// back.
-	#[cfg(feature = "transport-cms")]
-	#[tokio::test]
-	async fn a_cms_exchange_carries_the_request_and_its_response() -> TestResult {
-		let EncryptedTestServer { server, config } = encrypted_test_server();
-		let (listener, server_addr) = bind_encrypted(config).await;
-		let request = TestFrame::v0(None, None);
-		let expected_response = TestFrame::v0(None, None);
-		let (reply, mut received) = recording(Some(expected_response.to_owned()));
-		let server_handle = tokio::spawn(async move {
-			let (transport, _peer) = listener.accept().await?;
-			let mut transport = transport.with_handshake_protocol(HandshakeProtocolKind::Cms);
-			respond_with(&mut transport, reply).await
-		});
-
-		let client_stream = TcpStream::connect(server_addr).await?;
-		let encryption = EncryptionConfig {
-			trust_store: Some(trust_store_for(&server)),
-			cms_server: Some(server.trust()),
-			client_identity: Some(TestIdentity::of(&TestKey::fixed(0x02))),
-			..EncryptionConfig::unconfigured()
-		};
-
-		let transport = client_over(client_stream, encryption);
-		let mut transport = transport.with_handshake_protocol(HandshakeProtocolKind::Cms);
-		let response = transport.emit(request.to_owned(), None).await?;
-		assert_eq!(received.recv().await, Some(request));
-		assert_eq!(response, Some(expected_response));
-		server_handle.await??;
-		Ok(())
-	}
-
-	/// The handshake read deadline ends the handshake of a client that sends
-	/// nothing. The runtime clock is paused, so the deadline passes on the
-	/// runtime's timer and the test waits on no wall clock.
-	#[tokio::test(start_paused = true)]
-	async fn the_handshake_read_deadline_ends_a_silent_client() -> TestResult {
-		let EncryptedTestServer { config, .. } = encrypted_test_server();
-		let limits = TransportLimits { handshake_timeout: Duration::from_millis(500), ..*config.limits };
-		let (server_handle, _silent_client) = dial_handling_server(config.with_limits(limits)?).await;
-
-		let joined = tokio::time::timeout(Duration::from_secs(5), server_handle).await;
-		assert!(matches!(
-			joined,
-			Ok(Ok(Err(TransportError::OperationFailed(TransportFailure::DeadlineExceeded))))
-		));
-		Ok(())
-	}
-
 	/// A whole frame on the wire: a NULL under the cleartext tag.
 	const WAITING_FRAME: &[u8] = &[0xa0, 0x02, 0x05, 0x00];
 
@@ -2170,7 +1892,7 @@ mod tests {
 	async fn handshaking_server(clock: &Arc<ManualClock>) -> (TcpTransport<TokioStream>, TcpStream) {
 		let (stream, peer) = TestLoopback::tokio_pair().await;
 
-		let EncryptedTestServer { config, .. } = encrypted_test_server();
+		let config = encrypted_test_server();
 		let endpoint = EndpointConfig::try_from(config).expect("a server identity answers the dialer rule");
 		let endpoint = endpoint.with_clock(Arc::clone(clock) as Arc<dyn Clock>);
 		let mut transport = TcpTransport::new(TokioStream::from(stream), endpoint);
@@ -2265,7 +1987,7 @@ mod tests {
 		let clock = Arc::new(ManualClock::default());
 		let (transport, mut raw_peer) = handshaking_server(&clock).await;
 		let trace = TestTrace::with_payloads();
-		let (phase, expected) = SessionPhase::peered(SessionKeys::insecure_server());
+		let (phase, expected) = SessionPhase::peered(TestKey::insecure_server_keys());
 		let mut transport = transport.with_trace(trace.share());
 		transport.state = SessionState::at(EncryptionConfig::unconfigured(), phase);
 
@@ -2334,8 +2056,9 @@ mod tests {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	#[tokio::test]
 	async fn a_spent_server_collects_no_request() -> TestResult {
-		let record = SessionKeys::insecure_client().send().encrypt_next(request_der())?;
-		let collected = collected_under(SessionKeys::insecure_server().with_envelope_ceiling(usize::MAX), record).await;
+		let record = TestKey::insecure_client_keys().send().encrypt_next(request_der())?;
+		let collected =
+			collected_under(TestKey::insecure_server_keys().with_envelope_ceiling(usize::MAX), record).await;
 		assert!(matches!(
 			collected,
 			Err(TransportError::OperationFailed(TransportFailure::RekeyRequired))
@@ -2352,13 +2075,13 @@ mod tests {
 	))]
 	#[tokio::test]
 	async fn a_receive_overrun_fails_apart_from_a_spent_cipher() -> TestResult {
-		let client = SessionKeys::insecure_client();
+		let client = TestKey::insecure_client_keys();
 		let limit = crate::constants::DEFAULT_REKEY_RECORD_LIMIT;
 		let past_the_bound = client.send().seal_at(request_der(), limit)?;
 		let in_sequence = client.send().encrypt_next(request_der())?;
 
-		let overrun = collected_under(SessionKeys::insecure_server(), past_the_bound).await;
-		let unbounded = SessionKeys::insecure_server().with_envelope_ceiling(usize::MAX);
+		let overrun = collected_under(TestKey::insecure_server_keys(), past_the_bound).await;
+		let unbounded = TestKey::insecure_server_keys().with_envelope_ceiling(usize::MAX);
 		let refused = collected_under(unbounded, in_sequence).await;
 
 		let failures = (failure_of(&overrun), failure_of(&refused));
@@ -2388,148 +2111,5 @@ mod tests {
 			Err(TransportError::OperationFailed(TransportFailure::DeadlineExceeded))
 		));
 		assert_eq!(TestTrace::records(&trace, events::SESSION_HANDSHAKE_EXPIRED).len(), 1);
-	}
-
-	/// The server refuses a handshake-phase frame by its declared length when
-	/// that length exceeds the 16 KiB handshake cap, before it reads the body.
-	/// The runtime clock is paused and the join budget is below the handshake
-	/// deadline, so a server that waited for the body would miss the budget.
-	#[tokio::test(start_paused = true)]
-	async fn a_handshake_frame_over_the_cap_is_refused_before_its_body() -> TestResult {
-		let EncryptedTestServer { config, .. } = encrypted_test_server();
-		let limits = TransportLimits { handshake_timeout: Duration::from_secs(5), ..*config.limits };
-		let (server_handle, mut client_stream) = dial_handling_server(config.with_limits(limits)?).await;
-		let oversize_header = [0x30u8, 0x83, 0x01, 0x00, 0x00];
-		client_stream.write_all(&oversize_header).await?;
-
-		let joined = tokio::time::timeout(Duration::from_secs(4), server_handle).await;
-		assert!(matches!(
-			joined,
-			Ok(Ok(Err(TransportError::OperationFailed(TransportFailure::SizeExceeded))))
-		));
-		Ok(())
-	}
-
-	/// A gate that answers its first request as busy and every later one as
-	/// admitted.
-	///
-	/// Each house gate decides its status from the frame and the session, so
-	/// a test that needs a status that changes between two equal requests
-	/// holds this double.
-	#[cfg(feature = "transport-hpke")]
-	struct BusyFirstGate {
-		first: AtomicBool,
-	}
-
-	#[cfg(feature = "transport-hpke")]
-	impl BusyFirstGate {
-		fn new() -> Self {
-			Self { first: AtomicBool::new(true) }
-		}
-	}
-
-	#[cfg(feature = "transport-hpke")]
-	impl GatePolicy for BusyFirstGate {
-		fn evaluate(&self, _msg: Option<&Frame>, _session: &SessionContext) -> TransitStatus {
-			if self.first.swap(false, Ordering::SeqCst) {
-				TransitStatus::ResourceExhausted
-			} else {
-				TransitStatus::Ok
-			}
-		}
-	}
-
-	/// An encrypted server's collector gate refuses the first request as
-	/// exhausted, so that request reaches no handler, and the retry passes
-	/// the gate.
-	#[cfg(feature = "transport-hpke")]
-	#[tokio::test]
-	async fn a_gate_that_refuses_the_first_request_admits_the_retry() -> TestResult {
-		let EncryptedTestServer { server, config } = encrypted_test_server();
-		let (listener, server_addr) = bind_encrypted(config).await;
-		let request = TestFrame::v0(None, None);
-		let (echo, mut received) = recording(Some(request.to_owned()));
-		let server_handle = tokio::spawn(async move {
-			let (transport, _peer) = listener.accept().await?;
-			let mut transport = transport.with_collector_gate(BusyFirstGate::new());
-			respond_with(&mut transport, &echo).await?;
-			respond_with(&mut transport, &echo).await
-		});
-
-		let client_stream = TcpStream::connect(server_addr).await?;
-		let mut transport = trusting_client(client_stream, trust_store_for(&server));
-		let first_emit = transport.emit(request.to_owned(), None).await;
-
-		transport.emit(request.to_owned(), None).await?;
-		server_handle.await??;
-
-		assert!(matches!(
-			first_emit,
-			Err(TransportError::OperationFailed(TransportFailure::ResourceExhausted))
-		));
-		assert_eq!((received.recv().await, received.recv().await), (Some(request), None));
-		Ok(())
-	}
-
-	/// The task of a server of `config` that records the frame of the one
-	/// request it serves and answers it with no frame, beside the receiver of
-	/// the recorded frames and a dial to that server.
-	#[cfg(feature = "transport-hpke")]
-	async fn dial_recording_server(
-		config: TransportEncryptionConfig<DefaultCryptoProvider>,
-	) -> (
-		tokio::task::JoinHandle<TransportResult<()>>,
-		tokio::sync::mpsc::Receiver<Frame>,
-		TcpStream,
-	) {
-		let (listener, server_addr) = bind_encrypted(config).await;
-		let (reply, received) = recording(None);
-		let server_handle = tokio::spawn(async move {
-			let (mut transport, _peer) = listener.accept().await?;
-			respond_with(&mut transport, reply).await
-		});
-
-		let dialed = TcpStream::connect(server_addr)
-			.await
-			.expect("the loopback server takes the dial");
-		(server_handle, received, dialed)
-	}
-
-	/// The gossip membership proof reads the peer certificate before the
-	/// gateway discloses any request (CWE-668), so the deferred single-flight
-	/// handshake must run on its own and populate the peer certificate.
-	#[cfg(feature = "transport-hpke")]
-	#[tokio::test]
-	async fn a_lone_handshake_populates_the_peer_certificate() -> TestResult {
-		let EncryptedTestServer { server, config } = encrypted_test_server();
-		let (_server_handle, _received, client_stream) = dial_recording_server(config).await;
-		let mut transport = trusting_client(client_stream, trust_store_for(&server));
-		let before = transport.session_state().peer_certificate().is_none();
-
-		transport.ensure_handshake_complete().await?;
-
-		assert!(before);
-		assert_eq!(transport.session_state().peer_certificate(), Some(&server.signing));
-		Ok(())
-	}
-
-	/// A lone handshake sends no application frame and a repeat of it does
-	/// nothing, so the one frame the server records is the request of the
-	/// later exchange.
-	#[cfg(feature = "transport-hpke")]
-	#[tokio::test]
-	async fn a_lone_handshake_sends_no_application_frame() -> TestResult {
-		let EncryptedTestServer { server, config } = encrypted_test_server();
-		let (server_handle, mut received, client_stream) = dial_recording_server(config).await;
-		let mut transport = trusting_client(client_stream, trust_store_for(&server));
-		let request = TestFrame::v0(None, None);
-
-		transport.ensure_handshake_complete().await?;
-		transport.ensure_handshake_complete().await?;
-		transport.emit(request.to_owned(), None).await?;
-		server_handle.await??;
-
-		assert_eq!((received.recv().await, received.recv().await), (Some(request), None));
-		Ok(())
 	}
 }

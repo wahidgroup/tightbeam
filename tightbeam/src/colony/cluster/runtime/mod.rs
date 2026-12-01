@@ -243,24 +243,22 @@ where
 	}
 }
 
-impl<P, E> Cluster for ClusterGateway<P, E>
-where
-	P: GatewayColonyProtocol,
-	E: GatewayAcceptProtocol + Protocol<CryptoProvider = P::CryptoProvider>,
-{
-	type Protocol = P;
-	type Address = P::Address;
-
-	async fn start(trace: Arc<TraceCollector>, config: ClusterConfig) -> Result<Self, TightBeamError> {
-		// The freshness window MUST stay within journal retention (CWE-294).
-		// The clamp runs before `Arc` wraps the config, which fixes the window
-		// for its lifetime.
+impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
+	/// The request context of a gateway under `config`, which records on
+	/// `trace` and files each record that no credential backs on the
+	/// connection trace of `trace`.
+	///
+	/// [`Cluster::start`] builds the context of its gateway here.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`ColonyConfig::new`] -- the ingress is no bare servlet type of the namespace.
+	pub(crate) fn new(config: ClusterConfig, trace: Arc<TraceCollector>) -> Result<Self, ClusterError> {
+		// The freshness window clamps to journal retention before `Arc` wraps
+		// the config, which fixes the window for its lifetime.
 		let config = {
 			let mut config = config;
-			let retention = config.gossip.journal.retention();
-			if config.gossip.seen_ttl > retention {
-				config.gossip.seen_ttl = retention;
-			}
+			config.gossip.clamp_to_retention();
 
 			// The certificate and the namespace stay writable until here,
 			// so membership binds to the pair this gateway serves.
@@ -268,21 +266,10 @@ where
 			config
 		};
 
-		// The gossip section stays writable until here as well, so the start
+		// The gossip section stays writable until here as well, so the context
 		// mints the ingress key once, under the namespace of this gateway, and
 		// refuses an ingress that the namespace does not route.
 		let config = ColonyConfig::<P>::new(config)?;
-
-		// The `colony` feature enables `x509`, so the gateway always serves
-		// TLS.
-		let bind_addr = match config.bind_address()? {
-			Some(bind_addr) => bind_addr,
-			None => P::default_bind_address().map_err(TightBeamError::transport)?,
-		};
-
-		let (listener, addr) = P::bind_with(bind_addr, config.tls.accept_encryption())
-			.await
-			.map_err(TightBeamError::transport)?;
 
 		let control_window = config.control_freshness_window;
 		let registry = Arc::new(HiveRegistry::new(config.heartbeat.timeout, Arc::clone(&config.clock)));
@@ -294,24 +281,48 @@ where
 		let hive_plane = HivePlane::new(pools.hive, Arc::clone(&trace));
 		let peer_plane = hive_plane.peers(pools.peer, config.clone());
 
-		let replay_guard_for_server = GatewayReplayGuard::new(control_window, Arc::clone(&config.clock));
-		let tasks = TaskGroup::default();
-
+		let replay_guard = GatewayReplayGuard::new(control_window, Arc::clone(&config.clock));
 		// Records that no credential backs stay off the audit trace (CWE-778).
 		let connections = Arc::new(trace.connections());
-		let ctx = GatewayRuntimeCtx {
-			registry: Arc::clone(&registry),
-			servlet_registry: Arc::clone(&servlet_registry),
+
+		Ok(Self {
+			registry,
+			servlet_registry,
 			admission: Arc::new(Mutex::new(())),
-			config: config.clone(),
-			hive_plane: hive_plane.clone(),
+			config,
+			hive_plane,
 			peer_plane,
-			trace: Arc::clone(&trace),
-			connections: Arc::clone(&connections),
-			replay_guard: replay_guard_for_server,
-			tasks: tasks.clone(),
+			trace,
+			connections,
+			replay_guard,
+			tasks: TaskGroup::default(),
 			ledgers: Arc::default(),
+		})
+	}
+}
+
+impl<P, E> Cluster for ClusterGateway<P, E>
+where
+	P: GatewayColonyProtocol,
+	E: GatewayAcceptProtocol + Protocol<CryptoProvider = P::CryptoProvider>,
+{
+	type Protocol = P;
+	type Address = P::Address;
+
+	async fn start(trace: Arc<TraceCollector>, config: ClusterConfig) -> Result<Self, TightBeamError> {
+		let ctx = GatewayRuntimeCtx::<P>::new(config, Arc::clone(&trace))?;
+		let (config, tasks) = (ctx.config.clone(), ctx.tasks.clone());
+
+		// The `colony` feature enables `x509`, so the gateway always serves
+		// TLS.
+		let bind_addr = match config.bind_address()? {
+			Some(bind_addr) => bind_addr,
+			None => P::default_bind_address().map_err(TightBeamError::transport)?,
 		};
+
+		let (listener, addr) = P::bind_with(bind_addr, config.tls.accept_encryption())
+			.await
+			.map_err(TightBeamError::transport)?;
 
 		// Bind every configured accept plane before any accept loop spawns.
 		// An edge parse or bind failure then returns `Err` before the colony
@@ -353,17 +364,17 @@ where
 		tasks.adopt(ctx.clone().spawn_advertise(gateway_addr));
 
 		Ok(Self {
-			registry,
-			servlet_registry,
+			registry: Arc::clone(&ctx.registry),
+			servlet_registry: Arc::clone(&ctx.servlet_registry),
 			config,
-			hive_plane,
+			hive_plane: ctx.hive_plane.clone(),
 			server_handle: Some(server_handle),
 			edge_handle,
 			tasks,
 			addr,
 			edge_addr,
 			trace,
-			connections,
+			connections: Arc::clone(&ctx.connections),
 		})
 	}
 
@@ -768,22 +779,7 @@ impl<P: GatewayColonyProtocol> GatewayRuntimeCtx<P> {
 mod tests {
 	use super::*;
 	use crate::colony::cluster::ClusterTlsConfig;
-	use crate::crypto::profiles::DefaultCryptoProvider;
-	use crate::crypto::x509::KeyPurposes;
-	use crate::testing::fixtures::TestIdentity;
 	use crate::testing::TestResult;
-
-	/// The accept planes hold the gateway's identity to the purposes its TLS
-	/// config names, so the transport and the colony read one purpose set.
-	#[test]
-	fn the_accept_planes_take_the_configured_key_purposes() -> TestResult {
-		let configured = KeyPurposes { server: KeyPurposes::HOUSE.client, ..KeyPurposes::HOUSE };
-		let tls = ClusterTlsConfig::from_identity(TestIdentity::insecure_fixed(), configured)?;
-
-		let accept = tls.accept_encryption::<DefaultCryptoProvider>();
-		assert_eq!(accept.key_purposes, configured);
-		Ok(())
-	}
 
 	/// The cluster error of a gateway start that `started` refused.
 	fn cluster_error<T>(started: Result<T, TightBeamError>) -> ClusterError {
@@ -870,9 +866,9 @@ mod tests {
 		assert_eq!(audited.counts(CLUSTER_GATE_BLOCKED), (0, 1));
 	}
 
-	/// The request context ages the tombstone of a withdrawn advertisement on
-	/// the control freshness window of its gateway, as the start does, so a
-	/// replay of the older advertisement stays refused for that window
+	/// The request context that the start builds ages the tombstone of a
+	/// withdrawn advertisement on the control freshness window of its gateway,
+	/// so a replay of the older advertisement stays refused for that window
 	/// (CWE-294). The advertisement is a minute old, past the default window.
 	#[test]
 	fn a_withdrawal_tombstone_lasts_the_control_freshness_window() -> TestResult {
