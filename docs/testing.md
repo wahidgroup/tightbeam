@@ -728,7 +728,7 @@ The `proofs` target of the Makefile names the features the harnesses build with,
 - An equivalence must hold.
 - A control removes a protection, and it must give an attack. This proves that the claim can fail. A Tamarin control is a `#ifdef` flag, and a ProVerif control is a library that the run loads. The header of each model names its controls.
 
-The runs fall into one group for each model and mode. `tightbeam/tests/tamarin/prove.sh list` prints the groups, `prove.sh list <group>` prints the runs of one group, and `prove.sh run '<run>'` runs one run. No run reads the result of another, so `prove.sh group <group>` runs two at a time. A sound run of a mode with many lemmas splits into shards, and each shard proves its share of the lemmas.
+The runs fall into one group for each model and mode. `tightbeam/tests/tamarin/prove.sh list` prints the groups, `prove.sh list <group>` prints the runs of one group, and `prove.sh run '<run>'` runs one run. No run reads the result of another, so `prove.sh group <group>` runs two at a time. A group has a deadline `LIMIT_SECONDS` after it starts, and a run past it fails as out of time. A sound run of a mode with many lemmas splits into shards, and each shard proves its share of the lemmas.
 
 `tightbeam/tests/tamarin/prove.sh trace <model> --prove=<lemma>` prints the attack on a lemma.
 

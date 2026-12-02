@@ -19,7 +19,9 @@ set -euo pipefail
 # each control must give its attack. No run reads the result of another, so
 # a group runs PARALLEL of its runs at a time.
 #
-# LIMIT_SECONDS bounds one run of a prover, 1800 by default. PARALLEL is 2 by
+# LIMIT_SECONDS bounds one group, or one run alone, 1800 by default. Each
+# prover takes the time left before that deadline, and a run past it fails as
+# out of time, so each run of a group reports its result. PARALLEL is 2 by
 # default, which fits the 4 cores and 16 GB of a GitHub runner.
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -27,7 +29,9 @@ IMAGE=tightbeam-tamarin:1.12.0
 PROVERIF_IMAGE=tightbeam-proverif:2.05
 LIMIT_SECONDS="${LIMIT_SECONDS:-1800}"
 PARALLEL="${PARALLEL:-2}"
-FAILED=0
+
+# A run of a group inherits the deadline of the group.
+PROVE_DEADLINE="${PROVE_DEADLINE:-$((EPOCHSECONDS + LIMIT_SECONDS))}"
 
 # Each set drops the HPKE rules that its controls do not need, and the header
 # of hpke.spthy names each flag.
@@ -120,19 +124,32 @@ image() {
 	fi
 }
 
+# Runs a prover in the image `$1`, with no network and a read-only model
+# folder, for the time left before the deadline. A run past the deadline exits
+# 124, as the command timeout does.
+contain() {
+	local image="$1"
+	shift
+	local left=$((PROVE_DEADLINE - EPOCHSECONDS))
+	if [ "$left" -le 0 ]; then
+		return 124
+	fi
+
+	docker run --rm --network none --memory=7g --cpus=2 -e LC_ALL=C.UTF-8 -v "$HERE:/work:ro" -w /work "$image" \
+		timeout "$left" "$@" 2>&1
+}
+
 # One thread of the runtime needs less memory than one for each core, so two
 # runs share a runner. The derivation check has a time limit of its own,
 # which load can trip.
 tamarin() {
 	image tamarin "$IMAGE"
-	docker run --rm --network none --memory=7g --cpus=2 -e LC_ALL=C.UTF-8 -v "$HERE:/work:ro" -w /work "$IMAGE" \
-		timeout "$LIMIT_SECONDS" tamarin-prover +RTS -N1 -RTS --quit-on-warning --derivcheck-timeout=0 "$@" 2>&1
+	contain "$IMAGE" tamarin-prover +RTS -N1 -RTS --quit-on-warning --derivcheck-timeout=0 "$@"
 }
 
 proverif() {
 	image proverif "$PROVERIF_IMAGE"
-	docker run --rm --network none --memory=7g --cpus=2 -v "$HERE:/work:ro" -w /work "$PROVERIF_IMAGE" \
-		timeout "$LIMIT_SECONDS" proverif "$@" 2>&1
+	contain "$PROVERIF_IMAGE" proverif "$@"
 }
 
 prove() {
@@ -148,10 +165,21 @@ summary() {
 	sed -n '/summary of summaries:/,$p'
 }
 
-# Prints the exit code and the end of the output of a run of Tamarin that
-# gave no result, so the log of a failed job shows the cause.
+# Prints the cause and the end of the output of a run of a prover that gave no
+# result, so the log of a failed job shows the cause. The command timeout
+# exits 124.
 ending() {
-	printf '        exit code %s, and the output ends:\n' "$1"
+	local cause="exit code $1"
+	if [ "$1" -eq 124 ]; then
+		cause='out of time'
+	fi
+
+	if [ -z "$2" ]; then
+		printf '        %s, with no output\n' "$cause"
+		return
+	fi
+
+	printf '        %s, and the output ends:\n' "$cause"
 	printf '%s\n' "$2" | tail -n 20 | sed 's/^/        /'
 }
 
@@ -174,8 +202,12 @@ sound() {
 	local count="${shard#*/}"
 
 	# A run that proves nothing lists every lemma of the mode.
+	local listing
+	local listed=0
+	listing="$(tamarin "$model" "$@")" || listed=$?
+
 	local lemmas
-	lemmas="$(tamarin "$model" "$@" | summary | sed -nE 's/^ *([A-Za-z0-9_]+) \((all-traces|exists-trace)\).*/\1/p')"
+	lemmas="$(printf '%s\n' "$listing" | summary | sed -nE 's/^ *([A-Za-z0-9_]+) \((all-traces|exists-trace)\).*/\1/p')"
 
 	local position=0
 	local proved=0
@@ -215,8 +247,12 @@ sound() {
 		name="$model $shard"
 	fi
 
-	[ "$verdict" = ok ] || FAILED=$((FAILED + 1))
 	printf '%-7s %5ss  sound %s%s, %s of %s lemmas\n' "$verdict" "$((SECONDS - started))" "$name" "${*:+ $*}" "$proved" "$total"
+	if [ -z "$lemmas" ]; then
+		ending "$listed" "$listing"
+	fi
+
+	[ "$verdict" = ok ]
 }
 
 # Runs one control, and holds its lemma to the result that shows the attack.
@@ -245,11 +281,12 @@ control() {
 		verdict=ok
 	fi
 
-	[ "$verdict" = ok ] || FAILED=$((FAILED + 1))
-	printf '%-7s %5ss  %s %s: %s\n' "$verdict" "$((SECONDS - started))" "$model" "$*" "${line:-no result}"
+	printf '%-7s %5ss  %s %s: %s\n' "$verdict" "$((SECONDS - started))" "$model" "$*" "${line:-$lemma: no result}"
 	if [ -z "$line" ]; then
 		ending "$status" "$output"
 	fi
+
+	[ "$verdict" = ok ]
 }
 
 # Runs ProVerif on a model with one library, and holds its result. `true`
@@ -288,11 +325,12 @@ equivalence() {
 	local line
 	line="$(grep '^RESULT ' <<< "$output" | tail -n 1 || true)"
 
-	[ "$verdict" = ok ] || FAILED=$((FAILED + 1))
 	printf '%-7s %5ss  %s -lib %s: %s\n' "$verdict" "$((SECONDS - started))" "$model" "$library" "${line:-no result}"
 	if [ -z "$line" ]; then
 		ending "$status" "$output"
 	fi
+
+	[ "$verdict" = ok ]
 }
 
 # Runs one run. Its words carry no quote and no glob, so a split at each space
@@ -315,10 +353,11 @@ members() {
 }
 
 # Runs each run of the group `$1` in a process of its own, PARALLEL at a time,
-# and fails when one of them fails.
+# and fails when one of them fails. The deadline of the group starts here.
 group() {
 	local started=$SECONDS
 	local status=0
+	export PROVE_DEADLINE=$((EPOCHSECONDS + LIMIT_SECONDS))
 	members "$1" | xargs -d '\n' -P "$PARALLEL" -I{} "$0" run {} || status=$?
 
 	printf '%s: %ss\n' "$1" "$((SECONDS - started))"
@@ -354,9 +393,12 @@ if [ "${1:-}" = run ]; then
 	for name in "${GROUP_NAMES[@]}"; do
 		while IFS= read -r entry; do
 			if [ "$entry" = "${2:-}" ]; then
-				perform "$entry"
-				[ "$FAILED" -eq 0 ]
-				exit
+				# A run prints its report in one piece, so the reports of the
+				# runs of a group do not interleave.
+				status=0
+				report="$(perform "$entry")" || status=$?
+				printf '%s\n' "$report"
+				exit "$status"
 			fi
 		done < <(members "$name")
 	done
