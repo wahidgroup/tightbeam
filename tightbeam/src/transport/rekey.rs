@@ -1465,6 +1465,25 @@ mod tests {
 		Ok(())
 	}
 
+	/// A handshake receipt and an epoch receipt share one signing domain, so
+	/// the pin alone refuses a handshake receipt, which pins the chain root,
+	/// in place of an epoch receipt.
+	#[tokio::test]
+	async fn a_handshake_receipt_in_place_of_an_epoch_receipt_fails_the_pin() -> TestResult {
+		let Parties { mut client, mut server, server_identity, .. } = rekey_parties();
+		let request = client.start_renewal()?;
+		let response = issued(&mut server, &request).await;
+
+		let signer = &server_identity.signing;
+		let issue = SessionReceipt::issue(sample_chain_root(), SAMPLE_BUDGETS, SAMPLE_CREDIT_UNIT, None, signer);
+		let (_, handshake_receipt) = issue.await?;
+		let swapped = MuxRekeyResponsePackage { epoch_receipt: Some(Box::new(handshake_receipt)), ..response };
+
+		let refused = client.process_response(swapped).await;
+		assert!(matches!(refused, Err(HandshakeError::ReceiptMismatch)));
+		Ok(())
+	}
+
 	/// An ack with no countersignature is refused.
 	#[tokio::test]
 	async fn missing_countersignature_fails_closed() {

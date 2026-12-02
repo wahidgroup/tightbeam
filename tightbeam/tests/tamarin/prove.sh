@@ -1,61 +1,202 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs Tamarin on the protocol models, in a container with no network and a
-# read-only model folder.
+# Runs Tamarin and ProVerif on the protocol models, in a container with no
+# network and a read-only model folder.
 #
-#   prove.sh all                       runs every sound proof and every control
+#   prove.sh all                       runs each run of RUNS in turn
+#   prove.sh list                      prints each run of RUNS, one per line
+#   prove.sh run '<run>'               runs one run of RUNS
 #   prove.sh trace <model> [flags]     prints the full output, with any attack
 #   prove.sh <model.spthy> [flags]     proves one model, and prints its summary
 #
-# Tamarin exits 0 on a falsified lemma, so `all` reads each summary. A sound
-# model must verify every lemma, and each control must give its attack.
+# Tamarin exits 0 on a falsified lemma, and ProVerif exits 0 on an
+# equivalence it cannot prove, so each run reads the output. A sound run must
+# verify every lemma of a model in one mode, an equivalence must hold, and
+# each control must give its attack. No run reads the result of another, so
+# the runs of `list` can run in parallel.
 #
-# LIMIT_SECONDS bounds one run of Tamarin, 600 by default.
+# LIMIT_SECONDS bounds one run of a prover, 1800 by default.
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 IMAGE=tightbeam-tamarin:1.12.0
-LIMIT_SECONDS="${LIMIT_SECONDS:-600}"
+PROVERIF_IMAGE=tightbeam-proverif:2.05
+LIMIT_SECONDS="${LIMIT_SECONDS:-1800}"
 FAILED=0
 
-if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
-	docker build -t "$IMAGE" "$HERE"
-fi
+# Each set drops the HPKE rules that its controls do not need, and the header
+# of hpke.spthy names each flag.
+HANDSHAKE='--defines=NO_SETTLEMENT --defines=NO_LEAK'
+SETTLEMENT='--defines=NO_ANONYMOUS --defines=NO_IDENTIFIED --defines=NO_LEAK'
+LEAK='--defines=NO_SETTLEMENT --defines=NO_IDENTIFIED --defines=NO_COMPROMISE'
+REPLY='--defines=NO_SETTLEMENT --defines=NO_ANONYMOUS --defines=NO_IDENTIFIED --defines=NO_COMPROMISE'
+SERVED='--defines=NO_SETTLEMENT --defines=NO_ANONYMOUS --defines=NO_COMPROMISE'
+
+# Each run is a sound run, an equivalence, or a control, and its words carry
+# no quote and no glob. A shard `k/n` of a sound run proves the lemmas k,
+# k + n, k + 2n, and so on, so the n shards of one mode prove each lemma once.
+# An equivalence names its library and its result: `true`, or `attack` for a
+# control. A control names its lemma and the result that shows the attack:
+# `attack` for a falsified lemma, and `verified` for an exists-trace lemma.
+RUNS=(
+	"sound hpke.spthy 1/2"
+	"sound hpke.spthy 2/2"
+	"sound hpke.spthy 1/4 --defines=PREVIEW_PQC"
+	"sound hpke.spthy 2/4 --defines=PREVIEW_PQC"
+	"sound hpke.spthy 3/4 --defines=PREVIEW_PQC"
+	"sound hpke.spthy 4/4 --defines=PREVIEW_PQC"
+	"sound cms.spthy 1/2"
+	"sound cms.spthy 2/2"
+	"sound rekey.spthy"
+	"equivalence identity.pv identity-sealed.pvl true"
+
+	"control hpke.spthy client_authenticates_server attack --defines=UNBOUND_SIGNATURE $REPLY"
+	"control hpke.spthy forward_secrecy_client attack --defines=STATIC_SERVER_KEY $HANDSHAKE"
+	"control hpke.spthy forward_secrecy_client attack --defines=STATIC_SERVER_KEY $LEAK"
+	"control hpke.spthy server_authenticates_client attack --defines=UNBOUND_FINISHED $HANDSHAKE"
+	"control hpke.spthy client_agrees_on_negotiation attack --defines=UNBOUND_OFFER $HANDSHAKE"
+	"control hpke.spthy client_agrees_on_negotiation attack --defines=UNBOUND_TRANSPORT $HANDSHAKE"
+	"control hpke.spthy client_agrees_on_negotiation attack --defines=UNBOUND_TERMS $HANDSHAKE"
+	"control hpke.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY $HANDSHAKE"
+	"control hpke.spthy closing_stays_secret attack --defines=STATIC_SERVER_KEY $HANDSHAKE"
+	"control hpke.spthy forward_secrecy_server attack --defines=STATIC_SERVER_KEY $HANDSHAKE"
+	"control hpke.spthy client_agrees_on_receipt attack --defines=UNPINNED_RECEIPT $SETTLEMENT --defines=NO_VERIFIER"
+	"control hpke.spthy attack_on_settles_once verified --defines=REPLAYED_REPLY $SETTLEMENT --defines=NO_VERIFIER"
+	"control hpke.spthy receipt_proves_agreement attack --defines=UNBOUND_ANSWER $SETTLEMENT"
+	"control hpke.spthy answer_stays_secret attack --defines=UNSEALED_ACK $SETTLEMENT --defines=NO_VERIFIER"
+	"control hpke.spthy hybrid_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY $LEAK"
+	"control hpke.spthy hybrid_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=PQ_ONLY $LEAK"
+	"control hpke.spthy hybrid_server_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY $SERVED"
+	"control hpke.spthy hybrid_closing_needs_both_breaks attack --defines=PREVIEW_PQC --defines=PQ_ONLY $SERVED"
+	"control hpke.spthy hybrid_answer_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY --defines=NO_ANONYMOUS --defines=NO_IDENTIFIED --defines=NO_VERIFIER --defines=NO_COMPROMISE"
+
+	"control cms.spthy attack_on_server_authentication verified --defines=UNBOUND_SIGNATURE --defines=FOCUS --defines=ACCEPT_ONLY"
+	"control cms.spthy attack_on_client_authentication verified --defines=UNBOUND_FINISHED --defines=FOCUS"
+	"control cms.spthy attack_on_forward_secrecy verified --defines=NO_EE --defines=FOCUS"
+	"control cms.spthy client_key_needs_both_secrets attack --defines=NO_BASE"
+	"control cms.spthy client_agrees_on_negotiation attack --defines=UNBOUND_OFFER --defines=FOCUS"
+	"control cms.spthy client_agrees_on_negotiation attack --defines=UNBOUND_TRANSPORT --defines=FOCUS"
+	"control cms.spthy client_agrees_on_negotiation attack --defines=UNBOUND_TERMS"
+	"control cms.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY"
+	"control cms.spthy attack_on_server_key verified --defines=NO_BASE --defines=NO_SERVER_LEAK"
+	"control cms.spthy closing_stays_secret attack --defines=NO_BASE"
+
+	"control rekey.spthy next_epoch_secret_at_client attack --defines=NO_FRESH_EXCHANGE"
+	"control rekey.spthy next_epoch_secret_at_client attack --defines=UNPINNED_SHARE"
+	"control rekey.spthy exchange_secret_at_client attack --defines=UNPINNED_SHARE"
+	"control rekey.spthy exchange_secret_at_server attack --defines=NO_ROLE_TAG"
+	"control rekey.spthy server_agrees_with_client attack --defines=NO_ROLE_TAG"
+	"control rekey.spthy next_epoch_secret_at_server attack --defines=NO_FRESH_EXCHANGE"
+	"control rekey.spthy client_agrees_with_server attack --defines=UNPINNED_SHARE"
+	"control rekey.spthy client_agrees_with_server attack --defines=UNCHAINED_PIN --heuristic=C"
+
+	"equivalence identity.pv identity-unsealed.pvl attack"
+	"equivalence identity.pv identity-accepts-identified.pvl attack"
+	"equivalence identity.pv identity-accepts-settled.pvl attack"
+)
+
+# Builds the image of one target of the Dockerfile, once.
+image() {
+	if ! docker image inspect "$2" > /dev/null 2>&1; then
+		docker build --target "$1" -t "$2" "$HERE" >&2
+	fi
+}
 
 # The derivation check has a time limit of its own, which load can trip.
+tamarin() {
+	image tamarin "$IMAGE"
+	docker run --rm --network none --memory=8g --cpus=4 -e LC_ALL=C.UTF-8 -v "$HERE:/work:ro" -w /work "$IMAGE" \
+		timeout "$LIMIT_SECONDS" tamarin-prover --quit-on-warning --derivcheck-timeout=0 "$@" 2>&1
+}
+
+proverif() {
+	image proverif "$PROVERIF_IMAGE"
+	docker run --rm --network none --memory=8g --cpus=4 -v "$HERE:/work:ro" -w /work "$PROVERIF_IMAGE" \
+		timeout "$LIMIT_SECONDS" proverif "$@" 2>&1
+}
+
 prove() {
 	case " $* " in
 		*' --prove='*) ;;
 		*) set -- --prove "$@" ;;
 	esac
 
-	docker run --rm --network none --memory=8g --cpus=4 -e LC_ALL=C.UTF-8 -v "$HERE:/work:ro" -w /work "$IMAGE" \
-		timeout "$LIMIT_SECONDS" tamarin-prover --quit-on-warning --derivcheck-timeout=0 "$@" 2>&1
+	tamarin "$@"
 }
 
 summary() {
 	sed -n '/summary of summaries:/,$p'
 }
 
-# Proves every lemma of a model, and holds the summary to `verified` alone.
+# Prints the exit code and the end of the output of a run of Tamarin that
+# gave no result, so the log of a failed job shows the cause.
+ending() {
+	printf '        exit code %s, and the output ends:\n' "$1"
+	printf '%s\n' "$2" | tail -n 20 | sed 's/^/        /'
+}
+
+# Proves every lemma of a model in the mode its flags select, or of one shard
+# of that mode, and holds each to `verified`. One run per lemma keeps the
+# memory of a run to one proof, because one run of every lemma holds every
+# proof until it ends.
 sound() {
 	local model="$1"
+	shift
 	local started=$SECONDS
 
-	local output
-	local status=0
-	output="$(prove "$model")" || status=$?
+	local shard=1/1
+	if [[ "${1:-}" =~ ^[0-9]+/[0-9]+$ ]]; then
+		shard="$1"
+		shift
+	fi
 
-	local report
-	report="$(printf '%s\n' "$output" | summary)"
+	local index="${shard%/*}"
+	local count="${shard#*/}"
+
+	# A run that proves nothing lists every lemma of the mode.
+	local lemmas
+	lemmas="$(tamarin "$model" "$@" | summary | sed -nE 's/^ *([A-Za-z0-9_]+) \((all-traces|exists-trace)\).*/\1/p')"
+
+	local position=0
+	local proved=0
+	local total=0
+	local lemma
+	for lemma in $lemmas; do
+		position=$((position + 1))
+		if [ $(((position - 1) % count + 1)) -ne "$index" ]; then
+			continue
+		fi
+
+		total=$((total + 1))
+
+		local output
+		local status=0
+		output="$(prove "$model" "$@" "--prove=$lemma")" || status=$?
+
+		local line
+		line="$(printf '%s\n' "$output" | summary | grep -E "^ *$lemma \(" || true)"
+		if [ "$status" -eq 0 ] && grep -q ': verified' <<< "$line"; then
+			proved=$((proved + 1))
+		else
+			printf '        %s: %s\n' "$lemma" "${line:-no result}"
+			if [ -z "$line" ]; then
+				ending "$status" "$output"
+			fi
+		fi
+	done
 
 	local verdict=FAILED
-	if [ "$status" -eq 0 ] && grep -q ': verified' <<< "$report" && ! grep -qE 'falsified|analysis incomplete' <<< "$report"; then
+	if [ "$total" -gt 0 ] && [ "$proved" -eq "$total" ]; then
 		verdict=ok
 	fi
 
+	local name="$model"
+	if [ "$shard" != 1/1 ]; then
+		name="$model $shard"
+	fi
+
 	[ "$verdict" = ok ] || FAILED=$((FAILED + 1))
-	printf '%-7s %5ss  sound %s, %s lemmas\n' "$verdict" "$((SECONDS - started))" "$model" "$(grep -c ': verified' <<< "$report")"
+	printf '%-7s %5ss  sound %s%s, %s of %s lemmas\n' "$verdict" "$((SECONDS - started))" "$name" "${*:+ $*}" "$proved" "$total"
 }
 
 # Runs one control, and holds its lemma to the result that shows the attack.
@@ -67,6 +208,10 @@ control() {
 	local result="$3"
 	shift 3
 	local started=$SECONDS
+
+	if [ "$result" = attack ]; then
+		result='falsified - found trace'
+	fi
 
 	local output
 	local status=0
@@ -82,45 +227,88 @@ control() {
 
 	[ "$verdict" = ok ] || FAILED=$((FAILED + 1))
 	printf '%-7s %5ss  %s %s: %s\n' "$verdict" "$((SECONDS - started))" "$model" "$*" "${line:-no result}"
+	if [ -z "$line" ]; then
+		ending "$status" "$output"
+	fi
 }
 
+# Runs ProVerif on a model with one library, and holds its result. `true`
+# needs the equivalence to hold. `attack` needs the trace that tells the two
+# sides apart, after which ProVerif reports that it cannot prove the
+# equivalence.
+equivalence() {
+	local model="$1"
+	local library="$2"
+	local result="$3"
+	local started=$SECONDS
+
+	local output
+	local status=0
+	output="$(proverif -lib "$library" "$model")" || status=$?
+
+	local holds=0
+	if grep -q '^RESULT Observational equivalence is true\.' <<< "$output" \
+		&& ! grep -q '^RESULT Observational equivalence \(cannot be proved\|is false\)' <<< "$output"; then
+		holds=1
+	fi
+
+	local found=0
+	if grep -q '^A trace has been found\.' <<< "$output"; then
+		found=1
+	fi
+
+	local verdict=FAILED
+	if [ "$status" -eq 0 ] && [ "$result" = true ] && [ "$holds" -eq 1 ]; then
+		verdict=ok
+	fi
+	if [ "$status" -eq 0 ] && [ "$result" = attack ] && [ "$holds" -eq 0 ] && [ "$found" -eq 1 ]; then
+		verdict=ok
+	fi
+
+	local line
+	line="$(grep '^RESULT ' <<< "$output" | tail -n 1 || true)"
+
+	[ "$verdict" = ok ] || FAILED=$((FAILED + 1))
+	printf '%-7s %5ss  %s -lib %s: %s\n' "$verdict" "$((SECONDS - started))" "$model" "$library" "${line:-no result}"
+	if [ -z "$line" ]; then
+		ending "$status" "$output"
+	fi
+}
+
+# Runs one run of RUNS. Its words carry no quote and no glob, so a split at
+# each space gives its arguments.
+perform() {
+	local words
+	read -ra words <<< "$1"
+	"${words[@]}"
+}
+
+if [ "${1:-}" = list ]; then
+	printf '%s\n' "${RUNS[@]}"
+	exit
+fi
+
 if [ "${1:-}" = all ]; then
-	ATTACK='falsified - found trace'
-
-	sound hpke.spthy
-	sound cms.spthy
-	sound rekey.spthy
-
-	control hpke.spthy client_authenticates_server "$ATTACK" --defines=UNBOUND_SIGNATURE
-	control hpke.spthy forward_secrecy_client "$ATTACK" --defines=STATIC_SERVER_KEY
-	control hpke.spthy server_authenticates_client "$ATTACK" --defines=UNBOUND_FINISHED
-	control hpke.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_OFFER
-	control hpke.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TRANSPORT
-	control hpke.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TERMS
-	control hpke.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY
-	control hpke.spthy closing_stays_secret "$ATTACK" --defines=STATIC_SERVER_KEY
-	control hpke.spthy forward_secrecy_server "$ATTACK" --defines=STATIC_SERVER_KEY
-
-	control cms.spthy attack_on_server_authentication verified --defines=UNBOUND_SIGNATURE --defines=FOCUS --defines=ACCEPT_ONLY
-	control cms.spthy attack_on_client_authentication verified --defines=UNBOUND_FINISHED --defines=FOCUS
-	control cms.spthy attack_on_forward_secrecy verified --defines=NO_EE --defines=FOCUS
-	control cms.spthy client_key_needs_both_secrets "$ATTACK" --defines=NO_BASE
-	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_OFFER --defines=FOCUS
-	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TRANSPORT --defines=FOCUS
-	control cms.spthy client_agrees_on_negotiation "$ATTACK" --defines=UNBOUND_TERMS
-	control cms.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY
-	control cms.spthy attack_on_server_key verified --defines=NO_BASE
-	control cms.spthy closing_stays_secret "$ATTACK" --defines=NO_BASE
-
-	control rekey.spthy next_epoch_secret_at_client "$ATTACK" --defines=NO_FRESH_EXCHANGE
-	control rekey.spthy next_epoch_secret_at_client "$ATTACK" --defines=UNPINNED_SHARE
-	control rekey.spthy server_agrees_with_client "$ATTACK" --defines=NO_ROLE_TAG
-	control rekey.spthy next_epoch_secret_at_server "$ATTACK" --defines=NO_FRESH_EXCHANGE
-	control rekey.spthy client_agrees_with_server "$ATTACK" --defines=UNPINNED_SHARE
+	for entry in "${RUNS[@]}"; do
+		perform "$entry"
+	done
 
 	echo "$FAILED failed, total ${SECONDS}s"
 	[ "$FAILED" -eq 0 ]
 	exit
+fi
+
+if [ "${1:-}" = run ]; then
+	for entry in "${RUNS[@]}"; do
+		if [ "$entry" = "${2:-}" ]; then
+			perform "$entry"
+			[ "$FAILED" -eq 0 ]
+			exit
+		fi
+	done
+
+	echo "no such run: ${2:-}" >&2
+	exit 1
 fi
 
 if [ "${1:-}" = trace ]; then

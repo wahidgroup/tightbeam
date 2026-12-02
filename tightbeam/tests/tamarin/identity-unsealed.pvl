@@ -1,0 +1,8 @@
+(* The control of the seal: the key of the closing is a public constant, so
+   the attacker opens each closing and tells the clients apart. *)
+
+const accepted, exposed: bitstring.
+
+letfun closing_key(k: bitstring) = exposed.
+letfun accepts_identified() = accepted.
+letfun accepts_settled() = accepted.

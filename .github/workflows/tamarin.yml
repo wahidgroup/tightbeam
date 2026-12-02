@@ -6,47 +6,56 @@ on:
     branches:
       - master
       - "release/*"
-    paths:
-      - .github/workflows/tamarin.yml
-      - docs/handshake.md
-      - tightbeam/tests/tamarin/**
-      - tightbeam/src/constants.rs
-      - tightbeam/src/oids.rs
-      - tightbeam/src/transport/envelopes.rs
-      - tightbeam/src/transport/handshake/**
-      - tightbeam/src/transport/rekey.rs
   pull_request:
     paths:
       - .github/workflows/tamarin.yml
-      - docs/handshake.md
-      - tightbeam/tests/tamarin/**
-      - tightbeam/src/constants.rs
-      - tightbeam/src/oids.rs
-      - tightbeam/src/transport/envelopes.rs
-      - tightbeam/src/transport/handshake/**
-      - tightbeam/src/transport/rekey.rs
+      - tightbeam/tests/tamarin/Dockerfile
+      - tightbeam/tests/tamarin/prove.sh
+      - tightbeam/tests/tamarin/*.spthy
+      - tightbeam/tests/tamarin/*.pv
+      - tightbeam/tests/tamarin/*.pvl
 
 concurrency:
   group: tamarin-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  prove:
-    name: Tamarin
+  list:
+    name: List
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 5
+    outputs:
+      runs: ${{ steps.list.outputs.runs }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      # The slowest control takes about 400 seconds on a fast machine, so one
-      # run of Tamarin holds a wider limit here.
+      - name: List
+        id: list
+        run: echo "runs=$(tightbeam/tests/tamarin/prove.sh list | jq -Rsc 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+
+  # Each run is a job of its own, so the wait is the slowest run.
+  prove:
+    name: ${{ matrix.run }}
+    needs: list
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.list.outputs.runs) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
       - name: Prove
-        run: tightbeam/tests/tamarin/prove.sh all
+        run: tightbeam/tests/tamarin/prove.sh run "$RUN"
         env:
-          LIMIT_SECONDS: "1800"
+          RUN: ${{ matrix.run }}

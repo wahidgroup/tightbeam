@@ -649,10 +649,11 @@ An identified client's certificate travels only inside its client Finished, seal
 - A client Finished adds about 440 bytes to its certificate, and about 1060 with a receipt countersignature. A fleet therefore reaches the first block boundary at certificates of about 580 bytes, and every budget-bearing identified closing pads to 1536 bytes or more.
 - A passive observer reads no byte of the certificate, its key identifier, its issuer and serial number, its key, or the signature.
 
-Two signals remain by decision:
+Three signals remain by decision:
 
 - A fleet whose identities straddle a block boundary splits into two lengths.
 - The closing's content type travels in clear, so a closing shows whether it offers an identity, as a TLS 1.3 client certificate shows its presence by its length.
+- The authorization token of the transport offer travels in clear in the hello, so a token that names its client names it to a passive observer.
 
 ### Records
 

@@ -2331,7 +2331,8 @@ either:     Cancel(code)       Credit(limit)
 **Session receipts**: Every metered session produces a receipt that both peers sign, as CMS `SignedData` ([RFC 5652 §5][rfc5652-5]):
 
 - The receipt binds the handshake transcript, the budgets, and the settlement answer, and it carries the certificate of each signer.
-- A third party therefore verifies the agreement from the receipt alone: it takes each signer's certificate from the receipt, admits each against its own trust, and then verifies both signatures.
+- A third party takes each signer's certificate from the receipt, admits each against its own trust, and verifies both signatures. This proves that both peers signed the terms of one session.
+- The server signs its receipt before it reads the closing, so a receipt proves no settlement.
 - Budgets REQUIRE mutual authentication.
 - `session_receipt()` reads the receipt.
 

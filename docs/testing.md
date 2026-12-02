@@ -707,7 +707,7 @@ CI builds each target and runs it for a short time on every pull request, which 
 
 ## Code proofs
 
-[Kani](https://model-checking.github.io/kani/) proves the deciders of the crate where they live, such as the DER length rule, the record position, and the version gate. Each proof is a `#[kani::proof]` harness in a `#[cfg(kani)] mod proofs` beside the code it proves, and `make proofs` runs every harness and every protocol model:
+[Kani](https://model-checking.github.io/kani/) proves the deciders of the crate where they live, such as the DER length rule, the record position, and the version gate. Each proof is a `#[kani::proof]` harness in a `#[cfg(kani)] mod proofs` beside the code it proves, and `make proofs` runs every harness:
 
 - A harness covers every value of its inputs, up to the octet bound it names.
 - A proof holds under the Kani model of Rust and the bounds its harness states.
@@ -717,24 +717,28 @@ The `proofs` target of the Makefile names the features the harnesses build with,
 
 ## Protocol models
 
-`tightbeam/tests/tamarin/` holds [Tamarin](https://tamarin-prover.com/) models of the HPKE flow, the CMS flow, and the rekey exchange, and the header of each model names the code it follows. Each model states a claim of [docs/handshake.md](handshake.md) as a lemma, and Tamarin checks that lemma against an attacker that holds the network and may leak keys.
+`tightbeam/tests/tamarin/` holds the protocol models, and the header of each model names the code it follows. Each model states a claim of [docs/handshake.md](handshake.md) and proves it against an attacker that holds the network and may leak keys:
 
-`tightbeam/tests/tamarin/prove.sh all` runs every model in a container with no network. It holds two kinds of run, and Tamarin exits 0 on a failed lemma, so the script reads each summary:
+- The [Tamarin](https://tamarin-prover.com/) models of the HPKE flow, the CMS flow, and the rekey exchange state each claim as a lemma.
+- The [ProVerif](https://bblanche.gitlabpages.inria.fr/proverif/) model `identity.pv` states the client identity protection of the HPKE flow as an equivalence: the attacker cannot tell which of two clients closes a session.
 
-- A sound model must verify every lemma.
-- A control removes one protection, and it must give an attack. This proves that the lemma can fail. Each control is a `#ifdef` flag that the header of its model names.
+`tightbeam/tests/tamarin/prove.sh all` runs every model in a container with no network. Neither prover exits with an error on a failed proof, so the script reads each result:
+
+- A sound run must verify every lemma of a model, in each mode that its header names, such as the hybrid exchange of `preview-pqc`.
+- An equivalence must hold.
+- A control removes a protection, and it must give an attack. This proves that the claim can fail. A Tamarin control is a `#ifdef` flag, and a ProVerif control is a library that the run loads. The header of each model names its controls.
+
+`tightbeam/tests/tamarin/prove.sh list` prints each run, and `prove.sh run '<run>'` runs one of them. No run reads the result of another, so the runs can go in parallel. A sound run of a mode with many lemmas splits into shards, and each shard proves its share of the lemmas.
 
 `tightbeam/tests/tamarin/prove.sh trace <model> --prove=<lemma>` prints the attack on a lemma.
 
-The `Tamarin` workflow runs beside CI when a model or the code it reads changes, and no CI job waits for it. `.github/workflows/tamarin.yml` names those paths.
+The `Tamarin` workflow runs on each push to a branch that `.github/workflows/tamarin.yml` names, and on a pull request that changes a path that it names. No CI job waits for it, and it runs each run that `prove.sh list` prints as a job of its own.
 
-A proof holds for the model, and the model is a reading of the code. A change to the handshake that leaves the model behind still passes, so a reviewer of that change compares the two. The models leave these parts out, and fuzzing and the tests hold them alone:
+A proof holds for the model, and the model is a reading of the code:
 
-- DER encoding, certificate paths, and the clock of a validity check.
-- Invalid points, and the check that a share collapses into a static key.
-- Receipts and settlement in the handshake.
-- A leak of a server ephemeral, and a rekey chain past one renewal.
-- The post-quantum preview.
+- The header of each model maps the labels of `constants.rs`, and the header of each Tamarin model also maps the fields of the messages it reads, to terms of the model. The `tamarin` module of the integration suite checks each line against the code and the model. It names the messages the models map and the labels they leave out, so a label, or a field of a listed message, that the code adds, renames, or drops fails the suite until a header maps it.
+- The rules of a model are a reading that no test checks, so a reviewer of a change to the handshake compares the code with the model.
+- The header of each model names the parts it leaves out, and fuzzing and the tests hold those parts alone.
 
 ## Connection model
 
