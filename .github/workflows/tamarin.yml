@@ -39,9 +39,6 @@ jobs:
         id: list
         run: echo "groups=$(tightbeam/tests/tamarin/prove.sh list | jq -Rsc 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
 
-  # Each group of runs is a job of its own. The deadline of a group,
-  # LIMIT_SECONDS, ends five minutes before the job does, so a run that runs
-  # out of time reports its result.
   prove:
     name: ${{ matrix.group }}
     needs: list

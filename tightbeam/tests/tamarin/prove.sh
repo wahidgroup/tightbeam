@@ -352,11 +352,27 @@ members() {
 	printf '%s\n' "${runs[@]}"
 }
 
+# Builds the image of each prover that a run of the group `$1` takes: Tamarin
+# for a `.spthy` model, and ProVerif for a `.pv` model.
+images() {
+	local models
+	models="$(members "$1" | cut -d ' ' -f 2)"
+	if grep -q '\.spthy$' <<< "$models"; then
+		image tamarin "$IMAGE"
+	fi
+
+	if grep -q '\.pv$' <<< "$models"; then
+		image proverif "$PROVERIF_IMAGE"
+	fi
+}
+
 # Runs each run of the group `$1` in a process of its own, PARALLEL at a time,
-# and fails when one of them fails. The deadline of the group starts here.
+# and fails when one of them fails. The images build once, before the runs
+# start and before the deadline of the group starts.
 group() {
 	local started=$SECONDS
 	local status=0
+	images "$1"
 	export PROVE_DEADLINE=$((EPOCHSECONDS + LIMIT_SECONDS))
 	members "$1" | xargs -d '\n' -P "$PARALLEL" -I{} "$0" run {} || status=$?
 
