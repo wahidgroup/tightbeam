@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      runs: ${{ steps.list.outputs.runs }}
+      groups: ${{ steps.list.outputs.groups }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -37,18 +37,18 @@ jobs:
 
       - name: List
         id: list
-        run: echo "runs=$(tightbeam/tests/tamarin/prove.sh list | jq -Rsc 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+        run: echo "groups=$(tightbeam/tests/tamarin/prove.sh list | jq -Rsc 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
 
-  # Each run is a job of its own, so the wait is the slowest run.
+  # Each group of runs is a job of its own.
   prove:
-    name: ${{ matrix.run }}
+    name: ${{ matrix.group }}
     needs: list
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        run: ${{ fromJSON(needs.list.outputs.runs) }}
+        group: ${{ fromJSON(needs.list.outputs.groups) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -56,6 +56,6 @@ jobs:
           persist-credentials: false
 
       - name: Prove
-        run: tightbeam/tests/tamarin/prove.sh run "$RUN"
+        run: tightbeam/tests/tamarin/prove.sh group "$GROUP"
         env:
-          RUN: ${{ matrix.run }}
+          GROUP: ${{ matrix.group }}

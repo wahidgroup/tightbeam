@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
+# The function members reads each group array through its name.
+# shellcheck disable=SC2034
 set -euo pipefail
 
 # Runs Tamarin and ProVerif on the protocol models, in a container with no
 # network and a read-only model folder.
 #
-#   prove.sh all                       runs each run of RUNS in turn
-#   prove.sh list                      prints each run of RUNS, one per line
-#   prove.sh run '<run>'               runs one run of RUNS
+#   prove.sh all                       runs each group in turn
+#   prove.sh list [group]              prints each group, or each run of one
+#   prove.sh group <group>             runs each run of one group
+#   prove.sh run '<run>'               runs one run
 #   prove.sh trace <model> [flags]     prints the full output, with any attack
 #   prove.sh <model.spthy> [flags]     proves one model, and prints its summary
 #
@@ -14,14 +17,16 @@ set -euo pipefail
 # equivalence it cannot prove, so each run reads the output. A sound run must
 # verify every lemma of a model in one mode, an equivalence must hold, and
 # each control must give its attack. No run reads the result of another, so
-# the runs of `list` can run in parallel.
+# a group runs PARALLEL of its runs at a time.
 #
-# LIMIT_SECONDS bounds one run of a prover, 1800 by default.
+# LIMIT_SECONDS bounds one run of a prover, 1800 by default. PARALLEL is 2 by
+# default, which fits the 4 cores and 16 GB of a GitHub runner.
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 IMAGE=tightbeam-tamarin:1.12.0
 PROVERIF_IMAGE=tightbeam-proverif:2.05
 LIMIT_SECONDS="${LIMIT_SECONDS:-1800}"
+PARALLEL="${PARALLEL:-2}"
 FAILED=0
 
 # Each set drops the HPKE rules that its controls do not need, and the header
@@ -38,18 +43,14 @@ SERVED='--defines=NO_SETTLEMENT --defines=NO_ANONYMOUS --defines=NO_COMPROMISE'
 # An equivalence names its library and its result: `true`, or `attack` for a
 # control. A control names its lemma and the result that shows the attack:
 # `attack` for a falsified lemma, and `verified` for an exists-trace lemma.
-RUNS=(
+#
+# The runs fall into one group for each model and mode, and the workflow runs
+# each group of GROUP_NAMES as one job.
+GROUP_NAMES=(hpke hybrid cms rekey identity)
+
+HPKE=(
 	"sound hpke.spthy 1/2"
 	"sound hpke.spthy 2/2"
-	"sound hpke.spthy 1/4 --defines=PREVIEW_PQC"
-	"sound hpke.spthy 2/4 --defines=PREVIEW_PQC"
-	"sound hpke.spthy 3/4 --defines=PREVIEW_PQC"
-	"sound hpke.spthy 4/4 --defines=PREVIEW_PQC"
-	"sound cms.spthy 1/2"
-	"sound cms.spthy 2/2"
-	"sound rekey.spthy"
-	"equivalence identity.pv identity-sealed.pvl true"
-
 	"control hpke.spthy client_authenticates_server attack --defines=UNBOUND_SIGNATURE $REPLY"
 	"control hpke.spthy forward_secrecy_client attack --defines=STATIC_SERVER_KEY $HANDSHAKE"
 	"control hpke.spthy forward_secrecy_client attack --defines=STATIC_SERVER_KEY $LEAK"
@@ -64,12 +65,23 @@ RUNS=(
 	"control hpke.spthy attack_on_settles_once verified --defines=REPLAYED_REPLY $SETTLEMENT --defines=NO_VERIFIER"
 	"control hpke.spthy receipt_proves_agreement attack --defines=UNBOUND_ANSWER $SETTLEMENT"
 	"control hpke.spthy answer_stays_secret attack --defines=UNSEALED_ACK $SETTLEMENT --defines=NO_VERIFIER"
+)
+
+HYBRID=(
+	"sound hpke.spthy 1/4 --defines=PREVIEW_PQC"
+	"sound hpke.spthy 2/4 --defines=PREVIEW_PQC"
+	"sound hpke.spthy 3/4 --defines=PREVIEW_PQC"
+	"sound hpke.spthy 4/4 --defines=PREVIEW_PQC"
 	"control hpke.spthy hybrid_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY $LEAK"
 	"control hpke.spthy hybrid_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=PQ_ONLY $LEAK"
 	"control hpke.spthy hybrid_server_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY $SERVED"
 	"control hpke.spthy hybrid_closing_needs_both_breaks attack --defines=PREVIEW_PQC --defines=PQ_ONLY $SERVED"
 	"control hpke.spthy hybrid_answer_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY --defines=NO_ANONYMOUS --defines=NO_IDENTIFIED --defines=NO_VERIFIER --defines=NO_COMPROMISE"
+)
 
+CMS=(
+	"sound cms.spthy 1/2"
+	"sound cms.spthy 2/2"
 	"control cms.spthy attack_on_server_authentication verified --defines=UNBOUND_SIGNATURE --defines=FOCUS --defines=ACCEPT_ONLY"
 	"control cms.spthy attack_on_client_authentication verified --defines=UNBOUND_FINISHED --defines=FOCUS"
 	"control cms.spthy attack_on_forward_secrecy verified --defines=NO_EE --defines=FOCUS"
@@ -80,7 +92,10 @@ RUNS=(
 	"control cms.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY"
 	"control cms.spthy attack_on_server_key verified --defines=NO_BASE --defines=NO_SERVER_LEAK"
 	"control cms.spthy closing_stays_secret attack --defines=NO_BASE"
+)
 
+REKEY=(
+	"sound rekey.spthy"
 	"control rekey.spthy next_epoch_secret_at_client attack --defines=NO_FRESH_EXCHANGE"
 	"control rekey.spthy next_epoch_secret_at_client attack --defines=UNPINNED_SHARE"
 	"control rekey.spthy exchange_secret_at_client attack --defines=UNPINNED_SHARE"
@@ -89,7 +104,10 @@ RUNS=(
 	"control rekey.spthy next_epoch_secret_at_server attack --defines=NO_FRESH_EXCHANGE"
 	"control rekey.spthy client_agrees_with_server attack --defines=UNPINNED_SHARE"
 	"control rekey.spthy client_agrees_with_server attack --defines=UNCHAINED_PIN --heuristic=C"
+)
 
+IDENTITY=(
+	"equivalence identity.pv identity-sealed.pvl true"
 	"equivalence identity.pv identity-unsealed.pvl attack"
 	"equivalence identity.pv identity-accepts-identified.pvl attack"
 	"equivalence identity.pv identity-accepts-settled.pvl attack"
@@ -102,16 +120,18 @@ image() {
 	fi
 }
 
-# The derivation check has a time limit of its own, which load can trip.
+# One thread of the runtime needs less memory than one for each core, so two
+# runs share a runner. The derivation check has a time limit of its own,
+# which load can trip.
 tamarin() {
 	image tamarin "$IMAGE"
-	docker run --rm --network none --memory=8g --cpus=4 -e LC_ALL=C.UTF-8 -v "$HERE:/work:ro" -w /work "$IMAGE" \
-		timeout "$LIMIT_SECONDS" tamarin-prover --quit-on-warning --derivcheck-timeout=0 "$@" 2>&1
+	docker run --rm --network none --memory=7g --cpus=2 -e LC_ALL=C.UTF-8 -v "$HERE:/work:ro" -w /work "$IMAGE" \
+		timeout "$LIMIT_SECONDS" tamarin-prover +RTS -N1 -RTS --quit-on-warning --derivcheck-timeout=0 "$@" 2>&1
 }
 
 proverif() {
 	image proverif "$PROVERIF_IMAGE"
-	docker run --rm --network none --memory=8g --cpus=4 -v "$HERE:/work:ro" -w /work "$PROVERIF_IMAGE" \
+	docker run --rm --network none --memory=7g --cpus=2 -v "$HERE:/work:ro" -w /work "$PROVERIF_IMAGE" \
 		timeout "$LIMIT_SECONDS" proverif "$@" 2>&1
 }
 
@@ -275,36 +295,70 @@ equivalence() {
 	fi
 }
 
-# Runs one run of RUNS. Its words carry no quote and no glob, so a split at
-# each space gives its arguments.
+# Runs one run. Its words carry no quote and no glob, so a split at each space
+# gives its arguments.
 perform() {
 	local words
 	read -ra words <<< "$1"
 	"${words[@]}"
 }
 
+# Prints each run of the group `$1`, one per line.
+members() {
+	if ! printf '%s\n' "${GROUP_NAMES[@]}" | grep -qx -- "$1"; then
+		echo "no such group: $1" >&2
+		return 1
+	fi
+
+	local -n runs="${1^^}"
+	printf '%s\n' "${runs[@]}"
+}
+
+# Runs each run of the group `$1` in a process of its own, PARALLEL at a time,
+# and fails when one of them fails.
+group() {
+	local started=$SECONDS
+	local status=0
+	members "$1" | xargs -d '\n' -P "$PARALLEL" -I{} "$0" run {} || status=$?
+
+	printf '%s: %ss\n' "$1" "$((SECONDS - started))"
+	return "$status"
+}
+
 if [ "${1:-}" = list ]; then
-	printf '%s\n' "${RUNS[@]}"
+	if [ -n "${2:-}" ]; then
+		members "$2"
+	else
+		printf '%s\n' "${GROUP_NAMES[@]}"
+	fi
+	exit
+fi
+
+if [ "${1:-}" = group ]; then
+	group "${2:-}"
 	exit
 fi
 
 if [ "${1:-}" = all ]; then
-	for entry in "${RUNS[@]}"; do
-		perform "$entry"
+	failed=0
+	for name in "${GROUP_NAMES[@]}"; do
+		group "$name" || failed=$((failed + 1))
 	done
 
-	echo "$FAILED failed, total ${SECONDS}s"
-	[ "$FAILED" -eq 0 ]
+	echo "$failed of ${#GROUP_NAMES[@]} groups failed, total ${SECONDS}s"
+	[ "$failed" -eq 0 ]
 	exit
 fi
 
 if [ "${1:-}" = run ]; then
-	for entry in "${RUNS[@]}"; do
-		if [ "$entry" = "${2:-}" ]; then
-			perform "$entry"
-			[ "$FAILED" -eq 0 ]
-			exit
-		fi
+	for name in "${GROUP_NAMES[@]}"; do
+		while IFS= read -r entry; do
+			if [ "$entry" = "${2:-}" ]; then
+				perform "$entry"
+				[ "$FAILED" -eq 0 ]
+				exit
+			fi
+		done < <(members "$name")
 	done
 
 	echo "no such run: ${2:-}" >&2
