@@ -5,17 +5,39 @@ begin
  * The HPKE flow of docs/handshake.md.
  *
  * The model follows flow/hpke.rs: the hello, the reply, and the closing, with
- * the transcript legs in the order the code binds them. Its labels stand for
- * the distinct labels of constants.rs.
+ * the transcript legs in the order the code binds them. A server that grants
+ * budgets also issues the session receipt of receipt.rs in its reply, and a
+ * client that settles countersigns it under k_ack inside its closing. A third
+ * party verifies a stored receipt from its two signatures alone.
  *
- * An identity is a name and a key in a registry, so a certificate path sits
- * outside the model. A byte encoding sits outside it too. The attacker holds
- * the network and may register a name for any key it chooses, the key of an
- * honest party among them.
+ * An identity is a name and a key in a registry, so certificate paths and
+ * the validity clock sit outside the model, and so do byte encodings. The
+ * group of the model has prime order, so invalid points and the check that
+ * a share collapses into a static key sit outside it too.
+ *
+ * The attacker holds the network and may register a name for any key it
+ * chooses, and that key may be the key of an honest party. The ephemeral of
+ * a server may leak on its own.
+ *
+ * PREVIEW_PQC runs the flow over the hybrid exchange of preview-pqc. The
+ * hello carries an ML-KEM encapsulation key beside R, the reply a ciphertext
+ * beside E, and ee is the combiner of crypto/exchange/hybrid.rs over both
+ * secrets and both shares. In this mode the leak of the ephemeral of the
+ * server stands for a classical break of that session, and a leak of the
+ * decapsulation key of the client for a post-quantum break of it. A leak of
+ * the state of either side, as the code holds it, is both breaks at once.
+ *
+ * The model signs a receipt in every reply, and a server takes every form of
+ * closing. The client may close anonymously when the server demands a
+ * certificate, close without settling after a receipt arrives, and settle on
+ * a reply that grants no budget. This grants the attacker more than the code
+ * does: the code issues a receipt for a budget-bearing session alone, a
+ * metered server takes the settled closing alone, and the client refuses the
+ * other three.
  *
  * Each control removes one protection, and each must give an attack:
  *
- *   UNBOUND_SIGNATURE   the reply signs no transcript
+ *   UNBOUND_SIGNATURE   the reply signs its content and no transcript
  *   STATIC_SERVER_KEY   the server exchanges under its signing key
  *   UNBOUND_FINISHED    the client Finished signs no transcript
  *   UNBOUND_OFFER       the transcript leaves out the security offer
@@ -25,14 +47,76 @@ begin
  *   REPLAYED_REPLY      the server draws its random and its share from the
  *                       hello and its signing key, so a replayed hello gets
  *                       the same reply
+ *   UNPINNED_RECEIPT    the receipt leaves out the transcript hash
+ *   UNBOUND_ANSWER      the countersignature leaves out the settlement answer
+ *   UNSEALED_ACK        the countersignature travels in clear
+ *   CLASSICAL_ONLY      the combiner leaves out the post-quantum secret
+ *   PQ_ONLY             the combiner leaves out the classical secret
+ *
+ * server_settles_with_client holds while either the client Finished or the
+ * receipt pin binds the transcript. The search for its attack with both
+ * removed passes the time and memory limits, so each of the two carries the
+ * control of another lemma: UNBOUND_FINISHED on server_authenticates_client
+ * and UNPINNED_RECEIPT on client_agrees_on_receipt.
+ *
+ * The search for an attack on the full rule set passes the time limit, so a
+ * control drops the rules its attack does not need. Every trace of a smaller
+ * rule set is a trace of the full one, so an attack there falsifies the
+ * lemma it names here. Each of these flags drops one group of rules:
+ *
+ *   NO_SETTLEMENT       drops the settled closing and the receipt verifier
+ *   NO_VERIFIER         drops the receipt verifier
+ *   NO_ANONYMOUS        drops the anonymous closing
+ *   NO_IDENTIFIED       drops the identified closing
+ *   NO_LEAK             drops the leak of a server ephemeral
+ *   NO_COMPROMISE       drops the compromise of a key and the names the
+ *                       attacker registers
+ *
+ * Labels of constants.rs:
+ *
+ *   TIGHTBEAM_SESSION_KDF_INFO           'session'
+ *   TIGHTBEAM_C2S_KDF_INFO               'c2s'
+ *   TIGHTBEAM_ACK_KDF_INFO               'ack'
+ *   TIGHTBEAM_CLOSING_KDF_INFO           'closing'
+ *   TIGHTBEAM_SERVER_FINISHED_KEY_INFO   'finished_server_mac'
+ *   TIGHTBEAM_CLIENT_FINISHED_KEY_INFO   'finished_client_mac'
+ *   TIGHTBEAM_CLIENT_FINISHED_DOMAIN     'finished_client'
+ *   TIGHTBEAM_HYBRID_EXCHANGE_LABEL      'hybrid'
+ *
+ * Fields of ClientHello in transport/handshake/mod.rs:
+ *
+ *   client_random          cr
+ *   client_ephemeral       R
+ *   security_offer         offers
+ *   transport_offer        transport
+ *
+ * Fields of ServerHandshake in transport/handshake/mod.rs:
+ *
+ *   server_random          random
+ *   server_ephemeral       E
+ *   security_accept        selected
+ *   client_cert_required   required
+ *   transport_accept       accept
+ *
+ * Fields of SessionReceipt in transport/handshake/receipt.rs:
+ *
+ *   transcript_hash        th
+ *   budgets                accept
+ *   credit_unit            accept
+ *   ancillary              challenge
  */
 
 builtins: diffie-hellman, signing, hashing, symmetric-encryption
 
-functions: kdf/3, mac/2
+functions: kdf/3, mac/2, kem_pk/1, encaps/2
+
+#ifdef PREVIEW_PQC
+functions: decaps/2
+equations: decaps(dk, encaps(ss, kem_pk(dk))) = ss
+#endif
 
 #ifdef UNBOUND_SIGNATURE
-macros: reply_signed(content, th) = 'reply'
+macros: reply_signed(content, th) = <'reply', h(content)>
 #else
 macros: reply_signed(content, th) = <'reply', h(content), th>
 #endif
@@ -75,6 +159,50 @@ macros: transport_leg(transport) = 'absent'
 macros: transport_leg(transport) = transport
 #endif
 
+#ifdef UNPINNED_RECEIPT
+macros: receipt_body(th, terms) = terms
+#else
+macros: receipt_body(th, terms) = <th, terms>
+#endif
+
+#ifdef UNBOUND_ANSWER
+macros: countersigned(body, answer) = <'receipt', 'client', body>
+#else
+macros: countersigned(body, answer) = <'receipt', 'client', body, answer>
+#endif
+
+#ifdef UNSEALED_ACK
+macros: exposed(ack) = ack
+#else
+macros: exposed(ack) = 'absent'
+#endif
+
+#ifdef PREVIEW_PQC
+macros: offer_share(ek, share) = <ek, share>
+macros: reply_share(ct, share) = <ct, share>
+#else
+macros: offer_share(ek, share) = share
+macros: reply_share(ct, share) = share
+#endif
+
+#ifdef PREVIEW_PQC & CLASSICAL_ONLY
+macros: exchange_secret(ss, classical, offer, reply) = h(<'absent', classical, 'hybrid', offer, reply>)
+#endif
+
+#ifdef PREVIEW_PQC & PQ_ONLY
+macros: exchange_secret(ss, classical, offer, reply) = h(<ss, 'absent', 'hybrid', offer, reply>)
+#endif
+
+#ifdef PREVIEW_PQC & not CLASSICAL_ONLY & not PQ_ONLY
+macros: exchange_secret(ss, classical, offer, reply) = h(<ss, classical, 'hybrid', offer, reply>)
+#endif
+
+#ifdef not PREVIEW_PQC
+macros: exchange_secret(ss, classical, offer, reply) = classical
+#endif
+
+macros: receipt_signed(body) = <'receipt', 'server', body>
+
 restriction Equality:
   "All x y #i. Eq(x, y) @ i ==> x = y"
 
@@ -89,6 +217,7 @@ rule Register_Honest:
   --[ Once($A) ]->
     [ !Ltk($A, ~ltk), !Pk($A, pk(~ltk)), Out(pk(~ltk)) ]
 
+#ifdef not NO_COMPROMISE
 rule Register_Attacker:
     [ In(pkE) ]
   --[ Once($E), Compromised($E) ]->
@@ -98,100 +227,205 @@ rule Compromise:
     [ !Ltk(A, ltk) ]
   --[ Compromised(A) ]->
     [ Out(ltk) ]
+#endif
+
+#ifdef not NO_LEAK
+rule Reveal_Server_Ephemeral:
+    [ !ServerEphemeral(salt, exponent) ]
+  --[ EphemeralRevealed(salt) ]->
+    [ Out(exponent) ]
+#endif
+
+#ifdef PREVIEW_PQC
+rule Break_Post_Quantum:
+    [ !ClientDecapsulation(cr, dk) ]
+  --[ PostQuantumBroken(cr) ]->
+    [ Out(dk) ]
+#endif
 
 rule Client_Hello:
-  let R = 'g'^~r
+  let R = offer_share(kem_pk(~dk), 'g'^~r)
       hello = <'hello', ~cr, R, <$first, $second>, $transport>
   in
-    [ Fr(~cr), Fr(~r) ]
+    [ Fr(~cr), Fr(~r), Fr(~dk) ]
   --[ ]->
-    [ St_Client_Sent(~cr, ~r, hello), Out(hello) ]
+    [ St_Client_Sent(~cr, ~r, ~dk, hello), !ClientDecapsulation(~cr, ~dk), Out(hello) ]
 
 rule Server_Reply:
-  let hello = <'hello', cr, R, offers, transport>
+  let R = offer_share(ek, Rc)
+      hello = <'hello', cr, R, offers, transport>
       exponent = server_exponent(server_share(~e, hello, ltk), ltk)
       random = server_random(~sr, hello, ltk)
-      E = 'g'^exponent
+      E = reply_share(encaps(~ss, ek), 'g'^exponent)
       salt = <cr, random>
-      hs = kdf(R^exponent, salt, 'session')
+      hs = kdf(exchange_secret(~ss, Rc^exponent, R, E), salt, 'session')
       terms = <$selected, $required, $accept>
       content = <'server_handshake', random, E, terms_leg(terms)>
       certs = <$S, pk(ltk)>
       th = h(<<cr, R, offer_leg(offers), transport_leg(transport)>, content, certs>)
       sig = sign(reply_signed(content, th), ltk)
-      server_tag = mac(kdf(hs, salt, 'finished_server'), <th, sig>)
+      server_tag = mac(kdf(hs, salt, 'finished_server_mac'), <th, sig>)
+      body = receipt_body(th, <$accept, $challenge>)
   in
-    [ In(hello), Fr(~sr), Fr(~e), !Ltk($S, ltk) ]
+    [ In(hello), Fr(~sr), Fr(~e), Fr(~ss), !Ltk($S, ltk) ]
   --[ ServerReplied($S, th, hs),
+      ServerIssued($S, th, body),
       Selected($selected, offers),
       ServerNegotiated($S, <offers, transport>, <$selected, $required, $accept>) ]->
-    [ St_Server_Sent($S, th, hs, salt), Out(<content, terms, certs, sig, server_tag>) ]
+    [ St_Server_Sent($S, th, hs, salt, body),
+      !ServerEphemeral(salt, exponent),
+      Out(<content, terms, certs, sig, server_tag>),
+      Out(<$challenge, sign(receipt_signed(body), ltk)>) ]
 
 rule Client_Accept_Reply:
   let hello = <'hello', cr, R, offers, transport>
+      E = reply_share(encaps(ss, kem_pk(dk)), Ec)
       content = <'server_handshake', sr, E, terms_leg(<selected, required, accept>)>
       certs = <S, pkS>
       th = h(<<cr, R, offer_leg(offers), transport_leg(transport)>, content, certs>)
       salt = <cr, sr>
-      hs = kdf(E^private, salt, 'session')
-      server_tag = mac(kdf(hs, salt, 'finished_server'), <th, sig>)
+      hs = kdf(exchange_secret(ss, Ec^private, R, E), salt, 'session')
+      server_tag = mac(kdf(hs, salt, 'finished_server_mac'), <th, sig>)
   in
-    [ St_Client_Sent(cr, private, hello), In(<content, <selected, required, accept>, certs, sig, server_tag>), !Pk(S, pkS) ]
+    [ St_Client_Sent(cr, private, dk, hello), In(<content, <selected, required, accept>, certs, sig, server_tag>), !Pk(S, pkS) ]
   --[ Eq(verify(sig, reply_signed(content, th), pkS), true),
       Selected(selected, offers),
       ClientNegotiated(S, <offers, transport>, <selected, required, accept>),
       ClientAccepts(S, th, hs) ]->
-    [ St_Client_Agreed(S, th, hs, salt) ]
+    [ St_Client_Agreed(S, pkS, th, hs, salt, accept) ]
 
+#ifdef not NO_ANONYMOUS
 rule Client_Close_Anonymous:
-  let tag = mac(kdf(hs, salt, 'finished_client'), th)
+  let tag = mac(kdf(hs, salt, 'finished_client_mac'), th)
       closing = senc(<'anonymous', th, tag>, kdf(hs, salt, 'closing'))
   in
-    [ St_Client_Agreed(S, th, hs, salt) ]
-  --[ ClientKey(S, kdf(hs, salt, 'c2s')) ]->
+    [ St_Client_Agreed(S, pkS, th, hs, salt, accept) ]
+  --[ ClientKey(S, salt, kdf(hs, salt, 'c2s')) ]->
     [ Out(closing) ]
+#endif
 
+#ifdef not NO_IDENTIFIED
 rule Client_Close_Identified:
   let cert = <$C, pk(ltk)>
-      tag = mac(kdf(hs, salt, 'finished_client'), th)
+      tag = mac(kdf(hs, salt, 'finished_client_mac'), th)
       finished = sign(client_signed(th, cert), ltk)
       closing = senc(<'identified', th, cert, ~sealed, finished, tag>, kdf(hs, salt, 'closing'))
   in
-    [ St_Client_Agreed(S, th, hs, salt), !Ltk($C, ltk), Fr(~sealed) ]
+    [ St_Client_Agreed(S, pkS, th, hs, salt, accept), !Ltk($C, ltk), Fr(~sealed) ]
   --[ ClientClosed($C, S, th, hs),
-      ClientSealed(S, ~sealed),
-      ClientKey(S, kdf(hs, salt, 'c2s')) ]->
+      ClientSealed(S, salt, ~sealed),
+      ClientKey(S, salt, kdf(hs, salt, 'c2s')) ]->
     [ Out(closing) ]
+#endif
 
-rule Server_Accept_Anonymous:
-  let tag = mac(kdf(hs, salt, 'finished_client'), th)
+#ifdef not NO_SETTLEMENT
+// The client verifies the receipt against its own transcript and accept,
+// countersigns it with its answer to the challenge, and seals the
+// countersignature under k_ack inside its closing.
+rule Client_Close_Settled:
+  let cert = <$C, pk(ltk)>
+      tag = mac(kdf(hs, salt, 'finished_client_mac'), th)
+      finished = sign(client_signed(th, cert), ltk)
+      body = receipt_body(th, <accept, challenge>)
+      countersignature = sign(countersigned(body, ~answer), ltk)
+      ack = <~answer, countersignature>
+      sealed_ack = senc(ack, kdf(hs, salt, 'ack'))
+      closing = senc(<'identified', th, cert, ~sealed, finished, tag, sealed_ack>, kdf(hs, salt, 'closing'))
   in
-    [ St_Server_Sent($S, th, hs, salt), In(senc(<'anonymous', th, tag>, kdf(hs, salt, 'closing'))) ]
+    [ St_Client_Agreed(S, pkS, th, hs, salt, accept), In(<challenge, receipt>), !Ltk($C, ltk), Fr(~sealed), Fr(~answer) ]
+  --[ Eq(verify(receipt, receipt_signed(body), pkS), true),
+      ClientSettles($C, S, th, body, ~answer),
+      ClientAnswered(S, salt, ~answer),
+      ClientClosed($C, S, th, hs),
+      ClientSealed(S, salt, ~sealed),
+      ClientKey(S, salt, kdf(hs, salt, 'c2s')) ]->
+    [ Out(closing), Out(exposed(ack)), !StoredReceipt(<body, receipt, ~answer, countersignature>, ~answer) ]
+#endif
+
+#ifdef not NO_ANONYMOUS
+rule Server_Accept_Anonymous:
+  let tag = mac(kdf(hs, salt, 'finished_client_mac'), th)
+  in
+    [ St_Server_Sent($S, th, hs, salt, body), In(senc(<'anonymous', th, tag>, kdf(hs, salt, 'closing'))) ]
   --[ ServerAcceptsAnonymous($S, th, hs) ]->
     [ ]
+#endif
 
+#ifdef not NO_IDENTIFIED
 rule Server_Accept_Identified:
   let cert = <C, pkC>
-      tag = mac(kdf(hs, salt, 'finished_client'), th)
+      tag = mac(kdf(hs, salt, 'finished_client_mac'), th)
   in
-    [ St_Server_Sent($S, th, hs, salt),
+    [ St_Server_Sent($S, th, hs, salt, body),
       In(senc(<'identified', th, cert, sealed, finished, tag>, kdf(hs, salt, 'closing'))),
       !Pk(C, pkC) ]
   --[ Eq(verify(finished, client_signed(th, cert), pkC), true),
       ServerAcceptsClient($S, C, th, hs),
-      ServerKey($S, C, kdf(hs, salt, 'c2s')) ]->
+      ServerKey($S, C, salt, kdf(hs, salt, 'c2s')) ]->
+    [ ]
+#endif
+
+#ifdef not NO_SETTLEMENT
+// The server reads the closing in one step: the tag, the client Finished, and
+// last the countersignature under the key of the client it admitted.
+rule Server_Settle:
+  let cert = <C, pkC>
+      tag = mac(kdf(hs, salt, 'finished_client_mac'), th)
+      sealed_ack = senc(<answer, countersignature>, kdf(hs, salt, 'ack'))
+  in
+    [ St_Server_Sent($S, th, hs, salt, body),
+      In(senc(<'identified', th, cert, sealed, finished, tag, sealed_ack>, kdf(hs, salt, 'closing'))),
+      !Pk(C, pkC) ]
+  --[ Eq(verify(finished, client_signed(th, cert), pkC), true),
+      Eq(verify(countersignature, countersigned(body, answer), pkC), true),
+      ServerAcceptsClient($S, C, th, hs),
+      ServerSettled($S, C, th, body, answer),
+      ServerKey($S, C, salt, kdf(hs, salt, 'c2s')) ]->
     [ ]
 
-// The model runs to the end of both forms of the closing.
+#endif
+
+#ifdef not NO_SETTLEMENT & not NO_VERIFIER
+// A client that holds a stored receipt shows it, as a party does in a
+// dispute, and the settlement answer travels with it.
+rule Show_Receipt:
+    [ !StoredReceipt(stored, answer) ]
+  --[ ReceiptShown(answer) ]->
+    [ Out(stored) ]
+
+// A third party admits both signers and verifies both signatures over the
+// body, with no transcript.
+rule Verify_Receipt:
+    [ In(<body, receipt, answer, countersignature>), !Pk(S, pkS), !Pk(C, pkC) ]
+  --[ Eq(verify(receipt, receipt_signed(body), pkS), true),
+      Eq(verify(countersignature, countersigned(body, answer), pkC), true),
+      ReceiptVerified(S, C, body, answer) ]->
+    [ ]
+#endif
+
+// The model runs to the end of each form of the closing, with no compromise,
+// no leak, and no post-quantum break.
 lemma executable_anonymous: exists-trace
   "Ex S th hs #i #j.
      ClientAccepts(S, th, hs) @ i & ServerAcceptsAnonymous(S, th, hs) @ j
-     & not (Ex A #r. Compromised(A) @ r)"
+     & not (Ex A #r. Compromised(A) @ r)
+     & not (Ex salt #r. EphemeralRevealed(salt) @ r)
+     & not (Ex cr #r. PostQuantumBroken(cr) @ r)"
 
 lemma executable_identified: exists-trace
   "Ex C S th hs #i #j.
      ClientClosed(C, S, th, hs) @ i & ServerAcceptsClient(S, C, th, hs) @ j
-     & not (Ex A #r. Compromised(A) @ r)"
+     & not (Ex A #r. Compromised(A) @ r)
+     & not (Ex salt #r. EphemeralRevealed(salt) @ r)
+     & not (Ex cr #r. PostQuantumBroken(cr) @ r)"
+
+lemma executable_settled: exists-trace
+  "Ex C S th body answer #i #j #k.
+     ClientSettles(C, S, th, body, answer) @ i & ServerSettled(S, C, th, body, answer) @ j
+     & ReceiptVerified(S, C, body, answer) @ k
+     & not (Ex A #r. Compromised(A) @ r)
+     & not (Ex salt #r. EphemeralRevealed(salt) @ r)
+     & not (Ex cr #r. PostQuantumBroken(cr) @ r)"
 
 // Server authentication and explicit key confirmation: a client that accepts
 // agrees with that server on the transcript and on the handshake secret. The
@@ -226,25 +460,127 @@ lemma server_accepts_a_closing_once:
      ServerAcceptsClient(S, C, th, hs) @ i & ServerAcceptsClient(S, C, th, hs) @ j
      ==> #i = #j"
 
+#ifdef not PREVIEW_PQC
+
 // Client identity protection: what the closing seals stays secret unless the
-// server was compromised before the client sealed it.
+// server was compromised before the client sealed it, or the ephemeral of
+// this session leaked.
 lemma closing_stays_secret:
-  "All S sealed #i #j.
-     ClientSealed(S, sealed) @ i & K(sealed) @ j
-     ==> Ex #r. Compromised(S) @ r & #r < #i"
+  "All S salt sealed #i #j.
+     ClientSealed(S, salt, sealed) @ i & K(sealed) @ j
+     ==> (Ex #r. Compromised(S) @ r & #r < #i)
+       | (Ex #r. EphemeralRevealed(salt) @ r)"
 
 // Forward secrecy at the client: a compromise after the session recovers
-// nothing, because the key comes from two ephemerals alone.
+// nothing, because the key comes from two ephemerals alone. The ephemeral of
+// another session opens nothing of this one.
 lemma forward_secrecy_client:
-  "All S k #i #j.
-     ClientKey(S, k) @ i & K(k) @ j
-     ==> Ex #r. Compromised(S) @ r & #r < #i"
+  "All S salt k #i #j.
+     ClientKey(S, salt, k) @ i & K(k) @ j
+     ==> (Ex #r. Compromised(S) @ r & #r < #i)
+       | (Ex #r. EphemeralRevealed(salt) @ r)"
 
 // Forward secrecy at a server that admitted an identified client.
 lemma forward_secrecy_server:
-  "All S C k #i #j.
-     ServerKey(S, C, k) @ i & K(k) @ j
-     ==> Ex #r. Compromised(C) @ r & #r < #i"
+  "All S C salt k #i #j.
+     ServerKey(S, C, salt, k) @ i & K(k) @ j
+     ==> (Ex #r. Compromised(C) @ r & #r < #i)
+       | (Ex #r. EphemeralRevealed(salt) @ r)"
+
+// A client countersigns only a receipt that the server issued for this
+// transcript, so a receipt of another session fails its pin.
+lemma client_agrees_on_receipt:
+  "All C S th body answer #i.
+     ClientSettles(C, S, th, body, answer) @ i
+     ==> (Ex #j. ServerIssued(S, th, body) @ j & #j < #i)
+       | (Ex #r. Compromised(S) @ r & #r < #i)"
+
+// A server settles only the answer that the client it admitted countersigned
+// for this session and this receipt.
+lemma server_settles_with_client:
+  "All S C th body answer #i.
+     ServerSettled(S, C, th, body, answer) @ i
+     ==> (Ex #j. ClientSettles(C, S, th, body, answer) @ j & #j < #i)
+       | (Ex #r. Compromised(C) @ r & #r < #i)"
+
+// A server settles one answer for one transcript once, so a replayed closing
+// settles nothing. Each answer of the model is fresh, and the authorizer of
+// the code refuses an instrument that another session spent.
+lemma server_settles_once:
+  "All S C th body answer #i #j.
+     ServerSettled(S, C, th, body, answer) @ i & ServerSettled(S, C, th, body, answer) @ j
+     ==> #i = #j"
+
+// A receipt that verifies under both certificates proves that the server
+// issued the body for one transcript, and that the client settled that body
+// with that answer in that session with that server.
+lemma receipt_proves_agreement:
+  "All S C body answer #i.
+     ReceiptVerified(S, C, body, answer) @ i
+     ==> (Ex th #j #k. ServerIssued(S, th, body) @ j & ClientSettles(C, S, th, body, answer) @ k)
+       | (Ex #r. Compromised(S) @ r & #r < #i)
+       | (Ex #r. Compromised(C) @ r & #r < #i)"
+
+// A verified receipt proves no settlement: the server signs the receipt in its
+// reply, before it reads the closing, so a receipt verifies although the
+// server never settled.
+lemma receipt_shows_no_settlement: exists-trace
+  "Ex S C body answer #i.
+     ReceiptVerified(S, C, body, answer) @ i
+     & not (Ex th #j. ServerSettled(S, C, th, body, answer) @ j)
+     & not (Ex A #r. Compromised(A) @ r)"
+
+// The settlement answer is a bearer secret. It stays secret on the same terms
+// as the identity in the closing, until a party shows its stored receipt.
+lemma answer_stays_secret:
+  "All S salt answer #i #j.
+     ClientAnswered(S, salt, answer) @ i & K(answer) @ j
+     ==> (Ex #r. Compromised(S) @ r & #r < #i)
+       | (Ex #r. EphemeralRevealed(salt) @ r)
+       | (Ex #r. ReceiptShown(answer) @ r)"
+
+#endif
+
+#ifdef PREVIEW_PQC
+
+// In this mode the hybrid lemmas below take the place of the secrecy lemmas,
+// whose claims they imply. The settlement lemmas stay with the classical run:
+// the hybrid changes the exchange alone, and settlement rests on the
+// signatures and on the secrecy of hs that the hybrid lemmas prove.
+//
+// The hybrid claim: the key of a session needs a classical break and a
+// post-quantum break of that session, or an active attacker that held the key
+// of the server before the client accepted.
+lemma hybrid_key_needs_both_breaks:
+  "All S cr sr k #i #j.
+     ClientKey(S, <cr, sr>, k) @ i & K(k) @ j
+     ==> (Ex #r. Compromised(S) @ r & #r < #i)
+       | ((Ex #a. EphemeralRevealed(<cr, sr>) @ a) & (Ex #b. PostQuantumBroken(cr) @ b))"
+
+// The same claim at a server that admitted an identified client.
+lemma hybrid_server_key_needs_both_breaks:
+  "All S C cr sr k #i #j.
+     ServerKey(S, C, <cr, sr>, k) @ i & K(k) @ j
+     ==> (Ex #r. Compromised(C) @ r & #r < #i)
+       | ((Ex #a. EphemeralRevealed(<cr, sr>) @ a) & (Ex #b. PostQuantumBroken(cr) @ b))"
+
+// What the closing seals stays secret on the same terms as the key.
+lemma hybrid_closing_needs_both_breaks:
+  "All S cr sr sealed #i #j.
+     ClientSealed(S, <cr, sr>, sealed) @ i & K(sealed) @ j
+     ==> (Ex #r. Compromised(S) @ r & #r < #i)
+       | ((Ex #a. EphemeralRevealed(<cr, sr>) @ a) & (Ex #b. PostQuantumBroken(cr) @ b))"
+
+// The settlement answer stays secret on the same terms, until a party shows
+// its stored receipt.
+lemma hybrid_answer_needs_both_breaks:
+  "All S cr sr answer #i #j.
+     ClientAnswered(S, <cr, sr>, answer) @ i & K(answer) @ j
+     ==> (Ex #r. Compromised(S) @ r & #r < #i)
+       | ((Ex #a. EphemeralRevealed(<cr, sr>) @ a) & (Ex #b. PostQuantumBroken(cr) @ b))
+       | (Ex #r. ReceiptShown(answer) @ r)"
+
+#endif
 
 #ifdef REPLAYED_REPLY
 
@@ -252,6 +588,13 @@ lemma forward_secrecy_server:
 lemma attack_on_closing_once: exists-trace
   "Ex S C th hs #i #j.
      ServerAcceptsClient(S, C, th, hs) @ i & ServerAcceptsClient(S, C, th, hs) @ j
+     & not (#i = #j)
+     & not (Ex A #r. Compromised(A) @ r)"
+
+// With REPLAYED_REPLY, this falsifies server_settles_once.
+lemma attack_on_settles_once: exists-trace
+  "Ex S C th body answer #i #j.
+     ServerSettled(S, C, th, body, answer) @ i & ServerSettled(S, C, th, body, answer) @ j
      & not (#i = #j)
      & not (Ex A #r. Compromised(A) @ r)"
 

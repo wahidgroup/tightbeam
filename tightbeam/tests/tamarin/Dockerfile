@@ -1,6 +1,6 @@
 # Tamarin 1.12.0 and Maude 3.5.1, the version that Tamarin's own CI installs.
 # Each download is pinned by SHA-256. The proofs run with no network.
-FROM ubuntu:24.04@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
+FROM ubuntu:24.04@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3 AS tamarin
 
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates curl unzip graphviz libgmp10 libtinfo6 zlib1g libffi8 libnuma1 \
@@ -22,3 +22,30 @@ RUN set -e; \
 # A missing library or a Maude that Tamarin refuses fails the build here.
 RUN ! ldd /usr/local/bin/tamarin-prover | grep 'not found'
 RUN tamarin-prover --version
+
+# ProVerif 2.05, built from its source release, which is pinned by SHA-256.
+# The equivalence proofs run with no network.
+FROM ubuntu:24.04@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3 AS proverif-build
+
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends ca-certificates curl ocaml-nox ocamlbuild ocaml-findlib \
+	&& rm -rf /var/lib/apt/lists/*
+
+RUN set -e; \
+	cd /tmp; \
+	curl -fsSL -o proverif.tar.gz https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz; \
+	echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  proverif.tar.gz" | sha256sum -c -; \
+	tar -xzf proverif.tar.gz; \
+	cd proverif2.05; \
+	./build -nointeract; \
+	install -m 755 proverif /usr/local/bin/proverif; \
+	cd /; \
+	rm -rf /tmp/*
+
+# The run image holds the binary alone, and a missing library fails the build
+# here.
+FROM ubuntu:24.04@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3 AS proverif
+
+COPY --from=proverif-build /usr/local/bin/proverif /usr/local/bin/proverif
+RUN ! ldd /usr/local/bin/proverif | grep 'not found'
+RUN proverif -help > /dev/null

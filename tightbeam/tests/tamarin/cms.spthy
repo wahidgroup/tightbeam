@@ -7,11 +7,21 @@ begin
  * The model follows flow/cms.rs: the client seals the base secret and R to the
  * pinned key-agreement key, the server signs the transcript under its signing
  * key, and both derive the handshake secret from ee and base, salted with the
- * transcript hash. Its labels stand for the distinct labels of constants.rs.
+ * transcript hash.
  *
- * A server holds two keys of one name, and each leaks on its own. Client
- * ephemerals leak on their own too, which is how the model reaches an observer
- * that holds ee and lacks base.
+ * An identity is a name and a key in a registry, so certificate paths and
+ * the validity clock sit outside the model, and so do byte encodings. The
+ * group of the model has prime order, so invalid points and the check that
+ * a share collapses into a static key sit outside it too.
+ *
+ * A server holds two keys of one name, and each leaks on its own. The
+ * ephemerals of both sides leak on their own too, which is how the model
+ * reaches an observer that holds ee and lacks base.
+ *
+ * The model leaves out the session receipt and the hybrid exchange of
+ * preview-pqc, and hpke.spthy proves their claims for the HPKE flow alone.
+ * Under a quantum break the base of this flow opens, and its key rests on ee
+ * alone.
  *
  * Each control removes one protection, and each must give an attack:
  *
@@ -31,9 +41,26 @@ begin
  * FOCUS drops the rules an attack on authentication or on the negotiation does
  * not need, because the search on the full rule set passes the time limit. An
  * attack on authentication also gets a lemma of its own. ACCEPT_ONLY also
- * drops every rule past the moment a client accepts. Every trace of a smaller
- * rule set is a trace of the full one, so an attack there falsifies the lemma
- * it names here.
+ * drops every rule past the moment a client accepts, and NO_SERVER_LEAK drops
+ * the leak of a server ephemeral, which an attack through the client
+ * ephemeral does not need. Every trace of a smaller rule set is a trace of
+ * the full one, so an attack there falsifies the lemma it names here.
+ *
+ * Labels of constants.rs:
+ *
+ *   TIGHTBEAM_SESSION_KDF_INFO           'session'
+ *   TIGHTBEAM_C2S_KDF_INFO               'c2s'
+ *   TIGHTBEAM_CLOSING_KDF_INFO           'closing'
+ *   TIGHTBEAM_OPENING_UKM_LABEL          'opening_ukm'
+ *   TIGHTBEAM_SERVER_FINISHED_KEY_INFO   'finished_server_mac'
+ *   TIGHTBEAM_CLIENT_FINISHED_KEY_INFO   'finished_client_mac'
+ *   TIGHTBEAM_SERVER_FINISHED_DOMAIN     'finished_server'
+ *   TIGHTBEAM_CLIENT_FINISHED_DOMAIN     'finished_client'
+ *
+ * Fields of OpeningContent in transport/handshake/flow/cms.rs:
+ *
+ *   base_secret     ~base
+ *   agreement_key   R
  */
 
 builtins: diffie-hellman, signing, hashing, symmetric-encryption
@@ -138,9 +165,16 @@ rule Reveal_Ephemeral:
     [ Out(private) ]
 #endif
 
+#ifdef not FOCUS & not NO_SERVER_LEAK
+rule Reveal_Server_Ephemeral:
+    [ !ServerEphemeral(R, private) ]
+  --[ ServerEphemeralRevealed(R) ]->
+    [ Out(private) ]
+#endif
+
 rule Client_Open:
   let R = 'g'^~r
-      kek = kdf(pkKa^~x, 'kem', 'kek')
+      kek = kdf(pkKa^~x, 'kem', 'opening_ukm')
       offers = <$first, $second>
       sealed = senc(<'opening', ~base, R, sealed_offer(offers), sealed_transport($transport)>, kek)
       leg = <'g'^~x, sealed, offer_leg(offers), transport_leg($transport)>
@@ -152,26 +186,28 @@ rule Client_Open:
       Out(<'g'^~x, sealed, offers, $transport>) ]
 
 rule Server_Reply:
-  let kek = kdf(enc^ka, 'kem', 'kek')
+  let kek = kdf(enc^ka, 'kem', 'opening_ukm')
       sealed = senc(<'opening', base, R, sealed_offer(offers), sealed_transport(transport)>, kek)
       E = 'g'^~e
       certs = <$S, pk(ltk)>
       th = h(<<enc, sealed, offer_leg(offers), transport_leg(transport)>, terms_leg(<$selected, $accept>), share_leg(E), certs>)
       hs = kdf(<ee_input(share_input(R^~e)), base_input(base)>, th, 'session')
       sig = sign(server_signed(th), ltk)
-      server_tag = mac(kdf(hs, th, 'finished_server'), <th, sig>)
+      server_tag = mac(kdf(hs, th, 'finished_server_mac'), <th, sig>)
   in
     [ In(<enc, sealed, offers, transport>), Fr(~e), !Ltk($S, ltk), !Ka($S, ka) ]
   --[ ServerReplied($S, th, hs),
       Selected($selected, offers),
       ServerNegotiated($S, <offers, transport>, <$selected, $accept>) ]->
-    [ St_Server_Sent($S, R, th, hs), Out(<$selected, $accept, E, certs, sig, server_tag>) ]
+    [ St_Server_Sent($S, R, th, hs),
+      !ServerEphemeral(R, ~e),
+      Out(<$selected, $accept, E, certs, sig, server_tag>) ]
 
 rule Client_Accept_Reply:
   let certs = <S, pkS>
       th = h(<leg, terms_leg(<selected, accept>), share_leg(E), certs>)
       hs = kdf(<ee_input(share_input(E^~r)), base_input(base)>, th, 'session')
-      server_tag = mac(kdf(hs, th, 'finished_server'), <th, sig>)
+      server_tag = mac(kdf(hs, th, 'finished_server_mac'), <th, sig>)
   in
     [ St_Client_Sent(S, pkS, ~r, base, offers, transport, leg), In(<selected, accept, E, certs, sig, server_tag>) ]
   --[ Eq(verify(sig, server_signed(th), pkS), true),
@@ -184,7 +220,7 @@ rule Client_Accept_Reply:
 #else
 rule Client_Close:
   let cert = <$C, pk(ltk)>
-      tag = mac(kdf(hs, th, 'finished_client'), th)
+      tag = mac(kdf(hs, th, 'finished_client_mac'), th)
       finished = sign(client_signed(th, cert), ltk)
       closing = senc(<'identified', th, cert, ~sealed, finished, tag>, kdf(hs, th, 'closing'))
   in
@@ -196,7 +232,7 @@ rule Client_Close:
 
 rule Server_Accept:
   let cert = <C, pkC>
-      tag = mac(kdf(hs, th, 'finished_client'), th)
+      tag = mac(kdf(hs, th, 'finished_client_mac'), th)
   in
     [ St_Server_Sent($S, R, th, hs),
       In(senc(<'identified', th, cert, sealed, finished, tag>, kdf(hs, th, 'closing'))),
@@ -213,7 +249,8 @@ lemma executable: exists-trace
      ClientClosed(C, S, th, hs) @ i & ServerAcceptsClient(S, C, th, hs) @ j
      & not (Ex A #r. Compromised(A) @ r)
      & not (Ex A #r. KaCompromised(A) @ r)
-     & not (Ex R #r. EphemeralRevealed(R) @ r)"
+     & not (Ex R #r. EphemeralRevealed(R) @ r)
+     & not (Ex R #r. ServerEphemeralRevealed(R) @ r)"
 
 // The forward secrecy table says a later key-agreement compromise recovers
 // base. The model holds that row as a reachable state.
@@ -252,12 +289,15 @@ lemma server_accepts_a_closing_once:
      ServerAcceptsClient(S, C, th, hs) @ i & ServerAcceptsClient(S, C, th, hs) @ j
      ==> #i = #j"
 
-// The hybrid claim at the client. The key needs ee and base, or an active
-// attacker that held both keys of the server before the client accepted.
+// The hybrid claim at the client. The key needs ee and base: a leak of either
+// ephemeral gives ee, and only the key-agreement key opens base. An active
+// attacker that held both keys of the server before the client accepted
+// needs neither.
 lemma client_key_needs_both_secrets:
   "All S R k #i #j.
      ClientKey(S, R, k) @ i & K(k) @ j
      ==> (Ex #e #c. EphemeralRevealed(R) @ e & KaCompromised(S) @ c)
+       | (Ex #e #c. ServerEphemeralRevealed(R) @ e & KaCompromised(S) @ c)
        | (Ex #a #b. Compromised(S) @ a & KaCompromised(S) @ b & #a < #i & #b < #i)"
 
 // The same claim at a server that admitted an identified client.
@@ -265,6 +305,7 @@ lemma server_key_needs_both_secrets:
   "All S C R k #i #j.
      ServerKey(S, C, R, k) @ i & K(k) @ j
      ==> (Ex #e #c. EphemeralRevealed(R) @ e & KaCompromised(S) @ c)
+       | (Ex #e #c. ServerEphemeralRevealed(R) @ e & KaCompromised(S) @ c)
        | (Ex #r. Compromised(C) @ r & #r < #i)"
 
 // What the closing seals, the client identity among it, stays secret on the
@@ -273,6 +314,7 @@ lemma closing_stays_secret:
   "All S R sealed #i #j.
      ClientSealed(S, R, sealed) @ i & K(sealed) @ j
      ==> (Ex #e #c. EphemeralRevealed(R) @ e & KaCompromised(S) @ c)
+       | (Ex #e #c. ServerEphemeralRevealed(R) @ e & KaCompromised(S) @ c)
        | (Ex #a #b. Compromised(S) @ a & KaCompromised(S) @ b & #a < #i & #b < #i)"
 
 #ifdef FOCUS

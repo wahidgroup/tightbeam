@@ -1,0 +1,8 @@
+(* The control of the identified closing: the server answers it on one side
+   alone, so the trace shows that the server accepts it. *)
+
+const accepted, left, right: bitstring.
+
+letfun closing_key(k: bitstring) = k.
+letfun accepts_identified() = choice[left, right].
+letfun accepts_settled() = accepted.

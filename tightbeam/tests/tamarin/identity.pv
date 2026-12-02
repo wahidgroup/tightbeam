@@ -1,0 +1,168 @@
+(*
+ * The client identity of the HPKE flow of docs/handshake.md.
+ *
+ * The model follows flow/hpke.rs from the hello to the identified closing, as
+ * hpke.spthy reads it, and proves that the attacker cannot tell which of two
+ * clients closes a session. The identity of those sessions is the choice of
+ * the biprocess, and each client also runs sessions under its own identity.
+ * A client closes with or without a settlement, and the settlement seals the
+ * countersignature under k_ack inside the closing.
+ *
+ * The attacker holds the network, holds the keys of both clients, and gets a
+ * certificate for a name of its own over any key it chooses. A client closes
+ * to the honest server alone, whose key stays secret: a client shows its
+ * identity to the server it closes to, so the claim holds against every
+ * other party.
+ *
+ * A certificate is a name and a key that one authority signs, the group has
+ * prime order, and the negotiation is one fixed set of terms. Byte lengths
+ * sit outside the model, and docs/handshake.md names the signals they leave.
+ * The leak of a server ephemeral and the hybrid exchange sit in hpke.spthy
+ * alone.
+ *
+ * The run loads from a library the key of the closing and the answer of the
+ * server to each form of the closing. The proof loads identity-sealed.pvl,
+ * whose key derives below hs and whose server answers each closing alike.
+ * Each control must give a trace that tells the two sides apart:
+ *
+ *   identity-unsealed.pvl              the key is public
+ *   identity-accepts-identified.pvl    the server answers an identified
+ *                                      closing on one side alone
+ *   identity-accepts-settled.pvl       the server answers a settled closing
+ *                                      on one side alone
+ *
+ * The first shows that the seal hides the identity. The other two show that
+ * the server accepts each form, so the proof covers what the server shows.
+ *
+ * Labels of constants.rs:
+ *
+ *   TIGHTBEAM_SESSION_KDF_INFO           label_session
+ *   TIGHTBEAM_ACK_KDF_INFO               label_ack
+ *   TIGHTBEAM_CLOSING_KDF_INFO           label_closing
+ *   TIGHTBEAM_SERVER_FINISHED_KEY_INFO   label_finished_server_mac
+ *   TIGHTBEAM_CLIENT_FINISHED_KEY_INFO   label_finished_client_mac
+ *   TIGHTBEAM_CLIENT_FINISHED_DOMAIN     label_finished_client
+ *)
+
+free c: channel.
+
+type skey.
+type pkey.
+type exponent.
+type G.
+
+fun pk(skey): pkey.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; verify(sign(m, k), m, pk(k)) = true.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+fun share(G): bitstring [typeConverter].
+
+fun h(bitstring): bitstring.
+fun mac(bitstring, bitstring): bitstring.
+fun kdf(bitstring, bitstring, bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+const label_session, label_ack, label_closing: bitstring.
+const label_finished_server_mac, label_finished_client_mac, label_finished_client: bitstring.
+const tag_hello, tag_server_handshake, tag_reply, tag_identified: bitstring.
+const tag_receipt_server, tag_receipt_client: bitstring.
+const offers, transport, terms, challenge: bitstring.
+
+free S, A, B: bitstring.
+
+(* The server takes a closing of either form from a client that the authority
+   certified, and shows that it accepted. *)
+let Server(skS: skey, pkCA: pkey) =
+  in(c, (=tag_hello, cr: bitstring, R: G, offer: bitstring, carrier: bitstring));
+  new sr: bitstring;
+  new e: exponent;
+  let E = exp(g, e) in
+  let salt = (cr, sr) in
+  let hs = kdf(share(exp(R, e)), salt, label_session) in
+  let content = (tag_server_handshake, sr, E, terms) in
+  let certs = (S, pk(skS)) in
+  let th = h(((cr, R, offer, carrier), content, certs)) in
+  let sig = sign((tag_reply, h(content), th), skS) in
+  let server_tag = mac(kdf(hs, salt, label_finished_server_mac), (th, sig)) in
+  let body = (th, (terms, challenge)) in
+  out(c, (content, terms, certs, sig, server_tag));
+  out(c, (challenge, sign((tag_receipt_server, body), skS)));
+  in(c, closing: bitstring);
+  let opened = sdec(closing, closing_key(kdf(hs, salt, label_closing))) in
+  let tag = mac(kdf(hs, salt, label_finished_client_mac), th) in
+  let (=tag_identified, =th, cert: bitstring, sealed: bitstring, finished: bitstring, =tag) = opened in
+  (
+    let (C: bitstring, pkC: pkey, credential: bitstring) = cert in
+    if verify(credential, (C, pkC), pkCA) = true then
+    if verify(finished, (label_finished_client, th, h(cert)), pkC) = true then
+    out(c, accepts_identified())
+  )
+  else let (=tag_identified, =th, cert: bitstring, sealed: bitstring, finished: bitstring, =tag, sealed_ack: bitstring) = opened in
+  (
+    let (C: bitstring, pkC: pkey, credential: bitstring) = cert in
+    if verify(credential, (C, pkC), pkCA) = true then
+    if verify(finished, (label_finished_client, th, h(cert)), pkC) = true then
+    let (answer: bitstring, countersignature: bitstring) = sdec(sealed_ack, kdf(hs, salt, label_ack)) in
+    if verify(countersignature, (tag_receipt_client, body, answer), pkC) = true then
+    out(c, accepts_settled())
+  ).
+
+(* The client closes to the server whose key it holds, and settles when
+   `settle` holds. *)
+let Client(skC: skey, C: bitstring, credential: bitstring, pkS: pkey, settle: bool) =
+  new cr: bitstring;
+  new r: exponent;
+  let R = exp(g, r) in
+  out(c, (tag_hello, cr, R, offers, transport));
+  in(c, (content: bitstring, chosen: bitstring, certs: bitstring, sig: bitstring, server_tag: bitstring));
+  let (=tag_server_handshake, sr: bitstring, E: G, =chosen) = content in
+  let (=S, =pkS) = certs in
+  let th = h(((cr, R, offers, transport), content, certs)) in
+  if verify(sig, (tag_reply, h(content), th), pkS) = true then
+  let salt = (cr, sr) in
+  let hs = kdf(share(exp(E, r)), salt, label_session) in
+  if server_tag = mac(kdf(hs, salt, label_finished_server_mac), (th, sig)) then
+  let cert = (C, pk(skC), credential) in
+  let tag = mac(kdf(hs, salt, label_finished_client_mac), th) in
+  let finished = sign((label_finished_client, th, h(cert)), skC) in
+  let key = closing_key(kdf(hs, salt, label_closing)) in
+  new sealed: bitstring;
+  if settle then
+    in(c, (offered: bitstring, receipt: bitstring));
+    let body = (th, (chosen, offered)) in
+    if verify(receipt, (tag_receipt_server, body), pkS) = true then
+    new answer: bitstring;
+    let countersignature = sign((tag_receipt_client, body, answer), skC) in
+    let sealed_ack = senc((answer, countersignature), kdf(hs, salt, label_ack)) in
+    out(c, senc((tag_identified, th, cert, sealed, finished, tag, sealed_ack), key))
+  else
+    out(c, senc((tag_identified, th, cert, sealed, finished, tag), key)).
+
+(* The authority certifies any key under a name of the attacker. *)
+let Certify(skCA: skey) =
+  in(c, (E: bitstring, pkE: pkey));
+  if E <> A && E <> B && E <> S then
+  out(c, sign((E, pkE), skCA)).
+
+process
+  new skCA: skey;
+  new skS: skey;
+  new skA: skey;
+  new skB: skey;
+  let credentialA = sign((A, pk(skA)), skCA) in
+  let credentialB = sign((B, pk(skB)), skCA) in
+  out(c, (pk(skCA), pk(skS), skA, skB, credentialA, credentialB));
+  (
+    (!Server(skS, pk(skCA)))
+  | (!Client(choice[skA, skB], choice[A, B], choice[credentialA, credentialB], pk(skS), false))
+  | (!Client(choice[skA, skB], choice[A, B], choice[credentialA, credentialB], pk(skS), true))
+  | (!Client(skA, A, credentialA, pk(skS), false))
+  | (!Client(skA, A, credentialA, pk(skS), true))
+  | (!Client(skB, B, credentialB, pk(skS), false))
+  | (!Client(skB, B, credentialB, pk(skS), true))
+  | (!Certify(skCA))
+  )
