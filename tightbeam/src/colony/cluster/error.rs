@@ -27,6 +27,11 @@ pub enum ClusterError {
 	#[error("A wildcard bind needs an advertise address to federate")]
 	AdvertiseAddressRequired,
 
+	/// The gateway clock parks its thread for each sleep, so no heartbeat could
+	/// end at its timeout.
+	#[error("The gateway clock parks its thread, so no heartbeat can end at its timeout")]
+	ClockParks,
+
 	/// The URN names no servlet type that a route can answer.
 	#[error("Unknown servlet type: {:#?}")]
 	UnknownServletType(Vec<u8>),
@@ -211,6 +216,7 @@ impl ClusterError {
 			Self::LockPoisoned
 			| Self::InvalidPeerAddress
 			| Self::AdvertiseAddressRequired
+			| Self::ClockParks
 			| Self::UnknownServletType(_)
 			| Self::NoHivesAvailable(_)
 			| Self::ConnectFailed
@@ -262,6 +268,7 @@ impl ClusterError {
 			Self::LockPoisoned => "lock-poisoned",
 			Self::InvalidPeerAddress => "invalid-peer-address",
 			Self::AdvertiseAddressRequired => "advertise-address-required",
+			Self::ClockParks => "clock-parks",
 			Self::UnknownServletType(_) => "unknown-servlet-type",
 			Self::NoHivesAvailable(_) => "no-hives-available",
 			Self::ConnectFailed => "connect-failed",

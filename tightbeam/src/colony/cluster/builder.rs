@@ -93,21 +93,23 @@ impl HeartbeatConfigBuilder {
 		self
 	}
 
-	/// Set the age after which the hive registry evicts a silent hive.
+	/// Set the silence after which a failed heartbeat evicts its hive. Each
+	/// heartbeat of the gateway's loop also waits this long for its answer.
 	pub fn with_timeout(mut self, timeout: Duration) -> Self {
 		self.timeout = timeout;
 		self
 	}
 
 	/// Set the count of consecutive failures after which the cluster
-	/// unregisters a hive.
+	/// unregisters a hive. A count of 0 unregisters it at its first failure,
+	/// as 1 does.
 	pub fn with_max_failures(mut self, max: u32) -> Self {
 		self.max_failures = max;
 		self
 	}
 
-	/// Set the cap on concurrent heartbeat dials per cycle. The cap is at
-	/// least one, so each cycle dials every hive in turn (CWE-835).
+	/// Set the cap on heartbeat dials in flight at once. The cap is at least
+	/// one, so the hives of each cycle take the slots in turn (CWE-835).
 	///
 	/// # Examples
 	///

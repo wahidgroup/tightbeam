@@ -14,11 +14,15 @@ mod config;
 #[cfg(feature = "testing-fdr")]
 mod explorer;
 #[cfg(feature = "testing-fdr")]
+mod model;
+#[cfg(feature = "testing-fdr")]
 mod subsys;
 
 #[cfg(feature = "testing-fdr")]
 pub use config::*;
 #[cfg(feature = "testing-fdr")]
 pub use explorer::*;
+#[cfg(feature = "testing-fdr")]
+pub use model::{Completion, Graph, Model};
 #[cfg(feature = "testing-fdr")]
 pub use subsys::*;

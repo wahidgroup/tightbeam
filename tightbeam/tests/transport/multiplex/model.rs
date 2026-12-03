@@ -17,9 +17,6 @@
 //! - Each producer whose stream ended finishes on its own wake, over its own polls alone.
 
 use core::task::{Context, Poll, Waker};
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Wake;
@@ -27,10 +24,7 @@ use std::task::Wake;
 use futures::channel::{mpsc, oneshot};
 use tightbeam::constants::DEFAULT_HOP_BUDGET;
 use tightbeam::policy::TransitStatus;
-use tightbeam::testing::fdr::{
-	DefaultCache, DefaultRefinementChecker, Failure, FdrConfig, RefinementChecker, RefinementOutcome, Trace,
-};
-use tightbeam::testing::specs::csp::{intern, Event, Process, State};
+use tightbeam::testing::fdr::{Completion, Graph, Model};
 use tightbeam::transport::envelopes::{
 	GoAwayReason, MuxDataPackage, MuxStreamKind, ResponsePackage, TransportEnvelope,
 };
@@ -71,15 +65,6 @@ const MAX_STATES: usize = 20_000;
 
 /// The budgets of the handshake that settles the receipt of the model.
 const BUDGETS: MuxBudgets = MuxBudgets { client_to_server: 1_000_000, server_to_client: 1_000_000 };
-
-/// The outcomes of the failures and the divergences checks of one completion.
-type Outcomes = (RefinementOutcome<Failure>, RefinementOutcome<Trace>);
-
-/// The outcomes of a completion that holds in both models.
-const COMPLETES: Outcomes = (
-	RefinementOutcome::Holds { complete: true },
-	RefinementOutcome::Holds { complete: true },
-);
 
 /// One step that the reader, the writer, a caller, or the peer takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,28 +292,6 @@ impl Connection {
 		}
 	}
 
-	/// Every fact of this connection that a later step reads.
-	fn facts(&self) -> String {
-		let ids: Vec<u32> = (0..STREAMS).map(|index| self.id_of(index).unwrap_or(0)).collect();
-		let streams: Vec<&str> = self
-			.streams
-			.iter()
-			.map(|stream| match stream {
-				Stream::Absent => "absent",
-				Stream::Reserved(..) => "reserved",
-				Stream::Open(..) => "open",
-				Stream::Resolved(_) => "resolved",
-			})
-			.collect();
-
-		let callers: Vec<(bool, bool)> = self.callers.iter().map(|caller| (caller.is_some(), waits(caller))).collect();
-		let closer = self.closer.fact();
-		let writer = (waits(&self.writer), self.holds_ack);
-		let shared = self.shared.facts(ids.iter().copied());
-
-		format!("{streams:?} ids={ids:?} callers={callers:?} closer={closer} writer={writer:?} {shared}")
-	}
-
 	/// Marks each stream whose outcome arrived as resolved. The caller of an
 	/// Open reads that outcome and stops. The caller of a chunk stays, because
 	/// its own poll has to meet the end.
@@ -351,16 +314,6 @@ impl Connection {
 				}
 			}
 		}
-	}
-
-	/// Takes `step` as its party takes it, and reports whether the code let it
-	/// change the connection.
-	fn take(&mut self, step: Step) -> bool {
-		let before = self.facts();
-		self.perform(step);
-		self.observe();
-
-		self.facts() != before
 	}
 
 	/// Calls the code for `step`. A refused call returns its refusal, which
@@ -693,121 +646,59 @@ impl Reached {
 	}
 }
 
-/// Every state that the steps reach, with the edges between them.
-struct Graph {
-	states: Vec<Reached>,
-	edges: Vec<Vec<(Step, usize)>>,
+/// Every fact of a connection that a later step reads.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Facts {
+	streams: Vec<&'static str>,
+	ids: Vec<u32>,
+	/// Whether each caller holds a poll, and whether it waits on its waker.
+	callers: Vec<(bool, bool)>,
+	closer: &'static str,
+	/// Whether the writer waits on its waker, and whether it holds an ack.
+	writer: (bool, bool),
+	/// The facts of the shared state, as [`MuxShared::facts`] reads them.
+	shared: String,
 }
 
-impl Graph {
-	/// Searches breadth-first from a fresh connection. Each state replays its
-	/// path of steps, so each edge is one call into the code.
-	fn search(receipt: &StoredReceipt) -> Self {
-		let replay = |path: &[Step]| {
-			let mut connection = Connection::new(receipt);
-			for step in path {
-				connection.take(*step);
-			}
+impl Model for Connection {
+	type Step = Step;
+	type Reached = Reached;
+	type Facts = Facts;
 
-			connection
-		};
-
-		let initial = replay(&[]);
-		let mut index = HashMap::from([(initial.facts(), 0usize)]);
-		let mut states = vec![Reached::of(&initial)];
-		let mut edges = vec![Vec::new()];
-		let mut queue = VecDeque::from([(0usize, Vec::<Step>::new())]);
-
-		while let Some((from, path)) = queue.pop_front() {
-			for step in Step::all() {
-				let mut connection = replay(&path);
-				if !connection.take(step) {
-					continue;
-				}
-
-				let next = states.len();
-				let to = *index.entry(connection.facts()).or_insert(next);
-				if to == next {
-					assert!(next < MAX_STATES);
-					states.push(Reached::of(&connection));
-					edges.push(Vec::new());
-					let mut longer = path.clone();
-					longer.push(step);
-					queue.push_back((to, longer));
-				}
-
-				if let Some(from_edges) = edges.get_mut(from) {
-					from_edges.push((step, to));
-				}
-			}
-		}
-
-		Self { states, edges }
+	fn steps() -> Vec<Step> {
+		Step::all()
 	}
 
-	/// The process that starts in any state of `holds` and takes the steps
-	/// that `takes` admits, which performs `goal` on the step that meets
-	/// `done`.
-	fn completion(
-		&self,
-		holds: impl Fn(&Reached) -> bool,
-		done: impl Fn(&Reached) -> bool,
-		takes: impl Fn(Step) -> bool,
-	) -> Process {
-		let name = |index: usize| State(intern(format!("s{index}")));
-		let (goal, pick, work) = (Event("goal"), Event("pick"), Event("work"));
-		let (start, end) = (State("start"), State("end"));
-		let mut builder = Process::builder("Completion")
-			.initial_state(start)
-			.add_observable(goal)
-			.add_hidden(pick)
-			.add_hidden(work)
-			.add_terminal(end);
-
-		for (index, state) in self.states.iter().enumerate() {
-			if holds(state) {
-				builder = builder.add_transition(start, pick, name(index));
-			}
-
-			for (step, to) in self.edges.get(index).into_iter().flatten() {
-				if !takes(*step) {
-					continue;
-				}
-
-				let met = self.states.get(*to).is_some_and(&done);
-				builder = match met {
-					true => builder.add_transition(name(index), goal, end),
-					false => builder.add_transition(name(index), work, name(*to)),
-				};
-			}
-		}
-
-		builder.build().expect("the completion process builds")
+	/// Calls the code for `step`, then reads the outcome of each stream.
+	fn take(&mut self, step: Step) {
+		self.perform(step);
+		self.observe();
 	}
-}
 
-/// The spec of completion: `goal` happens, and no state can refuse it first.
-fn reaches_goal() -> Process {
-	Process::builder("ReachesGoal")
-		.initial_state(State("waiting"))
-		.add_observable(Event("goal"))
-		.add_transition(State("waiting"), Event("goal"), State("met"))
-		.add_terminal(State("met"))
-		.build()
-		.expect("the completion spec builds")
-}
+	fn facts(&self) -> Facts {
+		let ids: Vec<u32> = (0..STREAMS).map(|index| self.id_of(index).unwrap_or(0)).collect();
+		let streams: Vec<&'static str> = self
+			.streams
+			.iter()
+			.map(|stream| match stream {
+				Stream::Absent => "absent",
+				Stream::Reserved(..) => "reserved",
+				Stream::Open(..) => "open",
+				Stream::Resolved(_) => "resolved",
+			})
+			.collect();
 
-/// Whether `process` refines the completion spec in the failures and the
-/// divergences models, so no run stops or spins short of its goal.
-fn completes(process: &Process) -> Outcomes {
-	let spec = reaches_goal();
-	let config = FdrConfig { timeout_ms: u64::MAX, ..FdrConfig::default() };
-	let cache = Rc::new(RefCell::new(DefaultCache::new()));
-	let mut checker = DefaultRefinementChecker::new(process, Arc::new(config), cache);
+		let callers: Vec<(bool, bool)> = self.callers.iter().map(|caller| (caller.is_some(), waits(caller))).collect();
+		let closer = self.closer.fact();
+		let writer = (waits(&self.writer), self.holds_ack);
+		let shared = self.shared.facts(ids.iter().copied());
 
-	let failures = checker.check_failures_refinement(&spec, process);
-	let divergences = checker.check_divergence_refinement(&spec, process);
-	(failures, divergences)
+		Facts { streams, ids, callers, closer, writer, shared }
+	}
+
+	fn reached(&self) -> Reached {
+		Reached::of(self)
+	}
 }
 
 /// The receipt that a budgeted handshake settles, which a completed renewal
@@ -821,9 +712,9 @@ async fn settled_receipt() -> Result<StoredReceipt, TightBeamError> {
 }
 
 /// The graph of the model connection.
-async fn graph() -> Result<Graph, TightBeamError> {
+async fn graph() -> Result<Graph<Connection>, TightBeamError> {
 	let receipt = settled_receipt().await?;
-	Ok(Graph::search(&receipt))
+	Ok(Graph::search(|| Connection::new(&receipt), MAX_STATES))
 }
 
 /// The search reaches the floor while the ack waits on an owed chunk, a caller
@@ -833,10 +724,11 @@ async fn graph() -> Result<Graph, TightBeamError> {
 #[tokio::test]
 async fn the_connection_model_reaches_each_hazard() -> TestResult {
 	let graph = graph().await?;
-	let floored = graph.states.iter().any(|state| state.floored_while_ack_waits);
-	let parked = graph.states.iter().any(|state| state.caller_awaits_credit);
-	let stranded = (0..=CLOSER).all(|producer| graph.states.iter().any(|state| state.stranded.contains(&producer)));
-	let mut after_goaway = graph.states.iter().filter(|state| state.after_goaway);
+	let states = graph.states();
+	let floored = states.iter().any(|state| state.floored_while_ack_waits);
+	let parked = states.iter().any(|state| state.caller_awaits_credit);
+	let stranded = (0..=CLOSER).all(|producer| states.iter().any(|state| state.stranded.contains(&producer)));
+	let mut after_goaway = states.iter().filter(|state| state.after_goaway);
 	let to_resolve = after_goaway.clone().any(|state| !state.unresolved.is_empty());
 	let left_reserved = after_goaway.any(|state| state.reserved);
 
@@ -852,7 +744,7 @@ async fn the_connection_model_reaches_each_hazard() -> TestResult {
 async fn the_connection_model_ends_each_renewal() -> TestResult {
 	let graph = graph().await?;
 	let renewal = graph.completion(|state| state.in_renewal, |state| !state.in_renewal, Step::completes_work);
-	assert_eq!(completes(&renewal), COMPLETES);
+	assert_eq!(renewal, Completion::HOLDS);
 	Ok(())
 }
 
@@ -864,10 +756,10 @@ async fn the_connection_model_resolves_each_stream() -> TestResult {
 		.map(|stream| {
 			let holds = |state: &Reached| state.unresolved.contains(&stream);
 			let done = |state: &Reached| !state.unresolved.contains(&stream);
-			completes(&graph.completion(holds, done, Step::completes_work))
+			graph.completion(holds, done, Step::completes_work)
 		})
 		.collect();
-	assert_eq!(outcomes, vec![COMPLETES; STREAMS]);
+	assert_eq!(outcomes, vec![Completion::HOLDS; STREAMS]);
 	Ok(())
 }
 
@@ -881,9 +773,9 @@ async fn the_connection_model_wakes_each_producer_at_the_end_of_its_stream() -> 
 		.map(|producer| {
 			let holds = |state: &Reached| state.stranded.contains(&producer);
 			let done = |state: &Reached| !state.stranded.contains(&producer);
-			completes(&graph.completion(holds, done, Step::is_a_producer_poll))
+			graph.completion(holds, done, Step::is_a_producer_poll)
 		})
 		.collect();
-	assert_eq!(outcomes, vec![COMPLETES; CLOSER + 1]);
+	assert_eq!(outcomes, vec![Completion::HOLDS; CLOSER + 1]);
 	Ok(())
 }

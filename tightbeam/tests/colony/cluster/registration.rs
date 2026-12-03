@@ -1,9 +1,12 @@
 //! The tests of registration, control-plane refusal, and the hive lifecycle.
 
+use std::net::TcpListener;
+
 use tokio::sync::Notify;
 
-use tightbeam::colony::cluster::ClusterHeartbeat;
+use tightbeam::colony::cluster::{ClusterHeartbeat, HeartbeatCallback, HeartbeatConfigBuilder, HeartbeatEvent};
 use tightbeam::colony::hive::ServletDrainFuture;
+use tightbeam::constants::DEFAULT_HANDSHAKE_TIMEOUT;
 use tightbeam::crypto::x509::store::TrustVerification;
 use tightbeam::testing::TestFrame;
 use tightbeam::trace::AssertionValue;
@@ -889,28 +892,281 @@ tb_scenario! {
 	}
 }
 
-/// The beat of [`lease_sweep_conf`], on its manual clock.
+/// The heartbeat interval of [`silence_beat`], on the test's manual clock.
 const LEASE_BEAT: Duration = Duration::from_millis(100);
 
-/// A gateway whose leases lapse 10 ms after the last live beat, on a clock
-/// only the test moves. No count of failed beats evicts a hive, so a lease
-/// alone retires one.
-fn lease_sweep_conf(certs: &ClusterTestCerts, clock: &Arc<ParkingClock>) -> ClusterConfig {
-	let heartbeat = HeartbeatConfig::builder()
-		.with_interval(LEASE_BEAT)
-		.with_timeout(Duration::from_millis(10))
-		.with_max_failures(u32::MAX)
-		.build();
-	let clock = Arc::clone(clock) as Arc<dyn Clock>;
+/// The heartbeat timeout of the gateways that the silence tests start. A
+/// beat that waits for it ends in the second cycle after the cycle that
+/// dialed it.
+const BEAT_TIMEOUT: Duration = Duration::from_millis(150);
 
-	ClusterConfig::builder(certs.cluster_tls())
-		.with_heartbeat_config(heartbeat)
-		.with_clock(clock)
-		.build()
+/// The heartbeat of a gateway that beats every [`LEASE_BEAT`], and whose
+/// beats wait `timeout` for an answer. No count of failed beats evicts a
+/// hive, so a failure past the timeout alone retires one.
+fn silence_beat(timeout: Duration) -> HeartbeatConfigBuilder {
+	let heartbeat = HeartbeatConfig::builder().with_interval(LEASE_BEAT);
+	heartbeat.with_timeout(timeout).with_max_failures(u32::MAX)
+}
+
+/// A gateway of `certs` that beats as `heartbeat` on `clock`, which only the
+/// test moves.
+fn silence_conf(
+	certs: &ClusterTestCerts,
+	clock: &Arc<ParkingClock>,
+	heartbeat: HeartbeatConfigBuilder,
+) -> ClusterConfig {
+	let clock = Arc::clone(clock) as Arc<dyn Clock>;
+	let builder = ClusterConfig::builder(certs.cluster_tls()).with_clock(clock);
+
+	builder.with_heartbeat_config(heartbeat.build()).build()
+}
+
+/// A listener that takes each connection and never answers, beside the
+/// address that a hive registers it at.
+fn mute_listener() -> std::io::Result<(TcpListener, String)> {
+	let mute = TcpListener::bind("127.0.0.1:0")?;
+	let addr = mute.local_addr()?.to_string();
+	Ok((mute, addr))
+}
+
+/// Ends the cycle that the heartbeat of a gateway on `clock` sleeps in, and
+/// waits until the next cycle sleeps.
+///
+/// The test runtime runs one task at a time, and a cycle queues and starts
+/// its beats before it yields, so the beats of the next cycle have started
+/// when the wait ends. The heartbeat is the one loop that sleeps
+/// [`LEASE_BEAT`].
+async fn next_cycle(clock: &ParkingClock) {
+	clock.advance(LEASE_BEAT);
+	clock.parked(LEASE_BEAT).await;
+}
+
+/// A beat that its hive leaves unanswered for the timeout fails, and the
+/// failure retires the hive, whose silence passed the timeout. The listener
+/// takes the connection and never answers, and the handshake deadline lies
+/// past every advance.
+#[tokio::test]
+async fn a_beat_left_unanswered_for_the_timeout_retires_its_hive() -> TestResult {
+	let certs = cluster_certs();
+	let clock = Arc::new(ParkingClock::default());
+	let trace = TraceCollector::default();
+	let cluster = start_cluster(&trace, silence_conf(&certs, &clock, silence_beat(BEAT_TIMEOUT))).await?;
+	clock.parked(LEASE_BEAT).await;
+
+	let (mute, mute_addr) = mute_listener()?;
+	let mut client = connect_cluster(&certs, cluster.addr()).await?;
+	register_signed_hive(&mut client, &certs.key, b"mute", mute_addr).await?;
+
+	// 1. The next cycle dials the hive, and the beat waits for its timeout from there.
+	next_cycle(&clock).await;
+	clock.parked(BEAT_TIMEOUT).await;
+
+	// 2. One cycle later the beat still waits within its timeout.
+	next_cycle(&clock).await;
+	let held = trace.recorded(events::CLUSTER_HIVE_EVICTED);
+
+	// 3. The cycle after passes the timeout, so the beat fails and retires the hive.
+	next_cycle(&clock).await;
+	let evicted = || trace.recorded(events::CLUSTER_HIVE_EVICTED);
+	poll_until(50, Duration::from_millis(10), || evicted() > 0).await;
+
+	let failed = trace.recorded(events::CLUSTER_HEARTBEAT_FAILED);
+	cluster.stop();
+
+	assert_eq!((held, evicted(), failed), (0, 1, 1));
+	drop(mute);
+	Ok(())
+}
+
+/// Two beats that fail at their timeout in one wake retire their hives one
+/// after the other, and each eviction names the count of hives that its own
+/// retire left, so the two counts step down to 0.
+#[tokio::test]
+async fn each_silent_hive_names_the_count_its_retire_leaves() -> TestResult {
+	let certs = cluster_certs();
+	let clock = Arc::new(ParkingClock::default());
+	let trace = TraceCollector::default();
+	let cluster = start_cluster(&trace, silence_conf(&certs, &clock, silence_beat(BEAT_TIMEOUT))).await?;
+	clock.parked(LEASE_BEAT).await;
+
+	let (first, first_addr) = mute_listener()?;
+	let (second, second_addr) = mute_listener()?;
+	let mut client = connect_cluster(&certs, cluster.addr()).await?;
+	register_signed_hive(&mut client, &certs.key, b"mute-a", first_addr).await?;
+	register_signed_hive(&mut client, &certs.key, b"mute-b", second_addr).await?;
+
+	// 1. The next cycle dials both hives, and each beat waits for its timeout.
+	next_cycle(&clock).await;
+	clock.parked(BEAT_TIMEOUT).await;
+	clock.parked(BEAT_TIMEOUT).await;
+
+	// 2. The second cycle after passes both timeouts in one wake.
+	next_cycle(&clock).await;
+	next_cycle(&clock).await;
+	let retired = || trace.recorded(events::CLUSTER_HIVE_EVICTED);
+	poll_until(50, Duration::from_millis(10), || retired() == 2).await;
+	cluster.stop();
+
+	let evicted = recorded_values(&trace, events::CLUSTER_HIVE_EVICTED);
+	assert_eq!(evicted, [Some(AssertionValue::U64(1)), Some(AssertionValue::U64(0))]);
+	drop((first, second));
+	Ok(())
+}
+
+/// A hive that waits for the slot of a beat in flight keeps its lease.
+///
+/// The gateway beats one hive at a time, and the beat of a mute hive holds
+/// the slot from the cycle before the live hive registers. The mute hive
+/// then registers again, so both leases start at one instant. The failure
+/// of the mute beat retires the mute hive alone, and the live hive answers
+/// the beat of the slot it frees.
+#[tokio::test]
+async fn a_hive_that_waits_for_a_slot_keeps_its_lease() -> TestResult {
+	let certs = Arc::new(cluster_certs());
+	let clock = Arc::new(ParkingClock::default());
+	let trace = TraceCollector::default();
+	let live_beats = Arc::new(AtomicU64::new(0));
+	let counted = Arc::clone(&live_beats);
+	let callback: HeartbeatCallback = Arc::new(move |beat: HeartbeatEvent| {
+		if beat.success {
+			counted.fetch_add(1, Ordering::SeqCst);
+		}
+	});
+
+	let capped = silence_beat(BEAT_TIMEOUT).with_max_concurrent(NonZeroUsize::MIN);
+	let heartbeat = capped.with_callback(callback);
+	let cluster = start_cluster(&trace, silence_conf(&certs, &clock, heartbeat)).await?;
+	clock.parked(LEASE_BEAT).await;
+
+	let (mute, mute_addr) = mute_listener()?;
+	let mut client = connect_cluster(&certs, cluster.addr()).await?;
+	register_signed_hive(&mut client, &certs.key, b"mute", &mute_addr).await?;
+
+	// 1. The next cycle gives the one slot to the mute hive, whose beat waits for its timeout.
+	next_cycle(&clock).await;
+	clock.parked(BEAT_TIMEOUT).await;
+
+	// 2. Both leases start at this instant, and the live hive waits for the slot.
+	register_signed_hive(&mut client, &certs.key, b"mute", &mute_addr).await?;
+	let hive = start_ping_hive(TraceCollector::new(), Arc::clone(&certs), None).await?;
+	hive.register_with_cluster(cluster.addr()).await?;
+
+	// 3. The second cycle from here ends the mute beat, and the live hive takes the slot it frees.
+	next_cycle(&clock).await;
+	next_cycle(&clock).await;
+	let answered = poll_until(500, Duration::from_millis(10), || live_beats.load(Ordering::SeqCst) > 0).await;
+
+	let evicted = trace.recorded(events::CLUSTER_HIVE_EVICTED);
+	let registered = cluster.registry().len()?;
+	hive.stop();
+	cluster.stop();
+
+	assert_eq!((answered, evicted, registered), (true, 1, 1));
+	drop(mute);
+	Ok(())
+}
+
+/// A heartbeat timeout past the handshake allowance of the transport.
+const LONG_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A transport deadline that ends a beat before its timeout fails the beat.
+/// The first such failure comes within the timeout and counts, and the next
+/// comes past it and retires the hive. The listener takes each connection and
+/// never answers, so each handshake ends at its allowance.
+#[tokio::test]
+async fn a_failure_past_the_timeout_retires_a_hive_whose_dial_a_deadline_ends() -> TestResult {
+	let certs = cluster_certs();
+	let clock = Arc::new(ParkingClock::default());
+	let trace = TraceCollector::default();
+	let cluster = start_cluster(&trace, silence_conf(&certs, &clock, silence_beat(LONG_TIMEOUT))).await?;
+	clock.parked(LEASE_BEAT).await;
+
+	let (mute, mute_addr) = mute_listener()?;
+	let mut client = connect_cluster(&certs, cluster.addr()).await?;
+	register_signed_hive(&mut client, &certs.key, b"mute", mute_addr).await?;
+
+	// 1. The next cycle dials the hive, and its handshake waits for its allowance.
+	next_cycle(&clock).await;
+	clock.parked(DEFAULT_HANDSHAKE_TIMEOUT).await;
+
+	// 2. The allowance passes within the timeout, so the failure counts and the hive stays.
+	clock.advance(DEFAULT_HANDSHAKE_TIMEOUT);
+	let failed = || trace.recorded(events::CLUSTER_HEARTBEAT_FAILED);
+	poll_until(50, Duration::from_millis(10), || failed() == 1).await;
+	let held = trace.recorded(events::CLUSTER_HIVE_EVICTED);
+
+	// 3. A later cycle dials the hive again, and its allowance passes past the timeout.
+	next_cycle(&clock).await;
+	clock.parked(DEFAULT_HANDSHAKE_TIMEOUT).await;
+	clock.advance(DEFAULT_HANDSHAKE_TIMEOUT + LEASE_BEAT);
+	let evicted = || trace.recorded(events::CLUSTER_HIVE_EVICTED);
+	poll_until(50, Duration::from_millis(10), || evicted() > 0).await;
+	cluster.stop();
+
+	assert_eq!((held, failed(), evicted()), (0, 2, 1));
+	drop(mute);
+	Ok(())
+}
+
+/// The count of the connections that `listener` holds and never took.
+fn dials_held_by(listener: &TcpListener) -> std::io::Result<usize> {
+	listener.set_nonblocking(true)?;
+
+	let taken = core::iter::from_fn(|| listener.accept().ok());
+	Ok(taken.count())
+}
+
+/// Ends the current cycle of a gateway on `clock`, and waits until `trace`
+/// holds more failed beats than `before`. Answers the count that it holds
+/// when the wait ends.
+async fn failed_beats_after_next_cycle(clock: &ParkingClock, trace: &TraceCollector, before: usize) -> usize {
+	next_cycle(clock).await;
+
+	let failed = || trace.recorded(events::CLUSTER_HEARTBEAT_FAILED);
+	poll_until(50, Duration::from_millis(10), || failed() > before).await;
+	failed()
+}
+
+/// Cycle after cycle, a hive whose dial fails at once fails more beats while
+/// the one beat of a mute hive waits, so no beat waits on the beat of another
+/// hive, and no hive takes a second beat while its first is in flight. The
+/// mute beat settles nothing before its heartbeat timeout, which lies past
+/// every advance, so each failed beat is a beat of the other hive.
+#[tokio::test]
+async fn each_cycle_beats_a_hive_while_the_beat_of_another_waits() -> TestResult {
+	let certs = cluster_certs();
+	let clock = Arc::new(ParkingClock::default());
+	let trace = TraceCollector::default();
+	let cluster = start_cluster(&trace, silence_conf(&certs, &clock, silence_beat(Duration::from_secs(5)))).await?;
+
+	let (mute, mute_addr) = mute_listener()?;
+	let mut client = connect_cluster(&certs, cluster.addr()).await?;
+	register_signed_hive(&mut client, &certs.key, b"mute", mute_addr).await?;
+	register_signed_hive(&mut client, &certs.key, b"dead", b"127.0.0.1:1").await?;
+
+	clock.parked(LEASE_BEAT).await;
+
+	let first = failed_beats_after_next_cycle(&clock, &trace, 0).await;
+	let second = failed_beats_after_next_cycle(&clock, &trace, first).await;
+	let third = failed_beats_after_next_cycle(&clock, &trace, second).await;
+
+	cluster.stop();
+
+	let mute_dials = dials_held_by(&mute)?;
+	let failing = 0 < first && first < second && second < third;
+	assert_eq!(
+		(failing, mute_dials),
+		(true, 1),
+		"failed beats by cycle: {first}, {second}, {third}"
+	);
+
+	drop(mute);
+	Ok(())
 }
 
 /// Registers two hives at addresses where no party answers with `cluster`, as
 /// the identity of `certs`.
+#[cfg(feature = "instrument")]
 async fn register_two_dead_hives(certs: &ClusterTestCerts, cluster: &ClusterGateway) {
 	let client = connect_cluster(certs, cluster.addr()).await;
 	let mut client = client.expect("a client connects to its gateway");
@@ -918,40 +1174,6 @@ async fn register_two_dead_hives(certs: &ClusterTestCerts, cluster: &ClusterGate
 	first.expect("the gateway answers the registration of the first hive");
 	let second = register_signed_hive(&mut client, &certs.key, b"dead-b", b"127.0.0.1:2").await;
 	second.expect("the gateway answers the registration of the second hive");
-}
-
-/// Starts a gateway of `certs` under `conf` on `trace`, and registers two
-/// hives at addresses where no party answers.
-async fn gateway_with_two_dead_hives(
-	trace: &TraceCollector,
-	certs: &ClusterTestCerts,
-	conf: ClusterConfig,
-) -> ClusterGateway {
-	let cluster = start_cluster(trace, conf).await.expect("a gateway starts on a free port");
-	register_two_dead_hives(certs, &cluster).await;
-
-	cluster
-}
-
-/// One lease sweep retires two hives whose leases lapsed together. Each
-/// eviction names the count of hives that its own retire left, so the two
-/// counts step down to 0.
-#[tokio::test]
-async fn a_lease_sweep_names_the_count_each_retire_leaves() {
-	let certs = cluster_certs();
-	let clock = Arc::new(ParkingClock::default());
-	let trace = TraceCollector::default();
-	let cluster = gateway_with_two_dead_hives(&trace, &certs, lease_sweep_conf(&certs, &clock)).await;
-
-	// The beat sleeps once its sweep ends, so the second wait ends after the
-	// sweep that the advance starts.
-	clock.parked(LEASE_BEAT).await;
-	clock.advance(LEASE_BEAT);
-	clock.parked(LEASE_BEAT).await;
-	cluster.stop();
-
-	let evicted = recorded_values(&trace, events::CLUSTER_HIVE_EVICTED);
-	assert_eq!(evicted, [Some(AssertionValue::U64(1)), Some(AssertionValue::U64(0))]);
 }
 
 /// The beat of [`capped_beat_conf`], on its manual clock.
@@ -1446,8 +1668,8 @@ tb_assert_spec! {
 }
 
 // The gateway refuses a hive whose control address the heartbeat cannot
-// dial, because an admitted one would expire at the lease timeout with no
-// refusal to show for it.
+// dial, because an admitted one would leave only by its failed heartbeats,
+// with no refusal to show for it.
 tb_scenario! {
 	name: cluster_refuses_a_hive_whose_control_address_the_protocol_cannot_dial,
 	spec: ClusterUndialableHiveSpec,
