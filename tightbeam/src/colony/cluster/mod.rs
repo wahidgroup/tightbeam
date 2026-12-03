@@ -60,7 +60,7 @@ pub use peer::{AdmittedPeerAd, HopBudget, RelayTrail, WireHopBudget};
 pub use peer_table::{
 	AddressGroup, MemoryPeerStore, NotASocket, PeerAddress, PeerHint, PeerRecord, PeerStore, PeerTable,
 };
-pub use registry::{HiveEntry, HiveRegistry, SharedId};
+pub use registry::{HiveEntry, HiveRegistry, Lease, SharedId};
 pub use runtime::{ClusterGateway, FreshnessWindow};
 pub(crate) use runtime::{ColonyConfig, ColonyDialProtocol};
 pub(crate) use servlet_registry::HiveSlate;
@@ -114,14 +114,16 @@ pub(crate) const DEFAULT_MAX_FAILURES: u32 = 3;
 /// A failed heartbeat retries on the next `interval`. Eviction counts against
 /// `max_failures`, with no separate retry policy.
 pub struct HeartbeatConfig {
-	/// The time between heartbeat cycles.
+	/// The time between heartbeat cycles. Each cycle starts with the lease
+	/// sweep.
 	pub interval: Duration,
 	/// The age past which the hive registry evicts a silent hive.
 	pub timeout: Duration,
-	/// The cap on concurrent heartbeat dials in one cycle. It is at least
-	/// one, so each cycle dials every hive in turn (CWE-835).
+	/// The cap on heartbeat dials in flight at once. It is at least one, so
+	/// the hives of each cycle take the slots in turn (CWE-835).
 	pub max_concurrent: NonZeroUsize,
-	/// The count of consecutive failures that unregisters a hive.
+	/// The count of consecutive failures that unregisters a hive. A count of
+	/// 0 unregisters it at its first failure, as 1 does.
 	pub max_failures: u32,
 	/// The callback for each heartbeat result, for a monitor or a test.
 	pub on_heartbeat: Option<HeartbeatCallback>,

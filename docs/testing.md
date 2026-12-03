@@ -21,7 +21,9 @@ It drills down from [README §12](../README.md#12-testing-framework) for enginee
 - [Fuzz harness](#fuzz-harness)
 - [Code proofs](#code-proofs)
 - [Protocol models](#protocol-models)
+- [Model harness](#model-harness)
 - [Connection model](#connection-model)
+- [Lease model](#lease-model)
 - [FMEA reports](#fmea-reports)
 - [Sources](#sources)
 
@@ -740,6 +742,18 @@ A proof holds for the model, and the model is a reading of the code:
 - The rules of a model are a reading that no test checks, so a reviewer of a change to the handshake compares the code with the model.
 - The header of each model names the parts it leaves out, and fuzzing and the tests hold those parts alone.
 
+## Model harness
+
+A model drives the code under test through every state it reaches. A test reads a property over the states and the edges of that graph, and the [refinement checker](#refinement-checking) proves each completion property. `tightbeam::testing::fdr` holds the harness that the models share, under `testing-fdr`:
+
+| Item                                    | What it does                                                                                                                            |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `Model`                                 | A value of the code under test, with its steps, its facts, and what the search keeps of a state. A step that keeps the facts is no edge |
+| `Graph::search(fresh, max_states)`      | Replays each path from the model that `fresh` builds, so each edge of the graph is one call into the code                               |
+| `Graph::states`, `Graph::edges`         | What the search kept of each state, and each edge as the indices of its two states and its step                                         |
+| `Graph::completion(holds, done, takes)` | Whether each state where `holds` is true reaches one where `done` is true over the steps that `takes` admits, with no stop or spin      |
+| `Completion::HOLDS`                     | The verdicts of a completion that holds in the failures and the divergences models                                                      |
+
 ## Connection model
 
 The model in `tightbeam/tests/transport/multiplex/model.rs` checks the client side of a multiplexed connection with the [refinement checker](#refinement-checking). The code makes its states and edges: a search calls each step that the reader, the writer, or a caller takes on the shared connection state, the budget admission of a caller among them. A step that parks a party waits for its waker, so a lost wake shows as a stall. The peer sends its renewal records, a credit grant, a reply, an early end, and its GoAway, in any order. A caller closes its sink, whose trailer waits apart from the caller. The model holds these properties over every state that the search reaches:
@@ -750,6 +764,17 @@ The model in `tightbeam/tests/transport/multiplex/model.rs` checks the client si
 - A GoAway leaves no reservation unresolved.
 
 The first two are refinements over the steps that complete work, with no deadline, failure, or cancel. The third is a refinement over the polls of the producers alone. The search drives two streams, each of an Open record and one owed chunk, and runs in the integration suite under `testing-fdr`. The writer queue, the record counters, the responder side, the wire, and the cryptography stay outside the model.
+
+## Lease model
+
+The model in `tightbeam/src/colony/cluster/registry/model.rs` checks the leases of a gateway's hives. Two hives, each with one route, register, answer, and fail heartbeats, while a manual clock ticks and the sweep runs. A lease ends after two ticks of silence or at two failed heartbeats in a row. The model holds these properties over every state that the search reaches:
+
+- A hive holds a route exactly while the registry holds its entry.
+- No hive stays registered at its failure bound.
+- From each state that holds an expired hive, one sweep leaves none.
+- Silence alone retires every hive, and failures alone retire every hive.
+
+Each property has a control that removes the rule that guards it, and the check finds the state or the trace that breaks it. The model runs in the library tests under `testing-fdr`. The heartbeat dials, the transport, and the trace stay outside the model.
 
 ## FMEA reports
 

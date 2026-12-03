@@ -87,7 +87,8 @@ impl HeartbeatConfig {
 }
 
 impl HeartbeatConfigBuilder {
-	/// Set the time between heartbeat cycles.
+	/// Set the time between heartbeat cycles, which also paces the lease
+	/// sweep.
 	pub fn with_interval(mut self, interval: Duration) -> Self {
 		self.interval = interval;
 		self
@@ -100,14 +101,15 @@ impl HeartbeatConfigBuilder {
 	}
 
 	/// Set the count of consecutive failures after which the cluster
-	/// unregisters a hive.
+	/// unregisters a hive. A count of 0 unregisters it at its first failure,
+	/// as 1 does.
 	pub fn with_max_failures(mut self, max: u32) -> Self {
 		self.max_failures = max;
 		self
 	}
 
-	/// Set the cap on concurrent heartbeat dials per cycle. The cap is at
-	/// least one, so each cycle dials every hive in turn (CWE-835).
+	/// Set the cap on heartbeat dials in flight at once. The cap is at least
+	/// one, so the hives of each cycle take the slots in turn (CWE-835).
 	///
 	/// # Examples
 	///

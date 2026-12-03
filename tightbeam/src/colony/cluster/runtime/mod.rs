@@ -272,7 +272,9 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 		let config = ColonyConfig::<P>::new(config)?;
 
 		let control_window = config.control_freshness_window;
-		let registry = Arc::new(HiveRegistry::new(config.heartbeat.timeout, Arc::clone(&config.clock)));
+		let heartbeat = &config.heartbeat;
+		let registry = HiveRegistry::new(heartbeat.timeout, heartbeat.max_failures, Arc::clone(&config.clock));
+		let registry = Arc::new(registry);
 		let routes = ServletRegistry::new(config.pheromone.clone(), Arc::clone(&config.clock))
 			.with_ad_tombstone_window(control_window);
 

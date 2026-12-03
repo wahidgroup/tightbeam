@@ -834,7 +834,7 @@ pub const CLUSTER_HEARTBEAT_FAILED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "e
 /// under `colony`, once for each hive it retires.
 ///
 /// - The heartbeat failure that reaches `max_failures` retires it, after its [`CLUSTER_HEARTBEAT_FAILED`].
-/// - The heartbeat loop retires a hive whose lease expired.
+/// - The lease sweep at the start of each heartbeat cycle retires a hive whose lease expired.
 /// - The value is the count of hives in the registry that its own retire left,
 ///   as a `u64`, so the hives of one lease sweep count down.
 /// - The payload is the hive's address.

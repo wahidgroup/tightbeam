@@ -480,13 +480,23 @@ The dial list, the advertised address, the dial allowlist, the discovery table, 
 
 ### Heartbeats
 
-| `HeartbeatConfig` field | Builder method        | Default                                                                |
-| ----------------------- | --------------------- | ---------------------------------------------------------------------- |
-| `interval`              | `with_interval`       | 5 s                                                                    |
-| `timeout`               | `with_timeout`        | 15 s                                                                   |
-| `max_concurrent`        | `with_max_concurrent` | 10, a `NonZeroUsize`, so each cycle dials every hive in turn (CWE-835) |
-| `max_failures`          | `with_max_failures`   | 3                                                                      |
-| `on_heartbeat`          | `with_callback`       | `None`                                                                 |
+| `HeartbeatConfig` field | Builder method        | Default                                                             |
+| ----------------------- | --------------------- | ------------------------------------------------------------------- |
+| `interval`              | `with_interval`       | 5 s                                                                 |
+| `timeout`               | `with_timeout`        | 15 s                                                                |
+| `max_concurrent`        | `with_max_concurrent` | 10 dials in flight, a `NonZeroUsize`, so hives take turns (CWE-835) |
+| `max_failures`          | `with_max_failures`   | 3, and 0 acts as 1                                                  |
+| `on_heartbeat`          | `with_callback`       | `None`                                                              |
+
+A registered hive holds a `Lease`:
+
+- A registration grants the lease, and a live heartbeat renews it and clears its failure count.
+- The lease ends at the heartbeat failure that makes `max_failures` in a row, or at a sweep that finds it silent for longer than `timeout`.
+- Each cycle starts with the sweep, so a silent hive leaves within `timeout` plus one `interval` of its last renewal.
+- The sweep ends the heartbeat of each hive it retires.
+- Each hive with no heartbeat in flight waits for one of `max_concurrent` slots, and keeps its place across cycles until it takes one.
+- A heartbeat frees its slot when it ends. A hive that never answers holds its slot until its transport deadlines, so `max_concurrent` such hives hold every slot.
+- A heartbeat answer settles only a registration of its address under the signer it dialed.
 
 `HeartbeatCallback` is `Arc<dyn Fn(HeartbeatEvent) + Send + Sync>`, because concurrent tasks call it. A `HeartbeatEvent` carries three fields:
 
