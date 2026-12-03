@@ -813,16 +813,19 @@ pub const CLUSTER_WORK_FORWARDED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "eve
 /// assert_eq!(CLUSTER_EDGE_REFUSED.to_string(), "urn:tightbeam:event:cluster/edge-refused");
 /// ```
 pub const CLUSTER_EDGE_REFUSED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "event:cluster/edge-refused");
-/// Marks one heartbeat that a registered hive failed, as the gateway counts
-/// the failure toward the eviction of the hive. A hive fails a heartbeat when
-/// it answers a status other than `Ok` or `ResourceExhausted`, or when the
-/// dial or the exchange fails. It fires under `colony`.
+/// Marks one heartbeat that a registered hive failed. A hive fails a
+/// heartbeat when it answers a status other than `Ok` or
+/// `ResourceExhausted`, when the dial or the exchange fails, or when it
+/// leaves the heartbeat unanswered for the heartbeat `timeout`. It fires
+/// under `colony`.
 ///
 /// - The label is the name of the status in the value.
-/// - The value is the `TransitStatus` that the hive answered, or the status
-///   that a dial or an exchange fault forwards as.
+/// - The value is the `TransitStatus` that the hive answered, the status that
+///   a dial or an exchange fault forwards as, or `DeadlineExceeded` for an
+///   unanswered heartbeat.
 /// - The payload is the hive's address.
-/// - It precedes the [`CLUSTER_HIVE_EVICTED`] of the failure that reaches `max_failures`.
+/// - It precedes the [`CLUSTER_HIVE_EVICTED`] of the failure that reaches
+///   `max_failures`, and of each unanswered heartbeat.
 ///
 /// ```
 /// use tightbeam::instrumentation::events::CLUSTER_HEARTBEAT_FAILED;
@@ -834,9 +837,10 @@ pub const CLUSTER_HEARTBEAT_FAILED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "e
 /// under `colony`, once for each hive it retires.
 ///
 /// - The heartbeat failure that reaches `max_failures` retires it, after its [`CLUSTER_HEARTBEAT_FAILED`].
-/// - The lease sweep at the start of each heartbeat cycle retires a hive whose lease expired.
-/// - The value is the count of hives in the registry that its own retire left,
-///   as a `u64`, so the hives of one lease sweep count down.
+/// - A heartbeat that the hive leaves unanswered for the heartbeat `timeout`
+///   retires it, after its [`CLUSTER_HEARTBEAT_FAILED`].
+/// - The value is the count of hives in the registry that its own retire
+///   left, as a `u64`.
 /// - The payload is the hive's address.
 ///
 /// ```

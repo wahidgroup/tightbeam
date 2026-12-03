@@ -767,12 +767,12 @@ The first two are refinements over the steps that complete work, with no deadlin
 
 ## Lease model
 
-The model in `tightbeam/src/colony/cluster/registry/model.rs` checks the leases of a gateway's hives. Two hives, each with one route, register, answer, and fail heartbeats, while a manual clock ticks and the sweep runs. A lease ends after two ticks of silence or at two failed heartbeats in a row. The model holds these properties over every state that the search reaches:
+The model in `tightbeam/src/colony/cluster/registry/model.rs` checks the leases of a gateway's hives. Two hives, each with one route, register, answer heartbeats, fail them, and leave them unanswered for the timeout. A lease ends at two failed heartbeats in a row, or at one silent heartbeat. The model holds these properties over every state that the search reaches:
 
 - A hive holds a route exactly while the registry holds its entry.
 - No hive stays registered at its failure bound.
-- From each state that holds an expired hive, one sweep leaves none.
-- Silence alone retires every hive, and failures alone retire every hive.
+- A silent heartbeat retires its hive at once.
+- Silent heartbeats alone retire every hive, and failures alone retire every hive.
 
 Each property has a control that removes the rule that guards it, and the check finds the state or the trace that breaks it. The model runs in the library tests under `testing-fdr`. The heartbeat dials, the transport, and the trace stay outside the model.
 

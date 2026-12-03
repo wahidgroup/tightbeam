@@ -87,14 +87,14 @@ impl HeartbeatConfig {
 }
 
 impl HeartbeatConfigBuilder {
-	/// Set the time between heartbeat cycles, which also paces the lease
-	/// sweep.
+	/// Set the time between heartbeat cycles.
 	pub fn with_interval(mut self, interval: Duration) -> Self {
 		self.interval = interval;
 		self
 	}
 
-	/// Set the age after which the hive registry evicts a silent hive.
+	/// Set how long one heartbeat waits for the answer of its hive. A hive
+	/// that leaves a heartbeat unanswered for this long leaves the registry.
 	pub fn with_timeout(mut self, timeout: Duration) -> Self {
 		self.timeout = timeout;
 		self

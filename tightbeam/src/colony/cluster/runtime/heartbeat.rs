@@ -1,20 +1,23 @@
 //! The gateway's hive heartbeat and its pheromone evaporation loop.
 //!
 //! [`HiveBeat`] sends one signed probe to a hive. The gateway runtime spawns
-//! the loop that retires each hive whose lease expired, beats every registered
-//! hive, and settles each answer against the registries. It also spawns the
-//! loop that evaporates pheromone and prunes stale relay trails.
+//! the loop that beats every registered hive and settles each beat against
+//! the registries. It also spawns the loop that evaporates pheromone and
+//! prunes stale relay trails.
 
 use core::future::Future;
 use core::num::NonZeroUsize;
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use tokio::task::{self, AbortHandle, JoinSet};
+use tokio::task::{self, JoinSet};
 
+use crate::basis_points::BasisPoints;
 use crate::builder::TypeBuilder;
-use crate::colony::cluster::registry::BeatOutcome;
+use crate::clock::{Clock, Lapse};
+use crate::colony::cluster::registry::{Beat, BeatOutcome};
 use crate::colony::cluster::runtime::bounds::{ColonyConfig, ColonyDialProtocol, GatewayRuntimeCtx};
 use crate::colony::cluster::runtime::hop::HivePlane;
 use crate::colony::cluster::runtime::LoopFault;
@@ -84,16 +87,26 @@ impl<P: ColonyDialProtocol> HiveBeat<P> {
 			ClusterCommandResponse::Manage(_) => Err(ClusterError::MalformedResponse),
 		}
 	}
+
+	/// Sends one heartbeat to `hive` as [`Self::send`] does, and waits for
+	/// its answer for the heartbeat timeout on the gateway clock.
+	async fn beat(self, hive: &HiveEntry) -> BeatEnd {
+		let clock = Arc::clone(&self.config.clock);
+		let timeout = self.config.heartbeat.timeout;
+
+		BeatEnd::within(&*clock, timeout, self.send(hive)).await
+	}
 }
 
 impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
-	/// Settles the answer of one beat against the registration it dialed.
+	/// Settles one beat that ended against the registration it dialed.
 	///
 	/// - A live answer refreshes the lease and the utilization.
 	/// - A dead or refused answer counts one failure and traces it as [`CLUSTER_HEARTBEAT_FAILED`].
-	/// - The failure that reaches the bound retires the hive and traces [`CLUSTER_HIVE_EVICTED`].
-	/// - An answer for a registration that holds no lease traces nothing.
-	/// - The configured heartbeat callback fires for every answer.
+	/// - A silent beat traces as [`CLUSTER_HEARTBEAT_FAILED`] and retires the hive.
+	/// - Each retire traces [`CLUSTER_HIVE_EVICTED`] after the failure that caused it.
+	/// - A beat of a registration that holds no lease traces nothing.
+	/// - The configured heartbeat callback fires for every beat.
 	///
 	/// The trail of a retired hive therefore ends at its eviction. A dial fault
 	/// is the answer of its hive and settles as a failed beat, so the other
@@ -103,20 +116,14 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 	///
 	/// - [`LoopFault::Registry`] -- a registry lock is poisoned, which ends the heartbeat.
 	/// - [`LoopFault::Runtime`] -- the trace refused the failure or the eviction event.
-	fn settle_heartbeat(&self, answered: Answered) -> Result<(), LoopFault> {
-		let Answered { dialed, answer: result } = answered;
+	fn settle_heartbeat(&self, ended: Ended) -> Result<(), LoopFault> {
+		let Ended { dialed, end } = ended;
+		let beat = end.beat();
 
-		// A dial or an exchange fault fails the beat with the status it
-		// forwards as.
-		let answer = match &result {
-			Ok(heartbeat) => heartbeat.liveness(),
-			Err(error) => Err(error.forward_status()),
-		};
+		self.report_heartbeat(&dialed.address, &end, beat);
 
-		self.report_heartbeat(&dialed.address, &result, answer.is_ok());
-
-		let outcome = self.membership().settle_beat(&dialed, answer)?;
-		let (Err(status), BeatOutcome::Counted(_) | BeatOutcome::Retired { .. }) = (answer, outcome) else {
+		let outcome = self.membership().settle_beat(&dialed, beat)?;
+		let (Some(status), BeatOutcome::Counted(_) | BeatOutcome::Retired { .. }) = (beat.failure(), outcome) else {
 			return Ok(());
 		};
 
@@ -132,63 +139,36 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 		Ok(())
 	}
 
-	/// Frees the slot of one beat that ended, and settles its answer. A beat
-	/// that the sweep aborted answers nothing.
+	/// Frees the slot of one beat that ended, and settles it.
 	///
 	/// # Errors
 	///
 	/// - [`LoopFault::Runtime`] -- the beat task panicked, or the trace refused an event.
 	/// - [`LoopFault::Registry`] -- a registry lock is poisoned.
 	fn settle_joined(&self, beats: &mut Beats, joined: Joined) -> Result<(), LoopFault> {
-		let Some(answered) = beats.joined(joined)? else {
-			return Ok(());
-		};
-
-		self.settle_heartbeat(answered)
+		let ended = beats.joined(joined)?;
+		self.settle_heartbeat(ended)
 	}
 
-	/// Reports the outcome to the operator's configured callback.
-	fn report_heartbeat(&self, hive_addr: &Arc<[u8]>, result: &BeatAnswer, alive: bool) {
+	/// Reports the beat to the operator's configured callback.
+	fn report_heartbeat(&self, hive_addr: &Arc<[u8]>, end: &BeatEnd, beat: Beat) {
 		let Some(ref callback) = self.config.heartbeat.on_heartbeat else {
 			return;
 		};
 
 		callback(HeartbeatEvent {
 			hive_addr: Arc::clone(hive_addr),
-			success: alive,
-			utilization: result.as_ref().ok().map(|r| r.utilization),
+			success: beat.failure().is_none(),
+			utilization: end.utilization(),
 		});
 	}
 
-	/// Retires every hive whose lease expired, and answers the entry of each.
+	/// Runs the heartbeat of every registered hive in one task:
 	///
-	/// Each hive that lost its lease gets its own [`CLUSTER_HIVE_EVICTED`] that
-	/// names it, so an expiry stays attributable after the fact.
-	///
-	/// # Errors
-	///
-	/// - [`LoopFault::Registry`] -- a registry lock is poisoned, which ends the heartbeat.
-	/// - [`LoopFault::Runtime`] -- the trace refused an eviction event.
-	fn sweep_leases(&self) -> Result<Vec<HiveEntry>, LoopFault> {
-		let retired = self.membership().retire_stale()?;
-		for hive in &retired {
-			let evidence = Some(hive.entry.address.as_ref());
-			self.trace
-				.emit_event_with_value_and_evidence(CLUSTER_HIVE_EVICTED, "", hive.remaining, evidence)?;
-		}
-
-		Ok(retired.into_iter().map(|hive| hive.entry).collect())
-	}
-
-	/// Runs the heartbeat of every registered hive, and the sweep of their
-	/// leases, in one task:
-	///
-	/// - Each cycle starts with the sweep, so no sweep waits on a beat.
-	/// - The sweep ends the beat of each hive it retires, so a hive that left frees its slot.
-	/// - Each hive with no beat in flight then waits for one of `max_concurrent` slots.
+	/// - Each hive with no beat in flight waits for one of `max_concurrent` slots.
 	/// - A waiting hive keeps its place across cycles, so each hive gets a slot in turn.
-	/// - A beat frees its slot when it ends, so a slow beat holds one slot and no more.
-	/// - The beats and the sweep end together, so no sweep runs on leases that no beat renews.
+	/// - A beat ends at its answer or at the heartbeat timeout, and frees its slot when it ends.
+	/// - Only the end of a beat moves a lease, so a hive that waits for a slot keeps its lease.
 	///
 	/// A poisoned registry lock never clears, so it ends the heartbeat, which
 	/// records it as [`CLUSTER_LOOP_POISONED`].
@@ -212,20 +192,16 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 	/// The loop of [`Self::spawn_heartbeat`], which returns only on a fault.
 	///
 	/// Each beat settles in this loop, so the registry moves and the events of
-	/// the beats and the sweep follow one order.
+	/// the beats follow one order.
 	async fn run_heartbeat(self) -> Result<(), LoopFault> {
 		let interval = self.config.heartbeat.interval;
 		let mut beats = Beats::new(self.config.heartbeat.max_concurrent);
 
 		loop {
-			// 1. The sweep comes first, so a beat in flight delays no expiry.
-			let retired = self.sweep_leases()?;
-			beats.abort(&retired);
-
-			// 2. The cycle runs one interval from here, so a slow beat delays no later cycle.
+			// 1. The cycle runs one interval from here, so a slow beat delays no later cycle.
 			let mut tick = self.config.clock.sleep(interval);
 
-			// 3. Each beat that ended settles, and each hive with no beat in flight waits for a slot.
+			// 2. Each beat that ended settles, and each hive with no beat in flight waits for a slot.
 			while let Some(joined) = beats.try_next() {
 				self.settle_joined(&mut beats, joined)?;
 			}
@@ -233,7 +209,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 			beats.queue(self.registry.all_hives()?);
 			beats.start(&self);
 
-			// 4. Each beat settles as it ends, and its slot goes to the next hive, until the cycle ends.
+			// 3. Each beat settles as it ends, and its slot goes to the next hive, until the cycle ends.
 			loop {
 				tokio::select! {
 					() = &mut tick => break,
@@ -292,26 +268,74 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 	}
 }
 
-/// What a beat answered: the heartbeat result, or the fault that ended its
-/// dial or its exchange.
-type BeatAnswer = Result<HeartbeatResult, ClusterError>;
+/// How one beat ended.
+enum BeatEnd {
+	/// The hive answered with the heartbeat result, or the dial or the
+	/// exchange failed with the fault.
+	Answered(Result<HeartbeatResult, ClusterError>),
+	/// The heartbeat timeout passed before any answer.
+	Silent,
+}
+
+impl BeatEnd {
+	/// Waits for `answer` for `timeout` on `clock`, and answers how the beat
+	/// ended.
+	///
+	/// - The answer takes each poll before the timeout does, so an answer that
+	///   arrives in the wake where the timeout passes counts.
+	/// - A clock with no timer on the polling thread cannot bound the beat,
+	///   and the beat fails as the transport reports that lapse.
+	async fn within(
+		clock: &dyn Clock,
+		timeout: Duration,
+		answer: impl Future<Output = Result<HeartbeatResult, ClusterError>>,
+	) -> Self {
+		match clock.within(timeout, pin!(answer)).await {
+			Ok(answer) => Self::Answered(answer),
+			Err(Lapse::Passed) => Self::Silent,
+			Err(lapse @ Lapse::NoTimer) => Self::Answered(Err(ClusterError::Transport(lapse.into()))),
+		}
+	}
+
+	/// What this end is to the lease of the hive it dialed. A dial or an
+	/// exchange fault fails the beat with the status it forwards as.
+	fn beat(&self) -> Beat {
+		match self {
+			Self::Answered(Ok(result)) => match result.liveness() {
+				Ok(utilization) => Beat::Live(utilization),
+				Err(status) => Beat::Failed(status),
+			},
+			Self::Answered(Err(fault)) => Beat::Failed(fault.forward_status()),
+			Self::Silent => Beat::Silent,
+		}
+	}
+
+	/// The utilization the hive reported, when it answered with a heartbeat
+	/// result.
+	fn utilization(&self) -> Option<BasisPoints> {
+		match self {
+			Self::Answered(Ok(result)) => Some(result.utilization),
+			Self::Answered(Err(_)) | Self::Silent => None,
+		}
+	}
+}
 
 /// One ended beat task, as its join reports it.
-type Joined = Result<(task::Id, BeatAnswer), rt::JoinError>;
+type Joined = Result<(task::Id, Ended), rt::JoinError>;
 
-/// The answer of one beat, beside the registration that it dialed.
-struct Answered {
+/// The end of one beat, beside the registration that it dialed.
+struct Ended {
 	dialed: HiveEntry,
-	answer: BeatAnswer,
+	end: BeatEnd,
 }
 
 /// The beats of a gateway in flight, and the hives that wait for a slot.
 struct Beats {
-	/// Each beat in flight.
-	running: JoinSet<BeatAnswer>,
-	/// The registration that each beat in flight dialed, beside the handle
-	/// that aborts the beat, by the task of the beat.
-	dialed: HashMap<task::Id, (HiveEntry, AbortHandle)>,
+	/// Each beat in flight, which ends with the registration it dialed.
+	running: JoinSet<Ended>,
+	/// The registration that each beat in flight dialed, by the task of the
+	/// beat.
+	dialed: HashMap<task::Id, HiveEntry>,
 	/// The hives that wait for a slot, in the order they take one.
 	waiting: VecDeque<HiveEntry>,
 	/// The most beats in flight at once.
@@ -325,7 +349,7 @@ impl Beats {
 
 	/// Whether a beat of the registration `hive` is in flight.
 	fn in_flight(&self, hive: &HiveEntry) -> bool {
-		self.dialed.values().any(|(dialed, _)| dialed.same_registration(hive))
+		self.dialed.values().any(|dialed| dialed.same_registration(hive))
 	}
 
 	/// Queues each of `hives` with no beat in flight.
@@ -356,22 +380,15 @@ impl Beats {
 
 			let target = hive.clone();
 			let beat = HiveBeat::new(&ctx.config, &ctx.hive_plane);
-			self.launch(hive, async move { beat.send(&target).await });
+			self.launch(hive, async move { beat.beat(&target).await });
 		}
 	}
 
 	/// Starts `beat`, the beat of `hive`, in a slot.
-	fn launch(&mut self, hive: HiveEntry, beat: impl Future<Output = BeatAnswer> + Send + 'static) {
-		let handle = self.running.spawn(beat);
-		self.dialed.insert(handle.id(), (hive, handle));
-	}
-
-	/// Ends the beat of each registration in `retired`, so a hive that left
-	/// frees its slot.
-	fn abort(&self, retired: &[HiveEntry]) {
-		let left = |dialed: &HiveEntry| retired.iter().any(|hive| hive.same_registration(dialed));
-		let ended = self.dialed.values().filter(|(dialed, _)| left(dialed));
-		ended.for_each(|(_, handle)| handle.abort());
+	fn launch(&mut self, hive: HiveEntry, beat: impl Future<Output = BeatEnd> + Send + 'static) {
+		let dialed = hive.clone();
+		let handle = self.running.spawn(async move { Ended { dialed, end: beat.await } });
+		self.dialed.insert(handle.id(), hive);
 	}
 
 	/// The next beat to end, or `None` while no beat is in flight.
@@ -384,34 +401,35 @@ impl Beats {
 		self.running.try_join_next_with_id()
 	}
 
-	/// Frees the slot of one ended beat, and answers what the beat answered. A
-	/// beat that the sweep aborted answers nothing.
+	/// Frees the slot of one ended beat, and answers how it ended beside the
+	/// registration it dialed.
 	///
 	/// # Errors
 	///
 	/// - [`LoopFault::Runtime`] -- the beat task panicked.
-	fn joined(&mut self, joined: Joined) -> Result<Option<Answered>, LoopFault> {
-		let (id, answer) = match joined {
-			Ok(ended) => ended,
-			Err(error) => {
-				self.dialed.remove(&error.id());
-				return match error.is_cancelled() {
-					true => Ok(None),
-					false => Err(LoopFault::Runtime(TightBeamError::JoinError)),
-				};
-			}
+	fn joined(&mut self, joined: Joined) -> Result<Ended, LoopFault> {
+		let id = match &joined {
+			Ok((id, _)) => *id,
+			Err(error) => error.id(),
 		};
+		self.dialed.remove(&id);
 
-		let answered = self.dialed.remove(&id).map(|(dialed, _)| Answered { dialed, answer });
-		Ok(answered)
+		let (_, ended) = joined.map_err(|_| LoopFault::Runtime(TightBeamError::JoinError))?;
+		Ok(ended)
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use core::future::pending;
+	use core::future::{pending, ready};
+	use core::task::{Context, Poll, Waker};
+
+	use tokio::sync::oneshot;
 
 	use super::*;
+	use crate::clock::ManualClock;
+	use crate::policy::TransitStatus;
+	use crate::tb_cases;
 
 	/// The registration of `addr` under the signer that `signer` names.
 	fn hive(addr: &[u8], signer: &[u8]) -> HiveEntry {
@@ -429,48 +447,32 @@ mod tests {
 		beats.waiting.iter().map(|hive| Arc::clone(&hive.address)).collect()
 	}
 
-	/// Starts a beat that never ends for the hive that waits first.
-	fn launch_first(beats: &mut Beats) {
+	/// Starts `beat` for the hive that waits first.
+	fn launch_first(beats: &mut Beats, beat: impl Future<Output = BeatEnd> + Send + 'static) {
 		let first = beats.waiting.pop_front().expect("a hive waits for a slot");
-		beats.launch(first, pending());
-	}
-
-	/// Ends the beat of `retired`, as the sweep does, and frees its slot.
-	async fn end_beat_of(beats: &mut Beats, retired: HiveEntry) -> bool {
-		beats.abort(&[retired]);
-
-		let joined = tokio::time::timeout(Duration::from_secs(5), beats.next()).await;
-		let joined = joined.expect("the aborted beat ends at once").expect("the aborted beat joins");
-		matches!(beats.joined(joined), Ok(None))
+		beats.launch(first, beat);
 	}
 
 	/// A hive that waited through a cycle takes a slot ahead of a hive whose
 	/// beat ended, so each hive of a full queue gets a slot in turn.
 	#[tokio::test]
-	async fn a_waiting_hive_keeps_its_place_across_cycles() {
+	async fn a_waiting_hive_keeps_its_place_across_cycles() -> Result<(), LoopFault> {
 		let mut beats = Beats::new(NonZeroUsize::MIN);
 		beats.queue(snapshot());
-		launch_first(&mut beats);
+		launch_first(&mut beats, ready(BeatEnd::Silent));
 		beats.queue(snapshot());
 
-		let freed = end_beat_of(&mut beats, hive(b"hive-a", b"signer")).await;
-		launch_first(&mut beats);
+		let joined = beats.next().await.expect("the beat in flight ends");
+		let freed = beats.joined(joined)?.dialed.address;
+		launch_first(&mut beats, pending());
 		beats.queue(snapshot());
 
 		let expected = [SharedId::from(b"hive-c".as_slice()), SharedId::from(b"hive-a".as_slice())];
-		assert_eq!((freed, waiting(&beats)), (true, expected.to_vec()));
-	}
-
-	/// The sweep ends the beat of a hive it retired, so the hive frees its
-	/// slot.
-	#[tokio::test]
-	async fn the_sweep_frees_the_slot_of_a_hive_it_retired() {
-		let mut beats = Beats::new(NonZeroUsize::MIN);
-		beats.queue(snapshot());
-		launch_first(&mut beats);
-
-		let freed = end_beat_of(&mut beats, hive(b"hive-a", b"signer")).await;
-		assert_eq!((freed, beats.in_flight(&hive(b"hive-a", b"signer"))), (true, false));
+		assert_eq!(
+			(freed, waiting(&beats)),
+			(SharedId::from(b"hive-a".as_slice()), expected.to_vec())
+		);
+		Ok(())
 	}
 
 	/// A beat in flight holds back its own registration alone, so another
@@ -486,5 +488,64 @@ mod tests {
 
 		let held = beats.waiting.len();
 		assert_eq!((rebound, held), (1, 0));
+	}
+
+	/// The heartbeat timeout of a fixture beat.
+	const BEAT_TIMEOUT: Duration = Duration::from_secs(1);
+
+	/// The answer of a hive that is alive and idle.
+	fn alive() -> HeartbeatResult {
+		HeartbeatResult {
+			status: TransitStatus::Ok,
+			utilization: BasisPoints::default(),
+			active_servlets: 0,
+		}
+	}
+
+	/// Polls a beat bounded by [`BEAT_TIMEOUT`] on a manual clock once, moves
+	/// the clock by `advanced`, lets the hive answer when `answers` holds, and
+	/// polls the beat again. Answers whether the first poll waited, and what
+	/// the second poll found.
+	fn beat_after(advanced: Duration, answers: bool) -> (bool, Poll<Beat>) {
+		let manual = ManualClock::default();
+		let (answer, answered) = oneshot::channel();
+		let reply = async { answered.await.unwrap_or(Err(ClusterError::NoResponse)) };
+		let mut end = pin!(BeatEnd::within(&manual, BEAT_TIMEOUT, reply));
+		let mut context = Context::from_waker(Waker::noop());
+
+		let first = end.as_mut().poll(&mut context);
+		manual.advance(advanced);
+
+		// The hive that stays quiet keeps its sender until the second poll,
+		// so the beat reads no closed channel as an answer.
+		let quiet = match answers {
+			true => {
+				answer.send(Ok(alive())).expect("the beat holds its receiver");
+				None
+			}
+			false => Some(answer),
+		};
+
+		let second = end.as_mut().poll(&mut context).map(|end| end.beat());
+		drop(quiet);
+		(first.is_pending(), second)
+	}
+
+	// A beat ends at the first of its answer and its timeout. An answer and
+	// the timeout in one wake settle as the answer, so a beat that the hive
+	// answered never counts as silent.
+	tb_cases! {
+		fn a_beat_ends_at_the_first_of_its_answer_and_its_timeout(
+			(advanced_ms, answers, expected): (u64, bool, Poll<Beat>)
+		) {
+			let advanced = Duration::from_millis(advanced_ms);
+			assert_eq!(beat_after(advanced, answers), (true, expected));
+		}
+		cases {
+			answered_within_the_timeout => (500, true, Poll::Ready(Beat::Live(BasisPoints::default()))),
+			answered_in_the_wake_where_the_timeout_passes => (2_000, true, Poll::Ready(Beat::Live(BasisPoints::default()))),
+			unanswered_within_the_timeout => (500, false, Poll::Pending),
+			unanswered_past_the_timeout => (2_000, false, Poll::Ready(Beat::Silent)),
+		}
 	}
 }

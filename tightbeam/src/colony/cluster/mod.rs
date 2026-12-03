@@ -114,10 +114,10 @@ pub(crate) const DEFAULT_MAX_FAILURES: u32 = 3;
 /// A failed heartbeat retries on the next `interval`. Eviction counts against
 /// `max_failures`, with no separate retry policy.
 pub struct HeartbeatConfig {
-	/// The time between heartbeat cycles. Each cycle starts with the lease
-	/// sweep.
+	/// The time between heartbeat cycles.
 	pub interval: Duration,
-	/// The age past which the hive registry evicts a silent hive.
+	/// How long one heartbeat waits for the answer of its hive. A hive that
+	/// leaves a heartbeat unanswered for this long leaves the registry.
 	pub timeout: Duration,
 	/// The cap on heartbeat dials in flight at once. It is at least one, so
 	/// the hives of each cycle take the slots in turn (CWE-835).

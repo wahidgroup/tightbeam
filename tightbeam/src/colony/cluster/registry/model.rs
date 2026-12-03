@@ -1,41 +1,34 @@
 //! The leases of a gateway's hives, which the house checker reads as a model.
 //!
 //! The model is the state graph of the [`ColonyMembership`] of two hives, each
-//! with one route, on a manual clock:
+//! with one route:
 //!
-//! - From each state it reaches, a search calls each step of a hive, the clock, and the sweep.
-//! - A lease ends after two ticks of silence, or at two failed beats in a row.
-//! - A state reads each lease by its age, so the clock moves the graph through finitely many states.
+//! - From each state it reaches, a search calls each step of each hive.
+//! - A hive registers, answers a heartbeat alive, fails one, or leaves one unanswered for the timeout.
+//! - A lease ends at two failed beats in a row, or at one silent beat.
 //!
 //! The properties hold over every state and every edge:
 //!
 //! - A hive holds a route exactly while the registry holds its entry.
 //! - No hive stays registered at its failure bound.
-//! - From each state that holds an expired hive, one sweep leaves none.
-//! - Silence alone retires every hive, and failures alone retire every hive.
+//! - A silent beat retires its hive at once.
+//! - Silent beats alone retire every hive, and failures alone retire every hive.
 //!
 //! Each control removes the rule that guards one property, and the check
 //! finds the state or the trace that breaks it.
+//!
+//! [`ColonyMembership`]: super::ColonyMembership
 
-use core::time::Duration;
 use std::collections::HashMap;
 
 use super::tests::{admit, Colony, REFUSED};
-use super::SharedId;
+use super::{Beat, HiveEntry, SharedId};
 use crate::basis_points::BasisPoints;
-use crate::clock::Clock;
 use crate::colony::urn::ServletTypeKey;
-use crate::policy::TransitStatus;
 use crate::testing::fdr::{Completion, Graph, Model, RefinementOutcome};
 
 /// The control addresses of the hives of the model.
 const HIVES: [&[u8]; 2] = [b"hive-a", b"hive-b"];
-
-/// The span of one step of the clock.
-const TICK: Duration = Duration::from_secs(1);
-
-/// The ticks of silence that a lease outlives.
-const TTL_TICKS: u32 = 2;
 
 /// The failed beats in a row that end a lease of the house rules.
 const MAX_FAILURES: u32 = 2;
@@ -43,7 +36,7 @@ const MAX_FAILURES: u32 = 2;
 /// The most states that the search finds before it fails.
 const MAX_STATES: usize = 1_000;
 
-/// One step that a hive, the clock, or the sweep takes.
+/// One step that a hive takes.
 #[derive(Debug, Clone, Copy)]
 enum Step {
 	/// The hive registers with its one route, or registers again.
@@ -52,17 +45,14 @@ enum Step {
 	Answer(usize),
 	/// A heartbeat of the hive fails.
 	Fail(usize),
-	/// The clock moves one tick.
-	Tick,
-	/// The sweep judges every lease.
-	Sweep,
+	/// The hive leaves a heartbeat unanswered for the timeout.
+	Silent(usize),
 }
 
 impl Step {
-	/// Whether this step is part of silence: the clock and the sweep, with no
-	/// answer and no failure.
+	/// Whether this step is a silent beat.
 	fn is_silent(self) -> bool {
-		matches!(self, Step::Tick | Step::Sweep)
+		matches!(self, Step::Silent(_))
 	}
 
 	/// Whether this step is a failed beat.
@@ -71,15 +61,15 @@ impl Step {
 	}
 }
 
-/// How the sweep step of one model retires a hive.
+/// How the silent step of one model settles.
 #[derive(Debug, Clone, Copy)]
-enum Sweep {
+enum Silence {
 	/// Through the membership, which drops the routes of each hive it retires.
 	Membership,
 	/// Through the hive registry alone, which leaves the routes.
 	RegistryAlone,
-	/// Not at all.
-	Off,
+	/// As a failed beat, which counts toward the bound.
+	Counted,
 }
 
 /// The rules of one model, which a control weakens.
@@ -87,21 +77,21 @@ enum Sweep {
 struct Rules {
 	/// The failed beats in a row that end a lease.
 	max_failures: u32,
-	/// How the sweep step retires a hive.
-	sweep: Sweep,
+	/// How the silent step settles.
+	silence: Silence,
 }
 
 impl Rules {
 	/// The rules of the code.
-	const HOUSE: Self = Self { max_failures: MAX_FAILURES, sweep: Sweep::Membership };
+	const HOUSE: Self = Self { max_failures: MAX_FAILURES, silence: Silence::Membership };
 }
 
 /// What one state holds of one hive.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HiveState {
-	/// The lease, as its age in ticks and its count of failures, while the
-	/// registry holds an entry for the hive.
-	lease: Option<(u32, u32)>,
+	/// The count of failures of the lease, while the registry holds an entry
+	/// for the hive.
+	lease: Option<u32>,
 	/// The routes that the hive owns.
 	routes: usize,
 }
@@ -112,29 +102,29 @@ struct Snapshot(Vec<HiveState>);
 
 impl Snapshot {
 	/// The count of the leases that `holds` admits.
-	fn leases(&self, holds: impl Fn(u32, u32) -> bool) -> usize {
+	fn leases(&self, holds: impl Fn(u32) -> bool) -> usize {
 		let leases = self.0.iter().filter_map(|hive| hive.lease);
-		leases.filter(|(ticks, failures)| holds(*ticks, *failures)).count()
+		leases.filter(|failures| holds(*failures)).count()
 	}
 
 	/// The hives that the registry holds.
 	fn registered(&self) -> usize {
-		self.leases(|_, _| true)
+		self.leases(|_| true)
 	}
 
-	/// The hives that the registry holds past the timeout.
-	fn expired(&self) -> usize {
-		self.leases(|ticks, _| ticks > TTL_TICKS)
+	/// Whether the registry holds the hive at `index`.
+	fn holds(&self, index: usize) -> bool {
+		self.0.get(index).is_some_and(|hive| hive.lease.is_some())
 	}
 
 	/// The hives that the registry holds one failure short of the bound.
 	fn one_short(&self) -> usize {
-		self.leases(|_, failures| failures == MAX_FAILURES - 1)
+		self.leases(|failures| failures == MAX_FAILURES - 1)
 	}
 
 	/// The hives that the registry holds at the bound or past it.
 	fn at_bound(&self) -> usize {
-		self.leases(|_, failures| failures >= MAX_FAILURES)
+		self.leases(|failures| failures >= MAX_FAILURES)
 	}
 
 	/// The hives that hold a route with no entry, or an entry with no route.
@@ -152,24 +142,17 @@ struct Gateway {
 
 impl Gateway {
 	fn new(rules: Rules) -> Self {
-		let ttl = TICK.saturating_mul(TTL_TICKS);
-		Self { colony: Colony::with_lease(ttl, rules.max_failures), rules }
+		Self { colony: Colony::failing_at(rules.max_failures), rules }
 	}
 
 	/// What this state holds of the hive at `addr`.
 	///
-	/// The age stops one tick past the timeout, and the count stops at the
-	/// house bound. An age past the timeout, and a count at or past the house
-	/// bound, each lead to the same next state for every count that the search
-	/// reaches, which stays far below the bound of each rule set.
+	/// The count stops at the house bound. A count at or past the house bound
+	/// leads to the same next state for every count that the search reaches,
+	/// which stays far below the bound of each rule set.
 	fn hive(&self, addr: &[u8]) -> HiveState {
 		let entry = self.colony.hives.entry(addr).expect("the model never poisons the registry");
-		let now = self.colony.clock.monotonic();
-		let lease = entry.map(|entry| {
-			let silence = now.saturating_duration_since(entry.lease.renewed());
-			let ticks = u32::try_from(silence.as_secs()).unwrap_or(u32::MAX);
-			(ticks.min(TTL_TICKS + 1), entry.lease.failures().min(MAX_FAILURES))
-		});
+		let lease = entry.map(|entry| entry.lease.failures().min(MAX_FAILURES));
 
 		HiveState { lease, routes: self.routes_of(addr) }
 	}
@@ -185,35 +168,37 @@ impl Gateway {
 		entries.filter(|entry| entry.owner_id().as_ref() == addr).count()
 	}
 
-	/// The sweep of the rules.
-	fn sweep(&self) {
-		match self.rules.sweep {
-			Sweep::Membership => {
-				let retired = self.colony.membership().retire_stale();
-				retired.expect("the model never poisons a registry");
-			}
-			Sweep::RegistryAlone => {
-				self.colony.hives.evict_stale().expect("the model never poisons the registry");
-			}
-			Sweep::Off => {}
-		}
+	/// The registration of the hive at `index` that the registry holds, which
+	/// a heartbeat dials. A hive with no registration has no heartbeat.
+	fn dialed(&self, index: usize) -> Option<HiveEntry> {
+		let addr = HIVES.get(index)?;
+		self.colony.hives.entry(addr).expect("the model never poisons the registry")
 	}
 
-	/// Settles one heartbeat answer of the hive at `index`, against the
-	/// registration that the registry holds. A hive with no registration has
-	/// no heartbeat.
-	fn beat(&self, index: usize, answer: Result<BasisPoints, TransitStatus>) {
-		let Some(addr) = HIVES.get(index) else {
+	/// Settles one heartbeat of the hive at `index` that ended as `beat`.
+	fn beat(&self, index: usize, beat: Beat) {
+		let Some(dialed) = self.dialed(index) else {
 			return;
 		};
 
-		let entry = self.colony.hives.entry(addr).expect("the model never poisons the registry");
-		let Some(dialed) = entry else {
-			return;
-		};
-
-		let settled = self.colony.membership().settle_beat(&dialed, answer);
+		let settled = self.colony.membership().settle_beat(&dialed, beat);
 		settled.expect("the model never poisons a registry");
+	}
+
+	/// The silent beat of the hive at `index`, as the rules settle it.
+	fn silent(&self, index: usize) {
+		match self.rules.silence {
+			Silence::Membership => self.beat(index, Beat::Silent),
+			Silence::RegistryAlone => {
+				let Some(dialed) = self.dialed(index) else {
+					return;
+				};
+
+				let settled = self.colony.hives.settle(&dialed, Beat::Silent);
+				settled.expect("the model never poisons the registry");
+			}
+			Silence::Counted => self.beat(index, Beat::Failed(REFUSED)),
+		}
 	}
 }
 
@@ -223,9 +208,15 @@ impl Model for Gateway {
 	type Facts = Snapshot;
 
 	fn steps() -> Vec<Step> {
-		let of_hive = |index: usize| [Step::Register(index), Step::Answer(index), Step::Fail(index)];
-		let per_hive = (0..HIVES.len()).flat_map(of_hive);
-		per_hive.chain([Step::Tick, Step::Sweep]).collect()
+		let of_hive = |index: usize| {
+			[
+				Step::Register(index),
+				Step::Answer(index),
+				Step::Fail(index),
+				Step::Silent(index),
+			]
+		};
+		(0..HIVES.len()).flat_map(of_hive).collect()
 	}
 
 	fn take(&mut self, step: Step) {
@@ -237,10 +228,9 @@ impl Model for Gateway {
 
 				admit(&self.colony, addr, "ping").expect("the model admits each hive under its own signer");
 			}
-			Step::Answer(index) => self.beat(index, Ok(BasisPoints::default())),
-			Step::Fail(index) => self.beat(index, Err(REFUSED)),
-			Step::Tick => self.colony.clock.advance(TICK),
-			Step::Sweep => self.sweep(),
+			Step::Answer(index) => self.beat(index, Beat::Live(BasisPoints::default())),
+			Step::Fail(index) => self.beat(index, Beat::Failed(REFUSED)),
+			Step::Silent(index) => self.silent(index),
 		}
 	}
 
@@ -265,31 +255,39 @@ fn retires_every_hive(graph: &Graph<Gateway>, takes: impl Fn(Step) -> bool) -> C
 	graph.completion(|state| state.registered() > 0, |state| state.registered() == 0, takes)
 }
 
-/// The states that hold an expired hive and that no sweep leaves with none.
-fn missed_by_the_sweep(graph: &Graph<Gateway>) -> Vec<&Snapshot> {
+/// Each state that holds a hive whose silent beat leaves it registered,
+/// beside the index of that hive.
+fn kept_by_silence(graph: &Graph<Gateway>) -> Vec<(&Snapshot, usize)> {
 	let states = graph.states();
-	let sweeps = graph.edges().filter(|(_, step, _)| matches!(step, Step::Sweep));
-	let swept: HashMap<usize, usize> = sweeps.map(|(from, _, to)| (from, to)).collect();
-	let clears = |index: usize| {
-		let after = swept.get(&index).and_then(|to| states.get(*to));
-		after.is_some_and(|after| after.expired() == 0)
+	let silent = graph.edges().filter_map(|(from, step, to)| match step {
+		Step::Silent(index) => Some(((from, index), to)),
+		_ => None,
+	});
+	let silenced: HashMap<(usize, usize), usize> = silent.collect();
+	let retires = |from: usize, index: usize| {
+		let after = silenced.get(&(from, index)).and_then(|to| states.get(*to));
+		after.is_some_and(|after| !after.holds(index))
 	};
 
-	let expired = states.iter().enumerate().filter(|(_, state)| state.expired() > 0);
-	expired.filter(|(index, _)| !clears(*index)).map(|(_, state)| state).collect()
+	let mut kept = Vec::new();
+	for (from, state) in states.iter().enumerate() {
+		let held = (0..HIVES.len()).filter(|index| state.holds(*index));
+		kept.extend(held.filter(|index| !retires(from, *index)).map(|index| (state, index)));
+	}
+
+	kept
 }
 
-/// The search reaches both hives past the timeout at once, before their
-/// sweep, and a hive one failure short of its bound, so no property holds for
-/// want of its hazard.
+/// The search reaches both hives registered at once, and a hive one failure
+/// short of its bound, so no property holds for want of its hazard.
 #[test]
 fn the_lease_model_reaches_each_hazard() {
 	let graph = graph(Rules::HOUSE);
 	let states = graph.states();
 
-	let both_expired = states.iter().any(|state| state.expired() == HIVES.len());
+	let both_registered = states.iter().any(|state| state.registered() == HIVES.len());
 	let one_short = states.iter().any(|state| state.one_short() > 0);
-	assert_eq!((both_expired, one_short), (true, true));
+	assert_eq!((both_registered, one_short), (true, true));
 }
 
 /// Each hive holds a route exactly while the registry holds its entry.
@@ -308,16 +306,16 @@ fn the_lease_model_keeps_no_hive_at_its_bound() {
 	assert!(at_bound.is_empty(), "{at_bound:?}");
 }
 
-/// From each state that holds an expired hive, one sweep leaves none.
+/// From each state that holds a hive, its silent beat retires it at once.
 #[test]
-fn the_lease_model_sweeps_each_expired_hive_at_once() {
+fn the_lease_model_retires_each_silent_hive_at_once() {
 	let graph = graph(Rules::HOUSE);
-	let missed = missed_by_the_sweep(&graph);
-	assert!(missed.is_empty(), "{missed:?}");
+	let kept = kept_by_silence(&graph);
+	assert!(kept.is_empty(), "{kept:?}");
 }
 
-/// Silence alone retires every hive, and failures alone retire every hive,
-/// from every state that holds one.
+/// Silent beats alone retire every hive, and failures alone retire every
+/// hive, from every state that holds one.
 #[test]
 fn the_lease_model_retires_each_silent_and_each_failing_hive() {
 	let graph = graph(Rules::HOUSE);
@@ -340,23 +338,20 @@ fn the_control_with_no_failure_bound_keeps_a_failing_hive() {
 	assert!(matches!(failing.failures, RefinementOutcome::Violated(_)), "{failing:?}");
 }
 
-/// A sweep through the registry alone leaves the routes of each hive it
-/// retires.
+/// A silent beat settled through the registry alone leaves the routes of
+/// each hive it retires.
 #[test]
-fn the_control_that_sweeps_the_registry_alone_leaves_routes() {
-	let graph = graph(Rules { sweep: Sweep::RegistryAlone, ..Rules::HOUSE });
+fn the_control_that_settles_silence_in_the_registry_alone_leaves_routes() {
+	let graph = graph(Rules { silence: Silence::RegistryAlone, ..Rules::HOUSE });
 	let stranded = graph.states().iter().any(|state| state.unmatched() > 0);
 	assert!(stranded);
 }
 
-/// With no sweep, an expired hive stays past every sweep step, and silence
-/// leaves it registered.
+/// A silent beat that counts as a failure leaves its hive registered below
+/// the bound.
 #[test]
-fn the_control_with_no_sweep_keeps_a_silent_hive() {
-	let graph = graph(Rules { sweep: Sweep::Off, ..Rules::HOUSE });
-
-	let missed = missed_by_the_sweep(&graph);
-	let silent = retires_every_hive(&graph, Step::is_silent);
-	assert!(!missed.is_empty());
-	assert!(matches!(silent.failures, RefinementOutcome::Violated(_)), "{silent:?}");
+fn the_control_that_counts_silence_keeps_a_silent_hive() {
+	let graph = graph(Rules { silence: Silence::Counted, ..Rules::HOUSE });
+	let kept = kept_by_silence(&graph);
+	assert!(!kept.is_empty());
 }
