@@ -3,6 +3,7 @@
 //! through both registries as one step.
 
 use core::num::NonZeroU32;
+use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
@@ -56,15 +57,20 @@ impl HiveEntry {
 		self.address == other.address && self.signer == other.signer
 	}
 
-	/// Settles `beat` on this registration at `now` under `policy`, and
-	/// answers what the beat did to the lease. A live beat also stores the
-	/// utilization it reported.
-	fn settle(&mut self, beat: Beat, now: MonotonicInstant, policy: LeasePolicy) -> LeaseStep {
-		let step = self.lease.after(beat, now, policy);
+	/// Settles, at `now`, the heartbeat that ended with `answer` on this
+	/// registration under `policy`, and answers what it did to the lease. A
+	/// live answer also stores the utilization it reported.
+	fn settle(
+		&mut self,
+		answer: Result<BasisPoints, TransitStatus>,
+		now: MonotonicInstant,
+		policy: LeasePolicy,
+	) -> LeaseStep {
+		let step = self.lease.after(answer, now, policy);
 		if let LeaseStep::Renewed(lease) | LeaseStep::Counted(lease) = step {
 			self.lease = lease;
 		}
-		if let Beat::Live(utilization) = beat {
+		if let Ok(utilization) = answer {
 			self.utilization = utilization;
 		}
 
@@ -97,42 +103,17 @@ impl HiveEntry {
 /// heartbeats in a row failed since.
 ///
 /// - A registration grants a lease, and a live heartbeat renews it.
-/// - The heartbeat failure that reaches the bound of its registry ends it.
-/// - A heartbeat that its hive leaves unanswered for the heartbeat timeout ends it.
-/// - Only a heartbeat of the registration moves it, so a hive keeps its lease while it waits for a dial.
+/// - A failed heartbeat ends it at the failure bound of its registry, or once
+///   the hive gave no live answer for longer than the timeout of its registry.
+/// - Only a registration or the end of a heartbeat moves it, so a hive keeps
+///   its lease while it waits for a dial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lease {
 	renewed: MonotonicInstant,
 	failures: u32,
 }
 
-/// How one heartbeat ended, as the lease of the registration it dialed reads
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Beat {
-	/// The hive answered alive, with the utilization it reported.
-	Live(BasisPoints),
-	/// The hive answered dead, or the dial or the exchange failed, with the
-	/// status that the failure forwards as.
-	Failed(TransitStatus),
-	/// The hive left the heartbeat unanswered for the heartbeat timeout.
-	Silent,
-}
-
-impl Beat {
-	/// The status that this beat traces as when it is no live answer. A
-	/// silent beat traces as [`TransitStatus::DeadlineExceeded`], because the
-	/// gateway stopped its wait at the heartbeat timeout.
-	pub(crate) const fn failure(self) -> Option<TransitStatus> {
-		match self {
-			Self::Live(_) => None,
-			Self::Failed(status) => Some(status),
-			Self::Silent => Some(TransitStatus::DeadlineExceeded),
-		}
-	}
-}
-
-/// What one [`Beat`] does to a [`Lease`].
+/// What one heartbeat does to a [`Lease`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeaseStep {
 	/// A live answer renewed the lease to this one.
@@ -161,40 +142,50 @@ impl Lease {
 		self.failures
 	}
 
-	/// What `beat`, which ended at `now`, does to this lease under `policy`.
+	/// What a heartbeat that ended with `answer` does to this lease at `now`,
+	/// under `policy`.
 	///
-	/// - A live beat renews the lease at `now` and clears its count.
-	/// - A failed beat counts one more failure, and the failure that reaches the bound ends the lease.
-	/// - A silent beat ends the lease.
-	fn after(self, beat: Beat, now: MonotonicInstant, policy: LeasePolicy) -> LeaseStep {
-		match beat {
-			Beat::Live(_) => LeaseStep::Renewed(Self::granted(now)),
-			Beat::Failed(_) => match policy.counted(self.failures) {
-				Some(failures) => LeaseStep::Counted(Self { failures, ..self }),
-				None => LeaseStep::Retired,
-			},
-			Beat::Silent => LeaseStep::Retired,
+	/// - A live answer renews the lease at `now` and clears its count.
+	/// - A failure counts one more, and ends the lease at the bound, or past
+	///   the timeout since the last renewal.
+	fn after(
+		self,
+		answer: Result<BasisPoints, TransitStatus>,
+		now: MonotonicInstant,
+		policy: LeasePolicy,
+	) -> LeaseStep {
+		if answer.is_ok() {
+			return LeaseStep::Renewed(Self::granted(now));
+		}
+
+		let silence = now.saturating_duration_since(self.renewed);
+		match policy.counted(self.failures) {
+			Some(failures) if !policy.expired(silence) => LeaseStep::Counted(Self { failures, ..self }),
+			_ => LeaseStep::Retired,
 		}
 	}
 }
 
-/// The failure bound of every lease in one registry.
+/// The bounds of every lease in one registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LeasePolicy {
+	/// The silence after which a failed heartbeat ends a lease.
+	timeout: Duration,
 	/// The count of heartbeats in a row whose failure ends a lease.
 	max_failures: NonZeroU32,
 }
 
 impl LeasePolicy {
-	/// The bound of a lease that ends at `max_failures` failed heartbeats in a
-	/// row. A bound of 0 ends a lease at its first failure, as 1 does.
-	const fn new(max_failures: u32) -> Self {
+	/// The bounds of a lease that a failed heartbeat ends after `timeout` of
+	/// silence, or at `max_failures` failed heartbeats in a row. A bound of 0
+	/// ends a lease at its first failure, as 1 does.
+	const fn new(timeout: Duration, max_failures: u32) -> Self {
 		let max_failures = match NonZeroU32::new(max_failures) {
 			Some(max_failures) => max_failures,
 			None => NonZeroU32::MIN,
 		};
 
-		Self { max_failures }
+		Self { timeout, max_failures }
 	}
 
 	/// The count after one more failure, or `None` when that failure reaches
@@ -202,6 +193,12 @@ impl LeasePolicy {
 	fn counted(self, failures: u32) -> Option<u32> {
 		let counted = failures.saturating_add(1);
 		(counted < self.max_failures.get()).then_some(counted)
+	}
+
+	/// Whether a lease silent for `silence` expired. A lease exactly at the
+	/// timeout holds.
+	fn expired(self, silence: Duration) -> bool {
+		silence > self.timeout
 	}
 }
 
@@ -251,21 +248,21 @@ impl Members {
 		self.hives.get(hive_id).cloned()
 	}
 
-	/// Settles `beat`, which ended at `now`, on `dialed`, the registration
-	/// that the heartbeat dialed, and removes the hive whose lease the beat
+	/// Settles, at `now`, the heartbeat that ended with `answer` on `dialed`,
+	/// the registration that it dialed, and removes the hive whose lease it
 	/// ends. A hive that left, or an address that another signer holds,
 	/// answers `None`.
 	fn settle(
 		&mut self,
 		dialed: &HiveEntry,
-		beat: Beat,
+		answer: Result<BasisPoints, TransitStatus>,
 		now: MonotonicInstant,
 		policy: LeasePolicy,
 	) -> Option<LeaseStep> {
 		let address = dialed.address.as_ref();
 		let entry = self.hives.get_mut(address).filter(|held| held.same_registration(dialed))?;
 
-		let step = entry.settle(beat, now, policy);
+		let step = entry.settle(answer, now, policy);
 		if step == LeaseStep::Retired {
 			self.hives.remove(address);
 		}
@@ -309,11 +306,12 @@ pub struct HiveRegistry {
 }
 
 impl HiveRegistry {
-	/// Creates a registry that evicts a hive whose heartbeats fail
-	/// `max_failures` times in a row, and that stamps each lease on `clock`.
-	/// A `max_failures` of 0 evicts a hive at its first failure, as 1 does.
-	pub fn new(max_failures: u32, clock: Arc<dyn Clock>) -> Self {
-		let policy = LeasePolicy::new(max_failures);
+	/// Creates a registry that evicts a hive at a failed heartbeat once it
+	/// gave no live answer for longer than `timeout`, or at `max_failures`
+	/// failed heartbeats in a row, judged on `clock`. A `max_failures` of 0
+	/// evicts a hive at its first failure, as 1 does.
+	pub fn new(timeout: Duration, max_failures: u32, clock: Arc<dyn Clock>) -> Self {
+		let policy = LeasePolicy::new(timeout, max_failures);
 		Self { members: RwLock::new(Members::default()), policy, clock }
 	}
 
@@ -431,17 +429,21 @@ impl HiveRegistry {
 		Ok(self.members.write()?.remove(hive_id))
 	}
 
-	/// Settles `beat` on `dialed`, the registration that the heartbeat
-	/// dialed, at the instant of the registry's clock, and removes the hive
-	/// whose lease the beat ends. A registration that holds no lease answers
-	/// `None`.
+	/// Settles the heartbeat that ended with `answer` on `dialed`, the
+	/// registration that it dialed, at the instant of the registry's clock,
+	/// and removes the hive whose lease it ends. A registration that holds no
+	/// lease answers `None`.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the member table is poisoned.
-	fn settle(&self, dialed: &HiveEntry, beat: Beat) -> Result<Option<LeaseStep>, ClusterError> {
+	fn settle(
+		&self,
+		dialed: &HiveEntry,
+		answer: Result<BasisPoints, TransitStatus>,
+	) -> Result<Option<LeaseStep>, ClusterError> {
 		let now = self.clock.monotonic();
-		Ok(self.members.write()?.settle(dialed, beat, now, self.policy))
+		Ok(self.members.write()?.settle(dialed, answer, now, self.policy))
 	}
 
 	/// A snapshot of every registered hive.
@@ -474,21 +476,20 @@ impl HiveRegistry {
 	}
 }
 
-/// What one heartbeat answer does to the membership of the registration it
-/// dialed.
+/// What one heartbeat does to the membership of the registration it dialed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BeatOutcome {
 	/// The hive answered alive, so its lease renewed and its count cleared.
 	Renewed,
-	/// The hive answered dead or refused, and the failure counted. The hive
-	/// stays below the bound with this many failures.
+	/// The heartbeat failed, and the failure counted. The hive stays below
+	/// the bound with this many failures.
 	Counted(u32),
-	/// The failure reached the bound, or the hive left the heartbeat
-	/// unanswered, so the hive left with its routes. `remaining` is the count
-	/// of hives in the registry after the retire.
+	/// The failure reached the bound, or came past the timeout since the last
+	/// renewal, so the hive left with its routes. `remaining` is the count of
+	/// hives in the registry after the retire.
 	Retired { remaining: usize },
 	/// The registration that the heartbeat dialed holds no lease, because the
-	/// hive left or another signer holds its address. The answer settles
+	/// hive left or another signer holds its address. The heartbeat settles
 	/// nothing.
 	Unregistered,
 }
@@ -592,10 +593,9 @@ impl<'a> ColonyMembership<'a> {
 	/// heartbeat dialed.
 	///
 	/// - A live answer renews the lease, stores the utilization it carries, and clears the failure count.
-	/// - A dead or refused answer counts one failure, and the failure that
-	///   reaches the bound of the lease retires the hive with every route it
-	///   owned.
-	/// - A silent heartbeat retires the hive with every route it owned.
+	/// - Any other end counts one failure. The failure that reaches the bound,
+	///   or that comes past the timeout since the last renewal, retires the hive
+	///   with every route it owned.
 	/// - A heartbeat of a registration that holds no lease settles nothing, so
 	///   a heartbeat that outlives its hive never counts against another
 	///   signer that holds the address later (CWE-367).
@@ -606,10 +606,14 @@ impl<'a> ColonyMembership<'a> {
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- either registry is poisoned.
-	pub(crate) fn settle_beat(&self, dialed: &HiveEntry, beat: Beat) -> Result<BeatOutcome, ClusterError> {
+	pub(crate) fn settle_beat(
+		&self,
+		dialed: &HiveEntry,
+		answer: Result<BasisPoints, TransitStatus>,
+	) -> Result<BeatOutcome, ClusterError> {
 		let _admission = self.hold_admission();
 
-		let settled = match self.hives.settle(dialed, beat)? {
+		let settled = match self.hives.settle(dialed, answer)? {
 			None => BeatOutcome::Unregistered,
 			Some(LeaseStep::Renewed(_)) => BeatOutcome::Renewed,
 			Some(LeaseStep::Counted(lease)) => BeatOutcome::Counted(lease.failures()),
@@ -640,7 +644,6 @@ mod model;
 mod tests {
 	use core::mem::discriminant;
 	use core::str::from_utf8;
-	use core::time::Duration;
 
 	use super::*;
 	use crate::clock::ManualClock;
@@ -653,19 +656,22 @@ mod tests {
 	use crate::testing::TestResult;
 	use crate::x509::ext::pkix::SubjectKeyIdentifier;
 
+	/// The silence after which a failed beat ends a fixture lease.
+	const TTL: Duration = Duration::from_secs(15);
+
 	/// The count of failed beats in a row that ends a fixture lease.
 	const MAX_FAILURES: u32 = 3;
 
-	/// A hive registry whose lease ends at `max_failures` failed beats,
-	/// beside the manual clock it reads.
-	fn hive_registry_on(max_failures: u32) -> (HiveRegistry, Arc<ManualClock>) {
+	/// A hive registry whose lease a failed beat ends after `ttl` of silence,
+	/// or at `max_failures` failed beats, beside the manual clock it reads.
+	fn hive_registry_on(ttl: Duration, max_failures: u32) -> (HiveRegistry, Arc<ManualClock>) {
 		let clock = TestClock::manual();
-		(HiveRegistry::new(max_failures, TestClock::erased(&clock)), clock)
+		(HiveRegistry::new(ttl, max_failures, TestClock::erased(&clock)), clock)
 	}
 
 	/// A hive registry with the fixture lease, on a manual clock.
 	fn hive_registry() -> HiveRegistry {
-		hive_registry_on(MAX_FAILURES).0
+		hive_registry_on(TTL, MAX_FAILURES).0
 	}
 
 	/// A signer named by the subject key identifier `id`.
@@ -708,19 +714,25 @@ mod tests {
 		pub(super) hives: HiveRegistry,
 		pub(super) servlets: ServletRegistry,
 		admission: Mutex<()>,
-		clock: Arc<ManualClock>,
+		pub(super) clock: Arc<ManualClock>,
 	}
 
 	impl Colony {
 		/// The registries of a gateway under the fixture lease.
 		fn new() -> Self {
-			Self::failing_at(MAX_FAILURES)
+			Self::with_lease(TTL, MAX_FAILURES)
 		}
 
 		/// The registries of a gateway whose lease ends at `max_failures`
 		/// failed beats in a row.
-		pub(super) fn failing_at(max_failures: u32) -> Self {
-			let (hives, clock) = hive_registry_on(max_failures);
+		fn failing_at(max_failures: u32) -> Self {
+			Self::with_lease(TTL, max_failures)
+		}
+
+		/// The registries of a gateway whose lease a failed beat ends after
+		/// `ttl` of silence, or at `max_failures` failed beats in a row.
+		pub(super) fn with_lease(ttl: Duration, max_failures: u32) -> Self {
+			let (hives, clock) = hive_registry_on(ttl, max_failures);
 			Self { hives, servlets: ServletRegistry::fixture(), admission: Mutex::new(()), clock }
 		}
 
@@ -793,42 +805,41 @@ mod tests {
 
 		let membership = colony.membership();
 		let dialed = colony.dialed(b"hive1");
-		membership.settle_beat(&dialed, Beat::Failed(REFUSED))?;
-		membership.settle_beat(&dialed, Beat::Failed(REFUSED))?;
+		membership.settle_beat(&dialed, Err(REFUSED))?;
+		membership.settle_beat(&dialed, Err(REFUSED))?;
 
 		assert_eq!((colony.hives.len()?, colony.servlets.len()?), (0, 0));
 		Ok(())
 	}
 
-	/// One beat with no live answer: the registration it dialed, how it ended,
-	/// the failure bound, what it settled, and the hives and the routes that
-	/// it left of two.
-	type Unanswered = (Dialed, Beat, u32, BeatOutcome, (usize, usize));
+	/// One failed beat: the registration it dialed, the failure bound, the
+	/// seconds since the registration, what it settled, and the hives and the
+	/// routes that it left of two.
+	type Failed = (Dialed, u32, u64, BeatOutcome, (usize, usize));
 
-	// A failure below the bound counts and keeps the hive. The failure that
-	// reaches it, or a silent beat at any count, retires the hive with its
-	// route, and names the hives that the retire left. A beat of a
-	// registration the registry does not hold, at a free address or at one
-	// that another signer holds, settles nothing.
+	// A failure below the bound and within the timeout counts and keeps the
+	// hive. The failure that reaches the bound, or that comes past the
+	// timeout, retires the hive with its route, and names the hives that the
+	// retire left. A failure of a registration the registry does not hold, at
+	// a free address or at one that another signer holds, settles nothing.
 	tb_cases! {
-		fn a_beat_with_no_live_answer((dialed, beat, max_failures, expected, left): Unanswered) -> TestResult {
+		fn a_failed_beat((dialed, max_failures, silence, expected, left): Failed) -> TestResult {
 			let colony = Colony::failing_at(max_failures);
 			admit_hives(&colony, &[b"hive1", b"hive2"]);
+			colony.clock.advance(Duration::from_secs(silence));
 
 			let dialed = dialed.entry(&colony);
-			let settled = colony.membership().settle_beat(&dialed, beat)?;
+			let settled = colony.membership().settle_beat(&dialed, Err(REFUSED))?;
 			let after = (colony.hives.len()?, colony.servlets.len()?);
 			assert_eq!((settled, after), (expected, left));
 			Ok(())
 		}
 		cases {
-			failed_below_the_bound_counts => (Dialed::Held(b"hive1"), Beat::Failed(REFUSED), 2, BeatOutcome::Counted(1), (2, 2)),
-			failed_at_the_bound_retires => (Dialed::Held(b"hive1"), Beat::Failed(REFUSED), 1, BeatOutcome::Retired { remaining: 1 }, (1, 1)),
-			silent_below_the_bound_retires => (Dialed::Held(b"hive1"), Beat::Silent, 2, BeatOutcome::Retired { remaining: 1 }, (1, 1)),
-			failed_of_an_unregistered_hive_settles_nothing => (Dialed::Absent(b"hive9"), Beat::Failed(REFUSED), 1, BeatOutcome::Unregistered, (2, 2)),
-			silent_of_an_unregistered_hive_settles_nothing => (Dialed::Absent(b"hive9"), Beat::Silent, 1, BeatOutcome::Unregistered, (2, 2)),
-			failed_of_a_rebound_address_settles_nothing => (Dialed::Rebound(b"hive1"), Beat::Failed(REFUSED), 1, BeatOutcome::Unregistered, (2, 2)),
-			silent_of_a_rebound_address_settles_nothing => (Dialed::Rebound(b"hive1"), Beat::Silent, 1, BeatOutcome::Unregistered, (2, 2)),
+			below_the_bound_within_the_timeout_counts => (Dialed::Held(b"hive1"), 2, 1, BeatOutcome::Counted(1), (2, 2)),
+			at_the_bound_retires => (Dialed::Held(b"hive1"), 1, 1, BeatOutcome::Retired { remaining: 1 }, (1, 1)),
+			past_the_timeout_retires_below_the_bound => (Dialed::Held(b"hive1"), 2, 16, BeatOutcome::Retired { remaining: 1 }, (1, 1)),
+			of_an_unregistered_hive_settles_nothing => (Dialed::Absent(b"hive9"), 1, 16, BeatOutcome::Unregistered, (2, 2)),
+			of_a_rebound_address_settles_nothing => (Dialed::Rebound(b"hive1"), 1, 16, BeatOutcome::Unregistered, (2, 2)),
 		}
 	}
 
@@ -845,7 +856,7 @@ mod tests {
 			colony.clock.advance(Duration::from_secs(1));
 
 			let dialed = dialed.entry(&colony);
-			let settled = colony.membership().settle_beat(&dialed, Beat::Live(crate::bps!(5000)))?;
+			let settled = colony.membership().settle_beat(&dialed, Ok(crate::bps!(5000)))?;
 
 			let held = colony.dialed(b"hive1");
 			let expected = (BeatOutcome::Unregistered, granted, BasisPoints::default());
@@ -864,7 +875,7 @@ mod tests {
 		let colony = Colony::new();
 		admit_hives(&colony, &[b"hive1"]);
 		let dialed = colony.dialed(b"hive1");
-		colony.membership().settle_beat(&dialed, Beat::Live(crate::bps!(5000)))?;
+		colony.membership().settle_beat(&dialed, Ok(crate::bps!(5000)))?;
 
 		let hives = colony.hives.all_hives()?.into_iter();
 		let utilization: Vec<BasisPoints> = hives.map(|hive| hive.utilization).collect();
@@ -881,11 +892,27 @@ mod tests {
 
 		let membership = colony.membership();
 		let dialed = colony.dialed(b"hive1");
-		membership.settle_beat(&dialed, Beat::Failed(REFUSED))?;
-		membership.settle_beat(&dialed, Beat::Live(BasisPoints::default()))?;
+		membership.settle_beat(&dialed, Err(REFUSED))?;
+		membership.settle_beat(&dialed, Ok(BasisPoints::default()))?;
 
-		let settled = membership.settle_beat(&dialed, Beat::Failed(REFUSED))?;
+		let settled = membership.settle_beat(&dialed, Err(REFUSED))?;
 		assert_eq!(settled, BeatOutcome::Counted(1));
+		Ok(())
+	}
+
+	/// A registration grants a fresh lease, so a beat dialed before it that
+	/// fails after it reads the silence since the registration, and counts.
+	#[test]
+	fn a_failure_after_a_registration_reads_the_silence_since_it() -> TestResult {
+		let colony = Colony::new();
+		admit_hives(&colony, &[b"hive1"]);
+		let dialed = colony.dialed(b"hive1");
+
+		colony.clock.advance(TTL + Duration::from_secs(1));
+		admit_hives(&colony, &[b"hive1"]);
+
+		let settled = colony.membership().settle_beat(&dialed, Err(REFUSED))?;
+		assert_eq!((settled, colony.hives.len()?), (BeatOutcome::Counted(1), 1));
 		Ok(())
 	}
 
@@ -937,8 +964,13 @@ mod tests {
 		Ok(())
 	}
 
-	/// The bound of the lease table: 2 failed beats in a row.
-	const TABLE_POLICY: LeasePolicy = LeasePolicy::new(2);
+	/// The policy of the lease table: a timeout of 2 seconds, and a bound of
+	/// 2 failed beats in a row.
+	const TABLE_POLICY: LeasePolicy = LeasePolicy::new(Duration::from_secs(2), 2);
+
+	/// One cell of the lease table: the count of the lease, the seconds since
+	/// its renewal, the answer of the beat, and what the beat leaves.
+	type Cell = (u32, u64, Result<BasisPoints, TransitStatus>, Leaves);
 
 	/// What one cell of the lease table leaves.
 	#[derive(Debug, Clone, Copy)]
@@ -964,24 +996,31 @@ mod tests {
 	}
 
 	// Every cell of the lease table: a count below the bound by more than one
-	// failure, or by one, under each way a beat ends. The beat ends one second
-	// after the last renewal, so a renewal shows the instant of the beat.
+	// failure, or by one, against a silence within, at, and past the timeout,
+	// under a live and a failed answer. Only a failure reads the silence, and
+	// a lease exactly at the timeout holds.
 	tb_cases! {
-		fn the_lease_table((failures, beat, leaves): (u32, Beat, Leaves)) -> TestResult {
+		fn the_lease_table((failures, silence, answer, leaves): Cell) -> TestResult {
 			let start = TestClock::manual().monotonic();
-			let now = start.checked_add(Duration::from_secs(1)).ok_or("the fixture instant fits")?;
+			let now = start.checked_add(Duration::from_secs(silence)).ok_or("the fixture instant fits")?;
 			let lease = Lease { renewed: start, failures };
 
-			assert_eq!(lease.after(beat, now, TABLE_POLICY), leaves.of(lease, now));
+			assert_eq!(lease.after(answer, now, TABLE_POLICY), leaves.of(lease, now));
 			Ok(())
 		}
 		cases {
-			below_live_renews => (0, Beat::Live(BasisPoints::default()), Leaves::Renewed),
-			below_failed_counts => (0, Beat::Failed(REFUSED), Leaves::Counted(1)),
-			below_silent_retires => (0, Beat::Silent, Leaves::Retired),
-			one_short_live_renews => (1, Beat::Live(BasisPoints::default()), Leaves::Renewed),
-			one_short_failed_retires => (1, Beat::Failed(REFUSED), Leaves::Retired),
-			one_short_silent_retires => (1, Beat::Silent, Leaves::Retired),
+			below_within_live_renews => (0, 1, Ok(BasisPoints::default()), Leaves::Renewed),
+			below_within_failed_counts => (0, 1, Err(REFUSED), Leaves::Counted(1)),
+			below_at_timeout_live_renews => (0, 2, Ok(BasisPoints::default()), Leaves::Renewed),
+			below_at_timeout_failed_counts => (0, 2, Err(REFUSED), Leaves::Counted(1)),
+			below_past_live_renews => (0, 3, Ok(BasisPoints::default()), Leaves::Renewed),
+			below_past_failed_retires => (0, 3, Err(REFUSED), Leaves::Retired),
+			one_short_within_live_renews => (1, 1, Ok(BasisPoints::default()), Leaves::Renewed),
+			one_short_within_failed_retires => (1, 1, Err(REFUSED), Leaves::Retired),
+			one_short_at_timeout_live_renews => (1, 2, Ok(BasisPoints::default()), Leaves::Renewed),
+			one_short_at_timeout_failed_retires => (1, 2, Err(REFUSED), Leaves::Retired),
+			one_short_past_live_renews => (1, 3, Ok(BasisPoints::default()), Leaves::Renewed),
+			one_short_past_failed_retires => (1, 3, Err(REFUSED), Leaves::Retired),
 		}
 	}
 
@@ -990,8 +1029,8 @@ mod tests {
 		fn a_first_failure_ends_a_lease_under_a_bound_of(max_failures: u32) {
 			let now = TestClock::manual().monotonic();
 			let lease = Lease::granted(now);
-			let policy = LeasePolicy::new(max_failures);
-			assert_eq!(lease.after(Beat::Failed(REFUSED), now, policy), LeaseStep::Retired);
+			let policy = LeasePolicy::new(Duration::from_secs(2), max_failures);
+			assert_eq!(lease.after(Err(REFUSED), now, policy), LeaseStep::Retired);
 		}
 		cases {
 			zero => 0,
@@ -1117,7 +1156,7 @@ mod tests {
 	}
 }
 
-/// Code proofs of the lease bounds, which `cargo kani` runs.
+/// Code proofs of the lease failure bound, which `cargo kani` runs.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
@@ -1128,7 +1167,7 @@ mod proofs {
 	#[kani::proof]
 	fn a_failure_ends_the_lease_at_its_bound_alone() {
 		let failures: u32 = kani::any();
-		let policy = LeasePolicy::new(kani::any());
+		let policy = LeasePolicy::new(Duration::ZERO, kani::any());
 		let bound = policy.max_failures.get();
 
 		match policy.counted(failures) {

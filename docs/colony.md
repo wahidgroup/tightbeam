@@ -491,12 +491,13 @@ The dial list, the advertised address, the dial allowlist, the discovery table, 
 A registered hive holds a `Lease`:
 
 - A registration grants the lease, and a live heartbeat renews it and clears its failure count.
-- Each heartbeat waits `timeout` for its answer. A heartbeat with no answer by then is silent.
-- The lease ends at the heartbeat failure that makes `max_failures` in a row, or at a silent heartbeat.
-- Only a heartbeat of the hive moves its lease, so a hive keeps its lease while it waits for a heartbeat.
+- Each heartbeat waits `timeout` for its answer, and fails as `DeadlineExceeded` past it.
+- A failed heartbeat ends the lease at `max_failures` in a row, or once the hive gave no live answer for longer than `timeout`.
+- Only a registration or the end of a heartbeat moves a lease, so a hive keeps its lease while it waits for a slot.
 - Each hive with no heartbeat in flight waits for one of `max_concurrent` slots, and keeps its place across cycles until it takes one.
-- A heartbeat frees its slot when it ends, so a hive that never answers holds its slot for `timeout` at most.
+- A heartbeat frees its slot when it ends, so a hive that never answers holds its slot for `timeout` at most. Behind such hives, a hive waits up to `timeout` for each round of `max_concurrent` slots.
 - A heartbeat settles only a registration of its address under the signer it dialed.
+- The gateway refuses a clock whose sleep parks its thread, because a heartbeat on such a clock never ends at its timeout.
 
 `HeartbeatCallback` is `Arc<dyn Fn(HeartbeatEvent) + Send + Sync>`, because concurrent tasks call it. A `HeartbeatEvent` carries three fields:
 

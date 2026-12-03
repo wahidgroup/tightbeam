@@ -93,8 +93,8 @@ impl HeartbeatConfigBuilder {
 		self
 	}
 
-	/// Set how long one heartbeat waits for the answer of its hive. A hive
-	/// that leaves a heartbeat unanswered for this long leaves the registry.
+	/// Set the silence after which a failed heartbeat evicts its hive. Each
+	/// heartbeat of the gateway's loop also waits this long for its answer.
 	pub fn with_timeout(mut self, timeout: Duration) -> Self {
 		self.timeout = timeout;
 		self

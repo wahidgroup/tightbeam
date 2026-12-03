@@ -252,7 +252,8 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 	///
 	/// # Errors
 	///
-	/// - The errors of [`ColonyConfig::new`] -- the ingress is no bare servlet type of the namespace.
+	/// - The errors of [`ColonyConfig::new`] -- the clock parks its thread, or
+	///   the ingress is no bare servlet type of the namespace.
 	pub(crate) fn new(config: ClusterConfig, trace: Arc<TraceCollector>) -> Result<Self, ClusterError> {
 		// The freshness window clamps to journal retention before `Arc` wraps
 		// the config, which fixes the window for its lifetime.
@@ -272,7 +273,8 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 		let config = ColonyConfig::<P>::new(config)?;
 
 		let control_window = config.control_freshness_window;
-		let registry = HiveRegistry::new(config.heartbeat.max_failures, Arc::clone(&config.clock));
+		let heartbeat = &config.heartbeat;
+		let registry = HiveRegistry::new(heartbeat.timeout, heartbeat.max_failures, Arc::clone(&config.clock));
 		let registry = Arc::new(registry);
 		let routes = ServletRegistry::new(config.pheromone.clone(), Arc::clone(&config.clock))
 			.with_ad_tombstone_window(control_window);

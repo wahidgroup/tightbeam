@@ -8,6 +8,7 @@ use core::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use crate::builder::frame::{CheckDigestOid, FrameBuilder};
+use crate::clock::Timing;
 use crate::colony::cluster::registry::ColonyMembership;
 use crate::colony::cluster::runtime::freshness::GatewayReplayGuard;
 use crate::colony::cluster::runtime::gossip_tasks::PeerLedgers;
@@ -212,9 +213,15 @@ impl<P> ColonyConfig<P> {
 	///
 	/// # Errors
 	///
+	/// - [`ClusterError::ClockParks`] -- the clock parks its thread for each
+	///   sleep, so no bounded wait of the gateway ends at its bound.
 	/// - The errors of [`ClusterConfig::gossip_ingress_key`] -- the ingress is
 	///   no bare servlet type of the namespace.
 	pub(crate) fn new(config: ClusterConfig) -> Result<Self, ClusterError> {
+		if config.clock.timing() == Timing::Parks {
+			return Err(ClusterError::ClockParks);
+		}
+
 		let gossip_ingress = config.gossip_ingress_key()?.map(Arc::new);
 		let issue_clock = Arc::new(IssueClock::new(Arc::clone(&config.clock)));
 
@@ -388,5 +395,26 @@ pub(crate) mod fixtures {
 			let started = ClusterGateway::start(trace, config).await;
 			started.expect("a gateway binds a loopback port")
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use super::ColonyConfig;
+	use crate::clock::BlockingClock;
+	use crate::colony::cluster::{ClusterConfig, ClusterError};
+	use crate::transport::TokioListener;
+
+	/// A clock that parks its thread for each sleep runs every bounded wait
+	/// unbounded, so the gateway refuses it.
+	#[test]
+	fn a_gateway_refuses_a_clock_that_parks() {
+		let mut config = ClusterConfig::fixture();
+		config.clock = Arc::new(BlockingClock::default());
+
+		let refused = ColonyConfig::<TokioListener>::new(config);
+		assert!(matches!(refused, Err(ClusterError::ClockParks)));
 	}
 }
