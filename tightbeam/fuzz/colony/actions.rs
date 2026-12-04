@@ -32,7 +32,9 @@ use crate::control::{advertise_peer_at, advertise_peer_types, CONTROL_ORDER_BASE
 use crate::csr::{CsrRequest, CsrResponse};
 use crate::events;
 use crate::fixtures::{colony_urn, servlet_urn, ClusterTestCerts};
-use crate::limits::{clamp_nonzero, DEAD_PEER_ADDR, MAX_ACTIONS, MAX_STRESS_BATCH};
+use crate::limits::{
+	clamp_nonzero, DEAD_PEER_ADDR, MAX_ACTIONS, MAX_NETWORK_COST, MAX_SERVLET_INSTANCES, MAX_STRESS_BATCH,
+};
 use crate::servlets::{PingRequest, PingResponse};
 use crate::shadow::{AccessAttempt, Prediction};
 use crate::topology::{ColonyTopology, OrgNode};
@@ -52,10 +54,12 @@ pub(crate) enum AuthzClass {
 	InfraFail = 3,
 }
 
-/// Runs oracle-selected actions until it hits the byte cap or the action cap.
+/// Runs oracle-selected actions until it hits the byte cap, the action cap, or
+/// an action that would pass [`MAX_NETWORK_COST`].
 pub(crate) async fn run_actions(fuzz: &FuzzTraceCollector, topo: &mut ColonyTopology) -> Result<(), TightBeamError> {
 	let trace = fuzz.collector();
 	let mut actions = 0u64;
+	let mut spent = 0usize;
 	let mut order = 1u64;
 	let mut control_order = CONTROL_ORDER_BASE;
 
@@ -76,36 +80,17 @@ pub(crate) async fn run_actions(fuzz: &FuzzTraceCollector, topo: &mut ColonyTopo
 			break;
 		};
 
+		let action = Action::decode(opcode, selector);
+		let total = spent + action.cost();
+		if total > MAX_NETWORK_COST {
+			break;
+		}
+
+		spent = total;
 		trace.event(events::ACTION_RUN)?;
 		actions += 1;
 
-		match opcode % 16 {
-			0 => {
-				let org = pick_org(topo, selector);
-				mutate_export(trace, org, selector)?;
-			}
-			1 => mutate_grant(trace, topo, selector)?,
-			2 => {
-				let org = pick_org(topo, selector);
-				mutate_gate(trace, org, selector)?;
-			}
-			3 => {
-				let org = pick_org(topo, selector);
-				mutate_policy_gate(trace, org, selector)?;
-			}
-			4 => submit_csr(trace, pick_org(topo, selector), selector, &mut order).await?,
-			5 => servlet_lifecycle(trace, pick_org(topo, selector), selector)?,
-			6 => stress_burst(trace, pick_org(topo, selector), selector, &mut order).await?,
-			7 => advertise_live_peer(trace, topo, selector, &mut control_order).await?,
-			8 => cross_org_work(trace, topo, selector, &mut order).await?,
-			9 => open_stream_action(trace, pick_org(topo, selector), selector).await?,
-			10 => open_duplex_action(trace, pick_org(topo, selector), selector).await?,
-			11 => hostile_anon_work(trace, pick_org(topo, selector), selector, &mut order).await?,
-			12 => hostile_foreign_work(trace, topo, selector, &mut order).await?,
-			13 => failover_probe(trace, topo, selector, &mut order, &mut control_order).await?,
-			14 => negative_peer_ad(trace, topo, selector, &mut control_order).await?,
-			_ => emit_work(trace, pick_org(topo, selector), selector, &mut order).await?,
-		}
+		action.run(trace, topo, &mut order, &mut control_order).await?;
 
 		ijon_action(opcode, selector);
 	}
@@ -113,6 +98,116 @@ pub(crate) async fn run_actions(fuzz: &FuzzTraceCollector, topo: &mut ColonyTopo
 	trace.event_with(events::ACTIONS_BALANCE, &["balance"], actions as i64)?;
 	Ok(())
 }
+
+/// One oracle record: the action its opcode selects, and the selector that the
+/// action reads for its org, target, and shape.
+#[derive(Clone, Copy)]
+struct Action {
+	kind: Kind,
+	selector: u8,
+}
+
+/// The action an opcode selects, with the selector fields that set its cost.
+#[derive(Clone, Copy)]
+enum Kind {
+	MutateExport,
+	MutateGrant,
+	MutateGate,
+	MutatePolicyGate,
+	SubmitCsr,
+	ServletLifecycle,
+	StressBurst { batch: usize },
+	AdvertiseLivePeer,
+	CrossOrgWork,
+	OpenStream,
+	OpenDuplex,
+	HostileAnon,
+	HostileForeign,
+	FailoverProbe,
+	NegativePeerAd { replay: bool },
+	EmitWork,
+}
+
+impl Action {
+	const fn decode(opcode: u8, selector: u8) -> Self {
+		let kind = match opcode % 16 {
+			0 => Kind::MutateExport,
+			1 => Kind::MutateGrant,
+			2 => Kind::MutateGate,
+			3 => Kind::MutatePolicyGate,
+			4 => Kind::SubmitCsr,
+			5 => Kind::ServletLifecycle,
+			6 => Kind::StressBurst { batch: clamp_nonzero(selector, MAX_STRESS_BATCH) },
+			7 => Kind::AdvertiseLivePeer,
+			8 => Kind::CrossOrgWork,
+			9 => Kind::OpenStream,
+			10 => Kind::OpenDuplex,
+			11 => Kind::HostileAnon,
+			12 => Kind::HostileForeign,
+			13 => Kind::FailoverProbe,
+			14 => Kind::NegativePeerAd { replay: selector & 1 != 0 },
+			_ => Kind::EmitWork,
+		};
+
+		Self { kind, selector }
+	}
+
+	/// The network cost of the action on warm paths, in units of one unary
+	/// work emit, which is a fresh dial and one exchange through a gateway.
+	/// Each exchange costs one, and a multiplexed stream costs two because it
+	/// runs about twice as long as a unary emit.
+	const fn cost(self) -> usize {
+		match self.kind {
+			Kind::MutateExport | Kind::MutateGrant | Kind::MutateGate | Kind::MutatePolicyGate => 0,
+			Kind::ServletLifecycle => 0,
+			Kind::SubmitCsr | Kind::AdvertiseLivePeer | Kind::CrossOrgWork | Kind::EmitWork => 1,
+			Kind::HostileAnon | Kind::HostileForeign | Kind::NegativePeerAd { replay: false } => 1,
+			Kind::OpenStream | Kind::OpenDuplex | Kind::NegativePeerAd { replay: true } => 2,
+			Kind::FailoverProbe => 3,
+			Kind::StressBurst { batch } => batch,
+		}
+	}
+
+	async fn run(
+		self,
+		trace: &TraceCollector,
+		topo: &mut ColonyTopology,
+		order: &mut u64,
+		control_order: &mut u64,
+	) -> Result<(), TightBeamError> {
+		let selector = self.selector;
+
+		match self.kind {
+			Kind::MutateExport => mutate_export(trace, pick_org(topo, selector), selector),
+			Kind::MutateGrant => mutate_grant(trace, topo, selector),
+			Kind::MutateGate => mutate_gate(trace, pick_org(topo, selector), selector),
+			Kind::MutatePolicyGate => mutate_policy_gate(trace, pick_org(topo, selector), selector),
+			Kind::SubmitCsr => submit_csr(trace, pick_org(topo, selector), selector, order).await,
+			Kind::ServletLifecycle => servlet_lifecycle(trace, pick_org(topo, selector), selector),
+			Kind::StressBurst { batch } => stress_burst(trace, pick_org(topo, selector), selector, batch, order).await,
+			Kind::AdvertiseLivePeer => advertise_live_peer(trace, topo, selector, control_order).await,
+			Kind::CrossOrgWork => cross_org_work(trace, topo, selector, order).await,
+			Kind::OpenStream => open_stream_action(trace, pick_org(topo, selector), selector).await,
+			Kind::OpenDuplex => open_duplex_action(trace, pick_org(topo, selector), selector).await,
+			Kind::HostileAnon => hostile_anon_work(trace, pick_org(topo, selector), selector, order).await,
+			Kind::HostileForeign => hostile_foreign_work(trace, topo, selector, order).await,
+			Kind::FailoverProbe => failover_probe(trace, topo, selector, order, control_order).await,
+			Kind::NegativePeerAd { replay } => negative_peer_ad(trace, topo, selector, replay, control_order).await,
+			Kind::EmitWork => emit_work(trace, pick_org(topo, selector), selector, order).await,
+		}
+	}
+}
+
+// Every record fits the budget alone, so each action stays reachable. The
+// decode reads the opcode modulo 16, so 16 opcodes cover every record.
+const _: () = {
+	let mut record = 0u16;
+	while record < 16 * 256 {
+		let [opcode, selector] = record.to_be_bytes();
+		assert!(Action::decode(opcode, selector).cost() <= MAX_NETWORK_COST);
+		record += 1;
+	}
+};
 
 fn ijon_action(opcode: u8, selector: u8) {
 	#[cfg(all(fuzzing, feature = "testing-fuzz-ijon"))]
@@ -443,7 +538,7 @@ fn compose_path(hops: impl IntoIterator<Item = Prediction>) -> Prediction {
 
 async fn emit_work(trace: &TraceCollector, org: &OrgNode, selector: u8, order: &mut u64) -> Result<(), TightBeamError> {
 	let target = target_urn(selector);
-	let relayed = selector & 0x80 != 0;
+	let relayed = is_relayed(selector);
 	let predicted = shadow_predict(org, &target, Some(&org.certs), relayed);
 
 	let mut request = ClusterWorkRequest::new(target.clone(), &inner_ping_frame()?)?;
@@ -509,7 +604,7 @@ async fn submit_csr(
 }
 
 fn servlet_lifecycle(trace: &TraceCollector, org: &mut OrgNode, selector: u8) -> Result<(), TightBeamError> {
-	let n = clamp_nonzero(selector, crate::limits::MAX_SERVLET_INSTANCES);
+	let n = clamp_nonzero(selector, MAX_SERVLET_INSTANCES);
 	if selector & 1 == 0 {
 		org.soft_instances = org.soft_instances.saturating_add(n);
 		trace.event(events::SERVLET_ADDED)?;
@@ -525,13 +620,12 @@ async fn stress_burst(
 	trace: &TraceCollector,
 	org: &OrgNode,
 	selector: u8,
+	batch: usize,
 	order: &mut u64,
 ) -> Result<(), TightBeamError> {
-	let n = clamp_nonzero(selector, MAX_STRESS_BATCH);
-
 	trace.event(events::STRESS_BURST)?;
 
-	for i in 0..n {
+	for i in 0..batch {
 		emit_work(trace, org, selector.wrapping_add(i as u8), order).await?;
 	}
 
@@ -564,7 +658,7 @@ async fn advertise_live_peer(
 
 /// Drives the peer-advertisement deny path with `Prediction::Deny`.
 ///
-/// The oracle byte selects one of two hostile shapes:
+/// `replay` selects one of two hostile shapes:
 ///
 /// - An advertisement signed by an identity outside the receiver's peer-trust set.
 /// - A replayed `control_order`. The freshness and replay stage sits outside
@@ -577,11 +671,12 @@ async fn negative_peer_ad(
 	trace: &TraceCollector,
 	topo: &mut ColonyTopology,
 	selector: u8,
+	replay: bool,
 	control_order: &mut u64,
 ) -> Result<(), TightBeamError> {
 	let types = vec![advertised_type(selector)];
 
-	if selector & 1 == 0 {
+	if !replay {
 		// In the untrusted-signer shape, alpha signs an advertisement to
 		// its own gateway, but alpha is not in alpha's peer-trust set, so
 		// the peer-origin check refuses. The shadow predicts `Deny` too.
@@ -636,7 +731,7 @@ async fn cross_org_work(
 	trace.event(events::CROSS_ORG_WORK)?;
 
 	let target = servlet_urn("peer-ping");
-	let relayed = selector & 0x80 != 0;
+	let relayed = is_relayed(selector);
 
 	// One hop per org composes the prediction. Alpha dials, and only the
 	// downstream orgs, beta and gamma, serve peer-ping, so the request relays
@@ -692,7 +787,7 @@ async fn stream_echo_roundtrip(
 
 async fn open_stream_action(trace: &TraceCollector, org: &OrgNode, selector: u8) -> Result<(), TightBeamError> {
 	let target = servlet_urn("stream-echo");
-	let relayed = selector & 0x80 != 0;
+	let relayed = is_relayed(selector);
 	let predicted = shadow_predict(org, &target, Some(&org.certs), relayed);
 	let client = match pooled_client(trace, &org.certs, org.gateway.addr()).await {
 		Ok(client) => client,
@@ -727,7 +822,7 @@ async fn open_stream_action(trace: &TraceCollector, org: &OrgNode, selector: u8)
 
 async fn open_duplex_action(trace: &TraceCollector, org: &OrgNode, selector: u8) -> Result<(), TightBeamError> {
 	let target = servlet_urn("stream-echo");
-	let relayed = selector & 0x80 != 0;
+	let relayed = is_relayed(selector);
 	let predicted = shadow_predict(org, &target, Some(&org.certs), relayed);
 	let client = match pooled_client(trace, &org.certs, org.gateway.addr()).await {
 		Ok(client) => client,
@@ -913,6 +1008,11 @@ fn pin_decoy_for(
 	if let Ok(mut guard) = pin.lock() {
 		*guard = key;
 	}
+}
+
+/// Whether the selector marks the request as relayed.
+fn is_relayed(selector: u8) -> bool {
+	selector & 0x80 != 0
 }
 
 fn target_urn(selector: u8) -> Urn<'static> {
