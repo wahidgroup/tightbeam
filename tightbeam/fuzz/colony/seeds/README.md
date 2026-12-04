@@ -2,8 +2,10 @@
 
 Binary corpus for `fuzz_colony`. Each file is a sequence of action records. Every record is two bytes:
 
-- Byte `0`: opcode (`% 16` selects export/grant/gate/policy/csr/lifecycle/stress/advertise/cross-org/stream/duplex/anon/foreign/failover/work)
+- Byte `0`: opcode (`% 16` selects the action, and `Action::decode` in [`actions.rs`](../actions.rs) holds the table)
 - Byte `1`: selector (org index, target type, relay bit, size clamps)
+
+A run stops at `MAX_ACTIONS` records, or before the first record whose `Action::cost` would take the run past `MAX_NETWORK_COST`. Both limits sit in [`limits.rs`](../limits.rs).
 
 ## Seeds
 
