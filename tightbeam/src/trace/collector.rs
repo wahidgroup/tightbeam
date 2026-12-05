@@ -481,6 +481,38 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 		#[cfg(feature = "testing-fuzz")]
 		self.collector.dispatch_csp_event(&label);
 
+		// The record renders from the label and the value before the
+		// assertion takes them, and it reaches the sink after the assertion.
+		// A testing build copies the label for the record, and only when the
+		// sink retains it. Any other build moves the label into the record.
+		#[cfg(all(feature = "instrument", any(test, feature = "testing")))]
+		let record_label = || Some(label.clone());
+		#[cfg(all(feature = "instrument", not(any(test, feature = "testing"))))]
+		let record_label = move || Some(label);
+
+		#[cfg(feature = "instrument")]
+		let record = match (self.instrumented, &value) {
+			(false, _) => None,
+			(true, Some(EventValue::None) | None) => {
+				let urn = if self.duration_ns.is_some() {
+					events::TIMING_WCET
+				} else {
+					events::ASSERT_LABEL
+				};
+
+				let payload = self.payload;
+				self.collector
+					.event_record(urn, record_label, || payload, self.duration_ns, None, 0)
+			}
+			(true, Some(EventValue::Value(assertion_value))) => {
+				// An event with a value takes no payload, so the rendered
+				// value fills the one payload of the record.
+				let rendered = || Some(assertion_value.render());
+				self.collector
+					.event_record(events::ASSERT_PAYLOAD, record_label, rendered, self.duration_ns, None, 0)
+			}
+		};
+
 		#[cfg(any(test, feature = "testing"))]
 		{
 			// One lock gives the assertion its sequence number and its place
@@ -489,11 +521,10 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 			let mut assertions = self.collector.state.assertions.lock().unwrap_or_else(PoisonError::into_inner);
 			let seq = assertions.len();
 			let tags = self.tags.take().map(|t| t.into_owned()).unwrap_or_default();
-			let assertion_label = AssertionLabel::Custom(label.clone());
-			let assertion = match &value {
-				Some(EventValue::None) | None => Assertion::new(seq, assertion_label, tags, None),
+			let assertion = match value {
+				Some(EventValue::None) | None => Assertion::new(seq, AssertionLabel::Custom(label), tags, None),
 				Some(EventValue::Value(assertion_value)) => {
-					Assertion::with_value(seq, assertion_label, tags, None, assertion_value.clone())
+					Assertion::with_value(seq, AssertionLabel::Custom(label), tags, None, assertion_value)
 				}
 			};
 
@@ -501,33 +532,8 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 		}
 
 		#[cfg(feature = "instrument")]
-		if self.instrumented {
-			let record_label = move || Some(label);
-			match &value {
-				Some(EventValue::None) | None => {
-					let urn = if self.duration_ns.is_some() {
-						events::TIMING_WCET
-					} else {
-						events::ASSERT_LABEL
-					};
-
-					let payload = self.payload;
-					self.collector
-						.emit_internal(urn, record_label, || payload, self.duration_ns, None);
-				}
-				Some(EventValue::Value(assertion_value)) => {
-					// An event with a value takes no payload, so the rendered
-					// value fills the one payload of the record.
-					let rendered = || Some(assertion_value.render());
-					self.collector.emit_internal(
-						events::ASSERT_PAYLOAD,
-						record_label,
-						rendered,
-						self.duration_ns,
-						None,
-					);
-				}
-			}
+		if let Some(record) = record {
+			self.collector.emit_record(record);
 		}
 
 		#[cfg(not(any(test, feature = "testing")))]
@@ -1335,13 +1341,30 @@ impl TraceCollector {
 		timestamp_ns: Option<u64>,
 		flags: u32,
 	) {
-		// A dropped event takes a sequence number too, so gaps in `seq` show
-		// where truncation occurred. The write asks the sink before it builds
-		// the event, so an event that the sink refuses costs no allocation.
+		if let Some(record) = self.event_record(urn, label, evidence, duration_ns, timestamp_ns, flags) {
+			self.emit_record(record);
+		}
+	}
+
+	/// The event that [`Self::write_record`] writes, or [`None`] when the sink
+	/// refuses it.
+	///
+	/// - A refused event takes a sequence number too, so gaps in `seq` show where truncation occurred.
+	/// - The record asks the sink before it builds the event, so an event that
+	///   the sink refuses costs no allocation.
+	#[cfg(feature = "instrument")]
+	fn event_record<E: AsRef<[u8]>>(
+		&self,
+		urn: Urn<'static>,
+		label: impl FnOnce() -> Option<Cow<'static, str>>,
+		evidence: impl FnOnce() -> Option<E>,
+		duration_ns: Option<u64>,
+		timestamp_ns: Option<u64>,
+		flags: u32,
+	) -> Option<TbEvent> {
 		let seq = self.next_seq();
-		let sink = &self.state.sink.0;
-		if !sink.retains() {
-			return;
+		if !self.state.sink.0.retains() {
+			return None;
 		}
 
 		let cfg = self.state.config;
@@ -1353,7 +1376,7 @@ impl TraceCollector {
 			None
 		};
 
-		sink.emit(TbEvent {
+		Some(TbEvent {
 			seq,
 			urn,
 			label,
@@ -1366,7 +1389,13 @@ impl TraceCollector {
 			timestamp_ns,
 			flags,
 			extras: None,
-		});
+		})
+	}
+
+	/// Hands `record` to the sink.
+	#[cfg(feature = "instrument")]
+	fn emit_record(&self, record: TbEvent) {
+		self.state.sink.0.emit(record);
 	}
 
 	#[cfg(feature = "instrument")]
