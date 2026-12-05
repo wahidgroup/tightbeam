@@ -4296,6 +4296,7 @@ The flood is the namespace. A rumor travels between the gateways that federate u
 - Trust stores need not agree. A gateway accepts a rumor only when it trusts the origin, and it relays only what it accepted. The gateways that trust one origin therefore form that origin's subnet.
 - A subnet must be connected through its own members. A gateway in two subnets receives both and carries nothing between them.
 - A rumor from an origin the receiver does not trust is dropped. The relay pays one token of its rate budget and keeps its routes. It then stops offering that origin to that receiver for one freshness window (`GossipConfig::seen_ttl`).
+- Gateways of two versions of the gossip wire refuse each other's rumors and score each other as invalid relays, so the gateways of a namespace run one version.
 
 ```rust
 # use core::time::Duration;
@@ -4330,10 +4331,10 @@ Flow:
 
 1. **Publish**: A hive sends a signed `PublishGossip`. The origin gateway signs the rumor and starts the flood.
 2. **Relay**: Peers forward the rumor unchanged under the origin's signature. A gateway sends rumors only to a flood member, and accepts one only from a member and under an origin it trusts.
-3. **Admit**: Each gateway checks size, freshness, lifetime cap, and sender rate, and drops duplicates.
+3. **Admit**: Each gateway checks size, freshness, reach, and sender rate, and drops duplicates.
 4. **Deliver**: The gossip ingress names the local servlet type that receives rumors. The servlet receives the origin-signed rumor frame: its message decodes as `GossipRumor`, and its signature names the gateway that published it. A gateway with no ingress only relays.
-5. **Reflood**: A gateway passes a new rumor on to its peers, and a duplicate ends the flood. The gateway refloods none of a publish with a lifetime of 0, and repair still carries it to each peer that reconciles.
-6. **Repair**: `ReconcileGossip` compares held digests, so peers fill gaps.
+5. **Reflood**: A gateway passes a new rumor on to its peers, and a duplicate ends the flood. The gateway refloods none of a publish with a lifetime of 0, and repair still carries it to each peer that reconciles. The origin signs this reach into the rumor, so no relay can change it.
+6. **Repair**: `ReconcileGossip` compares held digests, so peers fill gaps. A peer refloods a repaired rumor that floods.
 
 A tampered relay weakens that peer's routes.
 

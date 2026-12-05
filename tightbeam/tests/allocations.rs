@@ -209,7 +209,7 @@ fn admissions_of_the_fixed_rumor() -> (usize, usize) {
 	let frame = rumor.frame();
 	let now = UnixMillis::new(1_000);
 
-	let (admitted, admission) = counted(|| AdmittedGossip::admit::<Sha3_256>(&rumor, 0, Duration::from_secs(30), now));
+	let (admitted, admission) = counted(|| AdmittedGossip::admit::<Sha3_256>(&rumor, Duration::from_secs(30), now));
 	let ((body, tbs), parts) = counted(|| (frame.decode_message::<GossipRumor>(), frame.to_tbs()));
 	admitted.expect("the fixed rumor is fresh and within its bounds");
 	body.expect("the fixed rumor's body decodes");

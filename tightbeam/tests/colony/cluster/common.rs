@@ -60,7 +60,7 @@ pub use tightbeam::colony::urn::ColonyNamespace;
 pub use tightbeam::colony::work::{ClusterWorkRequest, ClusterWorkResponse};
 pub use tightbeam::colony::SubmitWork;
 pub use tightbeam::constants::{
-	DEFAULT_COMMAND_FRESHNESS_WINDOW_MS, MAX_ADVERTISED_TYPES, MAX_GOSSIP_PAYLOAD_BYTES, MAX_GOSSIP_TTL,
+	DEFAULT_COMMAND_FRESHNESS_WINDOW_MS, GOSSIP_FLOOD_LIFETIME, MAX_ADVERTISED_TYPES, MAX_GOSSIP_PAYLOAD_BYTES,
 	MAX_PEER_BUCKET,
 };
 pub use tightbeam::crypto::key::Secp256k1KeyProvider;

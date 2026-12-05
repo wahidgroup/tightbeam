@@ -35,7 +35,7 @@ use crate::cms::signed_data::SignerIdentifier;
 use crate::colony::cluster::export::{ExportDecision, ExportPolicy, Party, TrustPlanes};
 use crate::colony::cluster::peer::ColonyCertificate;
 use crate::colony::cluster::runtime::bounds::{ColonyConfig, ColonyDigest};
-use crate::colony::cluster::runtime::gossip_tasks::{GossipOrigin, GossipPipelineCtx};
+use crate::colony::cluster::runtime::gossip_tasks::GossipPipelineCtx;
 use crate::colony::cluster::runtime::LoopFault;
 use crate::colony::cluster::{ClusterConfig, SharedId};
 use crate::crypto::hash::Digest;
@@ -263,8 +263,7 @@ impl VerifyRefusal {
 			}
 			(Self::UnknownSigner, None)
 			| (Self::Unsigned | Self::Forged | Self::WrongPlane | Self::NoStore | Self::Unidentifiable, _) => {
-				pipeline.weaken_invalid_relay(GossipOrigin::Relay, Some(relay))?;
-
+				pipeline.weaken_invalid_relay(Some(relay))?;
 				Ok(self.into())
 			}
 		}
@@ -855,7 +854,6 @@ mod tests {
 		let config = anchored(Some(&cert), Some(&cert));
 
 		let verified = config.verify_peer(&frame);
-
 		assert!(matches!(verified, Ok(verified) if verified.party() == Party::Peer));
 	}
 

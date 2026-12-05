@@ -1167,7 +1167,7 @@ pub const CLUSTER_RELAY_TRAIL_PRUNED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, 
 /// - The label is the kind of the rumor: `application` or `peer-advertisement`.
 /// - The value is the lifetime of the rumor's reach, as a `u64`: 0 for a rumor
 ///   that the gateway refloods none of, and
-///   [`MAX_GOSSIP_TTL`](crate::constants::MAX_GOSSIP_TTL) for one that floods.
+///   [`GOSSIP_FLOOD_LIFETIME`](crate::constants::GOSSIP_FLOOD_LIFETIME) for one that floods.
 /// - The payload is the identifier of the signer whose budget the rumor spends:
 ///   the origin gateway of a relayed rumor, or the hive of a local publish.
 /// - A rumor of the application kind reaches the local ingress at [`CLUSTER_GOSSIP_DELIVERED`].
@@ -1292,8 +1292,8 @@ pub const CLUSTER_GOSSIP_WITNESS_REFUSED: Urn<'static> =
 	crate::urn!(TIGHTBEAM_NID, "event:cluster/gossip-witness-refused");
 /// Marks one repair push that a reconcile round sends to a peer, once the
 /// peer's reply decodes. A repair resends a journaled rumor that the peer
-/// wants, with an outer lifetime of 0, so the rumor stops at that peer. It
-/// fires under `colony`.
+/// wants, and the peer refloods a rumor that floods. It fires under
+/// `colony`.
 ///
 /// - The label is the name of the status in the value.
 /// - The value is the `TransitStatus` of the peer's reply.

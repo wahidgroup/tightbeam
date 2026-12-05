@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use crate::builder::frame::FrameBuilder;
 use crate::builder::TypeBuilder;
 use crate::colony::cluster::gossip::RumorReach;
 use crate::colony::cluster::peer::AdmittedPeerAd;
@@ -23,7 +22,6 @@ use crate::policy::TransitStatus;
 use crate::transport::Protocol;
 use crate::Frame;
 use crate::TightBeamError;
-use crate::Version;
 
 impl<P: Protocol> GatewayRuntimeCtx<P> {
 	/// Admits one directly dialed peer advertisement and reconciles its slate.
@@ -125,13 +123,6 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 
 		let refusal = Refusal::to(&frame, audit).by(&relay_id);
 
-		// The outer `lifetime` is hop-authenticated, so a lifetime that is
-		// absent or past its cap is relay misbehavior and scores the relay.
-		let Some(reach) = frame.metadata().lifetime().and_then(RumorReach::read) else {
-			let scored = self.weaken_invalid_relay(GossipOrigin::Relay, Some(&relay_id));
-			return refusal.gossip_scored(scored, TransitStatus::PermissionDenied);
-		};
-
 		// The origin signature verifies on the peer trust plane, and the
 		// refusal settles what an unverifiable rumor costs the relay. An
 		// origin outside the flood is a policy refusal, as for the relay.
@@ -152,8 +143,9 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 
 		// The freshness of a relayed rumor is its issue time, which admission
 		// checks against the seen window (`seen_ttl`) in place of the control
-		// window.
-		let ran = self.run(GossipOrigin::Relay, frame, rumor, reach, relay_id, Some(rumor_signer));
+		// window. Admission also reads the reach that the origin signed, and a
+		// refusal scores the relay.
+		let ran = self.run(GossipOrigin::Relay, frame, rumor, relay_id, Some(rumor_signer));
 		ran.await
 	}
 
@@ -176,19 +168,14 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			return refusal.gossip(TransitStatus::PermissionDenied);
 		}
 
-		// The handler reads the reach outside the rumor body, so the rumor
-		// identity stays stable.
+		// The rumor carries the reach that the publish asks for.
 		let reach = RumorReach::requested(frame.metadata().lifetime());
 
 		// The rumor copies the id and order of the publish frame, so a
 		// replayed publish rebuilds an identical digest (CWE-294).
 		let kind = body.kind;
-		let builder = FrameBuilder::from(Version::V2)
-			.with_id(frame.metadata().id())
-			.with_order(frame.metadata().order())
-			.with_message(body);
-
-		let rumor = self.config.witnessed(builder).build();
+		let (id, order) = (frame.metadata().id(), frame.metadata().order());
+		let rumor = self.config.rumor_frame(id, order, reach, body).build();
 		let mut rumor = match rumor {
 			Ok(rumor) => rumor,
 			Err(error) => {
@@ -216,7 +203,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			verified.map(|verified| verified.fingerprint()).ok()
 		});
 
-		let ran = self.run(GossipOrigin::Origin, frame, rumor, reach, publisher, rumor_signer);
+		let ran = self.run(GossipOrigin::Origin, frame, rumor, publisher, rumor_signer);
 		ran.await
 	}
 }

@@ -684,21 +684,6 @@ impl PeerTable {
 		})
 	}
 
-	/// Whether any dial target exists.
-	///
-	/// A reflood can skip frame construction when this is false.
-	///
-	/// # Errors
-	///
-	/// - [`ClusterError::LockPoisoned`] -- the table lock is poisoned.
-	pub fn has_targets(&self) -> Result<bool, ClusterError> {
-		if !self.anchors.is_empty() {
-			return Ok(true);
-		}
-
-		self.state.read(TableState::has_tried)
-	}
-
 	/// Applies `change` under the table guard, then writes the snapshot it
 	/// asked for.
 	///

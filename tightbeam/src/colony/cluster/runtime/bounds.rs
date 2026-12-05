@@ -9,13 +9,14 @@ use std::sync::{Arc, Mutex};
 
 use crate::builder::frame::{CheckDigestOid, FrameBuilder};
 use crate::clock::Timing;
+use crate::colony::cluster::gossip::RumorReach;
 use crate::colony::cluster::registry::ColonyMembership;
 use crate::colony::cluster::runtime::freshness::GatewayReplayGuard;
 use crate::colony::cluster::runtime::gossip_tasks::PeerLedgers;
 use crate::colony::cluster::runtime::hop::{HivePlane, PeerPlane};
 use crate::colony::cluster::runtime::verify::RequestAudit;
 use crate::colony::cluster::{ClusterConfig, ClusterError, HiveRegistry, HopBudget, ServletRegistry, WireHopBudget};
-use crate::colony::protocol::{IssueClock, IssuedOrder};
+use crate::colony::protocol::{GossipRumor, IssueClock, IssuedOrder};
 use crate::colony::urn::ServletTypeKey;
 use crate::crypto::profiles::DigestProvider;
 use crate::macros::server::AcceptedConnection;
@@ -320,6 +321,26 @@ impl<P: ColonyDialProtocol> ColonyConfig<P> {
 
 		self.witnessed(builder)
 	}
+
+	/// The builder of a rumor frame that this gateway signs as its origin:
+	/// `body` at V2 under `id`, issued at `order`, with `reach` on its
+	/// `metadata.lifetime` by the rule of [`GossipRumor`], and the frame
+	/// witness under the colony digest.
+	pub(crate) fn rumor_frame(
+		&self,
+		id: impl AsRef<[u8]>,
+		order: u64,
+		reach: RumorReach,
+		body: GossipRumor,
+	) -> FrameBuilder<GossipRumor> {
+		let builder = FrameBuilder::from(Version::V2)
+			.with_id(id)
+			.with_order(order)
+			.with_lifetime(reach.lifetime())
+			.with_message(body);
+
+		self.witnessed(builder)
+	}
 }
 
 /// The gateway request contexts that the runtime tests hand frames to.
@@ -330,7 +351,9 @@ pub(crate) mod fixtures {
 	use super::{ColonyConfig, ColonyDigest, GatewayRuntimeCtx};
 	use crate::builder::frame::{CheckDigestOid, FrameBuilder};
 	use crate::builder::TypeBuilder;
+	use crate::colony::cluster::gossip::RumorReach;
 	use crate::colony::cluster::{Cluster, ClusterConfig, ClusterGateway};
+	use crate::colony::protocol::GossipRumor;
 	use crate::testing::TestFrame;
 	use crate::trace::TraceCollector;
 	use crate::transport::TokioListener;
@@ -384,6 +407,14 @@ pub(crate) mod fixtures {
 		{
 			let issued = FrameBuilder::from(Version::V2).with_id(id).with_order(self.clock.unix().get());
 			let built = self.witnessed(issued.with_message(message)).build();
+			TestFrame::signed_by(built.expect("a witnessed frame builds"), self.tls.identity())
+		}
+
+		/// The rumor of `body` at `reach` in the frame `id` of
+		/// [`ColonyConfig::rumor_frame`], issued at the reading of this
+		/// gateway's clock and signed by its own identity.
+		pub(crate) fn own_rumor(&self, id: impl AsRef<[u8]>, body: GossipRumor, reach: RumorReach) -> Frame {
+			let built = self.rumor_frame(id, self.clock.unix().get(), reach, body).build();
 			TestFrame::signed_by(built.expect("a witnessed frame builds"), self.tls.identity())
 		}
 	}

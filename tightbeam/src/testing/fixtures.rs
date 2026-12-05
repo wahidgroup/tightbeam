@@ -246,6 +246,7 @@ mod rumor {
 	pub use crate::builder::{FrameBuilder, TypeBuilder};
 	pub use crate::colony::cluster::VerifiedRumor;
 	pub use crate::colony::protocol::GossipRumor;
+	pub use crate::constants::GOSSIP_FLOOD_LIFETIME;
 }
 
 #[cfg(feature = "colony")]
@@ -2250,16 +2251,31 @@ pub struct TestRumor;
 
 #[cfg(feature = "colony")]
 impl TestRumor {
-	/// The application rumor of `payload`, issued at `order` and signed by
+	/// The application rumor of `payload`, issued at `order` at the lifetime
+	/// of the flood, [`GOSSIP_FLOOD_LIFETIME`], and signed by
 	/// [`TestKey::insecure_fixed_signing`].
 	///
 	/// # Security
 	///
 	/// The key is public, so every signature it makes is forgeable.
 	pub fn application(order: u64, payload: impl Into<Vec<u8>>) -> Frame {
+		TestRumor::application_at(order, u64::from(GOSSIP_FLOOD_LIFETIME), payload)
+	}
+
+	/// The application rumor of [`Self::application`] at `lifetime`, or at no
+	/// lifetime for [`None`].
+	///
+	/// # Security
+	///
+	/// The key is public, so every signature it makes is forgeable.
+	pub(crate) fn application_at(order: u64, lifetime: impl Into<Option<u64>>, payload: impl Into<Vec<u8>>) -> Frame {
 		let body = GossipRumor::application(payload.into());
 		let signer = TestIdentity::certified(TestKey::insecure_fixed_signing());
-		let issued = FrameBuilder::from(Version::V1).with_id("rumor").with_order(order);
+		let issued = FrameBuilder::from(Version::V2).with_id("rumor").with_order(order);
+		let issued = match lifetime.into() {
+			Some(lifetime) => issued.with_lifetime(lifetime),
+			None => issued,
+		};
 
 		let built = issued.with_message(body).with_signer::<Secp256k1Signature, _>(signer).build();
 		built.expect("the fixed test key signs a rumor")

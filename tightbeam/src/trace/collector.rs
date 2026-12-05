@@ -444,6 +444,9 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 
 	/// Emits the event to the assertion log and to instrumentation, when each
 	/// is enabled. The builder also emits the event on drop.
+	///
+	/// The assertion lands before the instrument record, so a reader that the
+	/// sink wakes finds the assertion.
 	pub fn emit(mut self) {
 		self.emit_internal();
 	}
@@ -475,16 +478,31 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 		let label = core::mem::take(&mut self.label);
 		let value: Option<EventValue> = self.value.take().map(Into::into);
 
-		// A testing build asserts the label after the record, so the record
-		// takes a copy of the label there. Any other build moves the label into
-		// the record.
-		#[cfg(all(feature = "instrument", any(test, feature = "testing")))]
-		let record_label = || Some(label.clone());
-		#[cfg(all(feature = "instrument", not(any(test, feature = "testing"))))]
-		let record_label = move || Some(label);
+		#[cfg(feature = "testing-fuzz")]
+		self.collector.dispatch_csp_event(&label);
+
+		#[cfg(any(test, feature = "testing"))]
+		{
+			// One lock gives the assertion its sequence number and its place
+			// in the list. A record only appends, so a poisoned lock holds a
+			// whole list, and the record reads through the poison.
+			let mut assertions = self.collector.state.assertions.lock().unwrap_or_else(PoisonError::into_inner);
+			let seq = assertions.len();
+			let tags = self.tags.take().map(|t| t.into_owned()).unwrap_or_default();
+			let assertion_label = AssertionLabel::Custom(label.clone());
+			let assertion = match &value {
+				Some(EventValue::None) | None => Assertion::new(seq, assertion_label, tags, None),
+				Some(EventValue::Value(assertion_value)) => {
+					Assertion::with_value(seq, assertion_label, tags, None, assertion_value.clone())
+				}
+			};
+
+			assertions.push(assertion);
+		}
 
 		#[cfg(feature = "instrument")]
 		if self.instrumented {
+			let record_label = move || Some(label);
 			match &value {
 				Some(EventValue::None) | None => {
 					let urn = if self.duration_ns.is_some() {
@@ -510,27 +528,6 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 					);
 				}
 			}
-		}
-
-		#[cfg(feature = "testing-fuzz")]
-		self.collector.dispatch_csp_event(&label);
-
-		#[cfg(any(test, feature = "testing"))]
-		{
-			// One lock gives the assertion its sequence number and its place
-			// in the list. A record only appends, so a poisoned lock holds a
-			// whole list, and the record reads through the poison.
-			let mut assertions = self.collector.state.assertions.lock().unwrap_or_else(PoisonError::into_inner);
-			let seq = assertions.len();
-			let tags = self.tags.take().map(|t| t.into_owned()).unwrap_or_default();
-			let assertion = match value {
-				Some(EventValue::None) | None => Assertion::new(seq, AssertionLabel::Custom(label), tags, None),
-				Some(EventValue::Value(assertion_value)) => {
-					Assertion::with_value(seq, AssertionLabel::Custom(label), tags, None, assertion_value)
-				}
-			};
-
-			assertions.push(assertion);
 		}
 
 		#[cfg(not(any(test, feature = "testing")))]
@@ -1418,11 +1415,7 @@ impl TraceCollector {
 	/// ```
 	#[cfg(feature = "instrument")]
 	pub fn emit_event(&self, event: Urn<'static>) -> Result<(), crate::TightBeamError> {
-		#[cfg(feature = "testing")]
-		self.assert_dual_write(&event, &[], ())?;
-
-		self.emit_stamped(event, || None, no_evidence);
-		Ok(())
+		self.dual_write(event, &[], (), || None, no_evidence)
 	}
 
 	/// Dual-writes `event` with no label or value, and with the payload that
@@ -1438,11 +1431,7 @@ impl TraceCollector {
 		event: Urn<'static>,
 		evidence: impl FnOnce() -> Option<E>,
 	) -> Result<(), crate::TightBeamError> {
-		#[cfg(feature = "testing")]
-		self.assert_dual_write(&event, &[], ())?;
-
-		self.emit_stamped(event, || None, evidence);
-		Ok(())
+		self.dual_write(event, &[], (), || None, evidence)
 	}
 
 	/// Dual-writes a production control-plane event that carries evidence.
@@ -1651,13 +1640,37 @@ impl TraceCollector {
 		L: Into<Cow<'static, str>>,
 		E: AsRef<[u8]>,
 	{
+		self.dual_write(event, tags, value, || Some(label().into()), evidence)
+	}
+
+	/// Dual-writes `event`: the assertion of `tags` and `value` first, and
+	/// then the instrument record of the label that `label` renders and the
+	/// payload that `evidence` renders, so a reader that the sink wakes finds
+	/// the assertion.
+	///
+	/// # Errors
+	///
+	/// - The injected error, when the runtime fault model injects a fault at `event`.
+	#[cfg(any(feature = "instrument", feature = "colony"))]
+	fn dual_write<V, E>(
+		&self,
+		event: Urn<'static>,
+		tags: &'static [&'static str],
+		value: V,
+		label: impl FnOnce() -> Option<Cow<'static, str>>,
+		evidence: impl FnOnce() -> Option<E>,
+	) -> Result<(), crate::TightBeamError>
+	where
+		V: Into<EventValue>,
+		E: AsRef<[u8]>,
+	{
 		#[cfg(feature = "testing")]
 		self.assert_dual_write(&event, tags, value)?;
 		#[cfg(not(feature = "testing"))]
 		let _ = (tags, value);
 
 		#[cfg(feature = "instrument")]
-		self.emit_stamped(event, || Some(label().into()), evidence);
+		self.emit_stamped(event, label, evidence);
 		#[cfg(not(feature = "instrument"))]
 		let _ = (event, label, evidence);
 
@@ -2804,8 +2817,12 @@ mod tests {
 
 	#[cfg(feature = "instrument")]
 	mod sink {
+		use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+		use super::{Emit, ALPHA};
 		use crate::instrumentation::{events, BoundedMemorySink, EventSink, TbEvent, TbInstrumentationConfig};
 		use crate::testing::fixtures::TestTrace;
+		use crate::testing::TestResult;
 		use crate::trace::{ConsumedTrace, TraceCollector, TraceConfig};
 
 		/// A sink of its own replaces the bounded buffer that the config of the
@@ -2909,6 +2926,78 @@ mod tests {
 
 			let seqs = TestTrace::drained(&collector, |event| event.seq);
 			assert_eq!(seqs, [u64::from(u32::MAX), u64::from(u32::MAX) + 1]);
+		}
+
+		/// The state that a [`Witnessing`] sink shares with its test.
+		#[derive(Default)]
+		struct Witness {
+			/// The collector whose assertions the sink counts.
+			trace: OnceLock<TraceCollector>,
+			/// The count that the sink read at each record, in order.
+			counts: Mutex<Vec<usize>>,
+		}
+
+		/// A sink that counts the assertions of [`ALPHA`] on its collector as
+		/// each record reaches it, as a test that the record wakes does.
+		///
+		/// The house sink keeps its records and reads no assertion, so a test
+		/// of what a woken reader finds holds this double.
+		struct Witnessing(Arc<Witness>);
+
+		impl EventSink for Witnessing {
+			// The first stamped record of a trace follows the record of its
+			// clock origin, which the count skips.
+			fn emit(&self, event: TbEvent) {
+				if event.urn == events::TRACE_CLOCK_ORIGIN {
+					return;
+				}
+
+				let Some(trace) = self.0.trace.get() else {
+					return;
+				};
+
+				let count = trace.recorded(ALPHA);
+				self.0.counts.lock().unwrap_or_else(PoisonError::into_inner).push(count);
+			}
+
+			fn drain(&self) -> Vec<TbEvent> {
+				Vec::new()
+			}
+
+			fn overflowed(&self) -> bool {
+				false
+			}
+		}
+
+		// A record reaches the sink after its assertion on the builder and on
+		// the dual-write, so a reader that the record wakes finds the
+		// assertion.
+		crate::tb_cases! {
+			fn a_record_reaches_the_sink_after_its_assertion(emit: Emit) -> TestResult {
+				let witness = Arc::new(Witness::default());
+				let trace = TraceCollector::from(TraceConfig::default().with_sink(Witnessing(Arc::clone(&witness))));
+
+				witness.trace.get_or_init(|| trace.share());
+
+				emit(&trace)?;
+
+				let counts = witness.counts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+				assert_eq!(counts, [1]);
+				Ok(())
+			}
+			cases {
+				event => |trace| {
+					trace.event(ALPHA)?.emit();
+					Ok(())
+				},
+				event_with_a_value => |trace| {
+					trace.event_with(ALPHA, &[], 7u32)?.emit();
+					Ok(())
+				},
+				/// A dual-write asserts under `testing` alone.
+				#[cfg(feature = "testing")]
+				emit_event => |trace| trace.emit_event(ALPHA),
+			}
 		}
 	}
 

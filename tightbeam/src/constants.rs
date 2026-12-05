@@ -853,17 +853,15 @@ pub const DEFAULT_MAX_HOPS: u8 = 1;
 ///   <https://cwe.mitre.org/data/definitions/770.html>
 pub const MAX_GOSSIP_PAYLOAD_BYTES: usize = 64 * 1024;
 
-/// Ceiling on the `metadata.lifetime` of a gossip relay frame.
-///
-/// A gateway refuses a relay frame past it and scores its relay. It stamps the
-/// cap on each reflood, so a peer that spends one hop of the lifetime on each
-/// relay passes the rumor on.
+/// The `metadata.lifetime` that marks a gossip rumor frame that floods. A
+/// rumor frame that keeps its rumor local carries 0, and a gateway refuses a
+/// rumor frame with any other lifetime.
 ///
 /// # Sources
 ///
 /// - CWE-20, improper input validation:
 ///   <https://cwe.mitre.org/data/definitions/20.html>
-pub const MAX_GOSSIP_TTL: u8 = 8;
+pub const GOSSIP_FLOOD_LIFETIME: u8 = 8;
 
 /// Ceiling on distinct gossip rumors retained in one in-memory journal.
 ///

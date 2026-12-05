@@ -343,11 +343,6 @@ impl TableState {
 	pub fn learned(&self) -> (usize, usize) {
 		(self.new.len(), self.tried.len())
 	}
-
-	/// Whether any tried peer exists.
-	pub fn has_tried(&self) -> bool {
-		!self.tried.is_empty()
-	}
 }
 
 /// Counts the entries in `map` that share the prefix bucket of `group`.

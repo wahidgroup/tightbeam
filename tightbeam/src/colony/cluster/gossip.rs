@@ -3,7 +3,7 @@
 //! Gateways flood origin-signed rumors across the colonies of one namespace
 //! and deliver admitted rumors locally under the operator's ingress policy.
 //! A gateway refloods a rumor once, when its journal records the rumor,
-//! unless the outer relay frame keeps the rumor local.
+//! unless the origin keeps the rumor local.
 //!
 //! # Flood scope
 //!
@@ -15,8 +15,8 @@
 //!
 //! A rumor is an origin-signed [`Frame`]. The origin gateway signs it once,
 //! and later hops and anti-entropy repair carry those same signed bytes.
-//! Its reach is in the OUTER relay frame's `metadata.lifetime`, outside the
-//! content digest.
+//! Its reach is in its own `metadata.lifetime`, which the origin signature
+//! and the content digest cover.
 //!
 //! # Admission path
 //!
@@ -38,7 +38,8 @@ use crate::colony::protocol::IssuedAt;
 use crate::colony::protocol::{GossipRumor, GossipRumorKind};
 use crate::constants::{
 	DEFAULT_GOSSIP_RATE_BURST, DEFAULT_GOSSIP_RATE_REFILL_MS, DEFAULT_GOSSIP_RETENTION_MS, DEFAULT_GOSSIP_SEEN_TTL_MS,
-	MAX_GOSSIP_LOG, MAX_GOSSIP_LOG_PER_SIGNER, MAX_GOSSIP_PAYLOAD_BYTES, MAX_GOSSIP_RATE_SIGNERS, MAX_GOSSIP_TTL,
+	GOSSIP_FLOOD_LIFETIME, MAX_GOSSIP_LOG, MAX_GOSSIP_LOG_PER_SIGNER, MAX_GOSSIP_PAYLOAD_BYTES,
+	MAX_GOSSIP_RATE_SIGNERS,
 };
 use crate::crypto::hash::{Digest, OutputSizeUser};
 use crate::crypto::sign::VerifiedSignature;
@@ -177,8 +178,7 @@ impl VerifiedRumor {
 	/// The digest over the rumor's to-be-signed encoding and its origin
 	/// signature in canonical form.
 	///
-	/// - The digest covers the identity, issue time, payload, and origin signature.
-	/// - The lifetime lives on the OUTER relay frame and MUST NOT enter the digest.
+	/// - The digest covers the identity, issue time, reach, payload, and origin signature.
 	/// - A rumor relayed with `s` flipped to `n - s` digests as its original.
 	///
 	/// # Algorithm
@@ -348,27 +348,26 @@ impl WantList {
 
 /// Whether each gateway that takes a rumor in refloods it.
 ///
-/// - The OUTER relay frame's `metadata.lifetime` carries the reach, outside the content digest.
-/// - A lifetime of 0 refloods none of the rumor, and any other lifetime up to [`MAX_GOSSIP_TTL`] floods it.
-/// - A reflood stamps the cap, by the rule of [`MAX_GOSSIP_TTL`].
-/// - Anti-entropy repair offers a retained rumor of either reach to each reconcile peer that lacks it.
+/// - The rumor frame's `metadata.lifetime` carries the reach by the rule of [`GossipRumor`].
+/// - Anti-entropy repair offers a retained rumor of either reach to each
+///   reconcile peer that lacks it, and the peer refloods a rumor that floods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RumorReach {
-	/// The gateway that holds the rumor consumes it and refloods none of it,
-	/// as for an anti-entropy push.
+	/// Each gateway that takes the rumor in consumes it and refloods none of
+	/// it.
 	Local,
 	/// Each gateway that takes the rumor in refloods it to its flood.
 	Flood,
 }
 
 impl RumorReach {
-	/// The reach that a relay stamped as `lifetime`, or [`None`] past
-	/// [`MAX_GOSSIP_TTL`], which the relay handler refuses and scores
-	/// (CWE-20).
+	/// The reach of a rumor frame whose `metadata.lifetime` is `lifetime`, by
+	/// the rule of [`GOSSIP_FLOOD_LIFETIME`], or [`None`] for a lifetime that
+	/// encodes no reach, which admission refuses (CWE-20).
 	pub(crate) fn read(lifetime: u64) -> Option<Self> {
 		match lifetime {
 			0 => Some(Self::Local),
-			lifetime if lifetime <= u64::from(MAX_GOSSIP_TTL) => Some(Self::Flood),
+			lifetime if lifetime == u64::from(GOSSIP_FLOOD_LIFETIME) => Some(Self::Flood),
 			_ => None,
 		}
 	}
@@ -382,11 +381,11 @@ impl RumorReach {
 		}
 	}
 
-	/// The `metadata.lifetime` that stamps this reach on a relay frame.
+	/// The `metadata.lifetime` that stamps this reach on a rumor frame.
 	pub(crate) fn lifetime(self) -> u64 {
 		match self {
 			Self::Local => 0,
-			Self::Flood => u64::from(MAX_GOSSIP_TTL),
+			Self::Flood => u64::from(GOSSIP_FLOOD_LIFETIME),
 		}
 	}
 
@@ -402,10 +401,9 @@ impl RumorReach {
 
 /// A rumor that passed the payload, lifetime, and freshness checks.
 ///
-/// Only an admission constructs one: [`AdmittedGossip::admit`] for a lifetime
-/// that it parses, or the gateway's own admission of a reach that its handler
-/// parsed. The gateway handler runs the signature and flood-membership checks
-/// before it.
+/// Only [`AdmittedGossip::admit`] constructs one, and it parses the reach
+/// from the rumor frame. The gateway handler runs the signature and
+/// flood-membership checks before it.
 pub struct AdmittedGossip {
 	digest: GossipDigest,
 	payload: Vec<u8>,
@@ -424,24 +422,58 @@ pub(crate) enum Intake<F> {
 	Consume { reflood: Option<F> },
 }
 
+/// Why [`AdmittedGossip::admit`] refuses a rumor. A gateway answers each one
+/// with [`TransitStatus::PermissionDenied`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RumorRefusal {
+	/// The rumor breaks a rule that holds at any clock, so an honest relay
+	/// refuses it too and sends none.
+	Invalid,
+	/// The issue time of the rumor lies outside the freshness window at the
+	/// clock of the admission. A rumor that a relay admitted fresh reaches a
+	/// gateway stale after the delay of the hop, or under a clock or a window
+	/// of the gateway's own (CWE-367).
+	Stale,
+}
+
+impl RumorRefusal {
+	/// Whether the refusal blames the relay that sent the rumor: an invalid
+	/// rumor does, and a stale one does not.
+	pub(crate) fn blames_the_relay(self) -> bool {
+		match self {
+			Self::Invalid => true,
+			Self::Stale => false,
+		}
+	}
+}
+
+impl From<RumorRefusal> for TransitStatus {
+	fn from(refusal: RumorRefusal) -> Self {
+		match refusal {
+			RumorRefusal::Invalid | RumorRefusal::Stale => TransitStatus::PermissionDenied,
+		}
+	}
+}
+
 impl AdmittedGossip {
-	/// Admits one verified rumor, or fails closed with
-	/// [`TransitStatus::PermissionDenied`].
+	/// Admits one verified rumor, or refuses it with an [`RumorRefusal`].
 	///
-	/// `ttl` is the OUTER `metadata.lifetime`, which carries the rumor's reach.
-	/// The `seen` window judges the rumor's `metadata.order`, its signed issue
-	/// time, at `now`. A gateway passes its gossip configuration's window,
-	/// which its anti-entropy repair also judges by.
+	/// - The rumor's `metadata.lifetime` carries its reach by the rule of [`GossipRumor`].
+	/// - The `seen` window judges the rumor's `metadata.order`, its signed issue time, at `now`.
+	/// - A gateway passes the window of its gossip configuration, which its
+	///   anti-entropy repair also judges by.
 	///
 	/// # Refusal
 	///
-	/// Each of these refuses the rumor:
+	/// Each of these refuses the rumor as [`RumorRefusal::Invalid`]:
 	///
 	/// - The frame is no carrier of a [`GossipRumor`] ([`Frame::decode_message`]).
 	/// - The payload exceeds [`MAX_GOSSIP_PAYLOAD_BYTES`].
-	/// - `ttl` exceeds [`MAX_GOSSIP_TTL`], which caps the lifetime at the trust boundary (CWE-20).
-	/// - The issue time lies outside the `seen` window of `now`, on either side.
+	/// - The frame carries no lifetime, or one other than 0 and [`GOSSIP_FLOOD_LIFETIME`] (CWE-20).
 	/// - The to-be-signed encoding of the rumor fails, so it has no digest.
+	///
+	/// An issue time outside the `seen` window of `now`, on either side,
+	/// refuses the rumor as [`RumorRefusal::Stale`].
 	///
 	/// # Examples
 	///
@@ -449,56 +481,41 @@ impl AdmittedGossip {
 	/// use core::time::Duration;
 	///
 	/// use tightbeam::clock::UnixMillis;
-	/// use tightbeam::colony::cluster::{AdmittedGossip, FreshnessWindow};
+	/// use tightbeam::colony::cluster::{RumorRefusal, AdmittedGossip, FreshnessWindow};
 	/// use tightbeam::crypto::hash::Sha3_256;
-	/// use tightbeam::policy::TransitStatus;
 	/// use tightbeam::testing::fixtures::TestRumor;
 	///
 	/// let rumor = TestRumor::verified(TestRumor::application(1_000, [1, 2, 3]));
 	/// let seen = FreshnessWindow::new(Duration::from_secs(30));
 	///
-	/// let admitted = AdmittedGossip::admit::<Sha3_256>(&rumor, 0, seen, UnixMillis::new(1_000));
+	/// let admitted = AdmittedGossip::admit::<Sha3_256>(&rumor, seen, UnixMillis::new(1_000));
 	/// assert!(admitted.is_ok_and(|admitted| admitted.payload() == [1, 2, 3]));
 	///
 	/// // 31 s later the issue time is stale.
-	/// let stale = AdmittedGossip::admit::<Sha3_256>(&rumor, 0, seen, UnixMillis::new(32_000));
-	/// assert_eq!(stale.err(), Some(TransitStatus::PermissionDenied));
+	/// let stale = AdmittedGossip::admit::<Sha3_256>(&rumor, seen, UnixMillis::new(32_000));
+	/// assert_eq!(stale.err(), Some(RumorRefusal::Stale));
 	/// ```
 	pub fn admit<D: Digest>(
 		rumor: &VerifiedRumor,
-		ttl: u64,
 		seen: impl Into<FreshnessWindow>,
 		now: UnixMillis,
-	) -> Result<Self, TransitStatus> {
-		let reach = RumorReach::read(ttl).ok_or(TransitStatus::PermissionDenied)?;
-		Self::admit_at_reach::<D>(rumor, reach, seen, now)
-	}
-
-	/// Admits one verified rumor that travels at `reach`, by the payload and
-	/// freshness rules of [`Self::admit`].
-	///
-	/// # Errors
-	///
-	/// - [`TransitStatus::PermissionDenied`] -- each refusal of [`Self::admit`]
-	///   other than the lifetime, which `reach` already holds within its cap.
-	pub(crate) fn admit_at_reach<D: Digest>(
-		rumor: &VerifiedRumor,
-		reach: RumorReach,
-		seen: impl Into<FreshnessWindow>,
-		now: UnixMillis,
-	) -> Result<Self, TransitStatus> {
+	) -> Result<Self, RumorRefusal> {
 		let frame = rumor.frame();
-		let body: GossipRumor = frame.decode_message().map_err(|_| TransitStatus::PermissionDenied)?;
-
+		let body: GossipRumor = frame.decode_message().map_err(|_| RumorRefusal::Invalid)?;
+		let reach = frame.metadata().lifetime().and_then(RumorReach::read);
+		let reach = reach.ok_or(RumorRefusal::Invalid)?;
 		let within_payload = body.payload.len() <= MAX_GOSSIP_PAYLOAD_BYTES;
 		let fresh = seen.into().admits(frame.issued_at(), now);
-		if within_payload && fresh {
-			let digest = rumor.gossip_digest::<D>().map_err(|_| TransitStatus::PermissionDenied)?;
-			let admitted = Self { digest, payload: body.payload, kind: body.kind, reach };
-			Ok(admitted)
-		} else {
-			Err(TransitStatus::PermissionDenied)
+		if !within_payload {
+			return Err(RumorRefusal::Invalid);
 		}
+		if !fresh {
+			return Err(RumorRefusal::Stale);
+		}
+
+		let digest = rumor.gossip_digest::<D>().map_err(|_| RumorRefusal::Invalid)?;
+		let admitted = Self { digest, payload: body.payload, kind: body.kind, reach };
+		Ok(admitted)
 	}
 
 	/// What this gateway does with the rumor once its journal answered
@@ -543,7 +560,7 @@ impl AdmittedGossip {
 		self.kind.journal(journal, signer, self.digest, rumor, now)
 	}
 
-	/// The reach that this copy arrived at.
+	/// The reach that the origin signed into the rumor.
 	pub(crate) fn reach(&self) -> RumorReach {
 		self.reach
 	}
@@ -911,13 +928,12 @@ pub trait GossipJournal: Send + Sync {
 	/// - [`ClusterError`] -- a backend fault, such as a poisoned lock.
 	fn held_digests(&self, now: UnixMillis) -> Result<Vec<GossipDigest>, ClusterError>;
 
-	/// The retained rumor frames for the digests a peer wants, each beside the
-	/// digest the journal recorded it under.
+	/// The retained rumor frames for the digests a peer wants.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError`] -- a backend fault, such as a poisoned lock.
-	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError>;
+	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError>;
 
 	/// The retained rumors that wait for local delivery, each beside the digest
 	/// the journal recorded it under, apart from those a task already claimed
@@ -1487,16 +1503,15 @@ impl GossipJournal for MemoryGossipJournal {
 		Ok(digests)
 	}
 
-	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
+	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError> {
 		let mut ledger = self.ledger.lock()?;
-
 		ledger.prune(self.retention, now);
 
 		let found = wanted
 			.iter()
-			.filter_map(|digest| ledger.entries.get(digest).map(|entry| (digest, entry)))
-			.filter_map(|(digest, entry)| match &entry.body {
-				JournalBody::Retained { rumor, .. } => Some((*digest, rumor.as_ref().clone())),
+			.filter_map(|digest| ledger.entries.get(digest))
+			.filter_map(|entry| match &entry.body {
+				JournalBody::Retained { rumor, .. } => Some(rumor.as_ref().clone()),
 				JournalBody::Witnessed => None,
 			})
 			.collect();
@@ -1566,7 +1581,9 @@ mod tests {
 	use crate::builder::{FrameBuilder, TypeBuilder};
 	use crate::crypto::hash::{Sha3_256, Sha3_512};
 	use crate::crypto::sign::ecdsa::Secp256k1Signature;
+	use crate::crypto::sign::SignerError;
 	use crate::decode;
+	use crate::der::Encode;
 	use crate::encode;
 	use crate::tb_cases;
 	use crate::testing::{TestFrame, TestIdentity, TestKey, TestMessage, TestResult, TestRumor};
@@ -1576,6 +1593,9 @@ mod tests {
 
 	/// The freshness and retention window the fixtures run under.
 	const WINDOW: Duration = Duration::from_millis(30_000);
+
+	/// The lifetime of a rumor that floods.
+	const FLOOD: u64 = GOSSIP_FLOOD_LIFETIME as u64;
 
 	/// The fixed rumor, beside its digest.
 	fn rumor() -> (Frame, GossipDigest) {
@@ -1628,7 +1648,7 @@ mod tests {
 		assert_eq!(TestRumor::digest(&frame), TestRumor::digest(&frame));
 	}
 
-	// A digest tracks the payload and the order of its rumor.
+	// A digest tracks the payload, the order, and the reach of its rumor.
 	tb_cases! {
 		fn the_digest_tracks(other: Frame) {
 			let (_rumor, digest) = rumor();
@@ -1637,7 +1657,22 @@ mod tests {
 		cases {
 			payload => TestRumor::application(1_000, [9, 9, 9]),
 			order => TestRumor::application(2_000, [1, 2, 3]),
+			reach => rumor_at(0),
 		}
+	}
+
+	/// A relay that restamps the lifetime of a rumor breaks its origin
+	/// signature, whose signed attributes digest the frame as the origin built
+	/// it, so no relay can change the reach (CWE-345).
+	#[test]
+	fn a_restamped_reach_breaks_the_origin_signature() -> TestResult {
+		let (flood, local) = (rumor_at(FLOOD), rumor_at(0));
+		let restamped = TestFrame::tamper(&flood, flood.metadata().to_der()?, local.metadata().to_der()?);
+
+		let identity = TestIdentity::insecure_fixed();
+		let verified = restamped.verify_under(identity.signing_certificate(), identity.policy());
+		assert!(matches!(verified, Err(TightBeamError::Signer(SignerError::SignedAttributes))));
+		Ok(())
 	}
 
 	/// A rumor relayed through a decode and a re-encode keeps its digest.
@@ -1649,10 +1684,14 @@ mod tests {
 		Ok(())
 	}
 
-	/// The admission of `rumor` at [`T0`], at the relay lifetime `lifetime`,
-	/// inside the fixture window.
-	fn admitted(rumor: Frame, lifetime: u64) -> AdmittedGossip {
-		let admission = AdmittedGossip::admit::<Sha3_256>(&TestRumor::verified(rumor), lifetime, WINDOW, T0);
+	/// The fixed rumor at the lifetime `lifetime`.
+	fn rumor_at(lifetime: impl Into<Option<u64>>) -> Frame {
+		TestRumor::application_at(1_000, lifetime, [1, 2, 3])
+	}
+
+	/// The admission of `rumor` at [`T0`], inside the fixture window.
+	fn admitted(rumor: Frame) -> AdmittedGossip {
+		let admission = AdmittedGossip::admit::<Sha3_256>(&TestRumor::verified(rumor), WINDOW, T0);
 		admission.expect("admission takes a fresh rumor inside its caps")
 	}
 
@@ -1661,17 +1700,18 @@ mod tests {
 	#[test]
 	fn admit_accepts_valid_rumor() {
 		let (rumor, digest) = rumor();
-		let admitted = admitted(rumor, 4);
+		let admitted = admitted(rumor);
 		assert_eq!((admitted.digest(), admitted.payload()), (&digest, [1, 2, 3].as_slice()));
 	}
 
-	/// A rumor whose own signature verifies but whose body is no
-	/// `GossipRumor`.
+	/// A rumor whose own signature verifies and whose lifetime floods, but
+	/// whose body is no `GossipRumor`.
 	fn undecodable_rumor() -> Frame {
 		let signer = TestIdentity::certified(TestKey::insecure_fixed_signing());
-		let built = FrameBuilder::from(Version::V1)
+		let built = FrameBuilder::from(Version::V2)
 			.with_id("rumor")
 			.with_order(1_000)
+			.with_lifetime(FLOOD)
 			.with_message(TestMessage::sample(None))
 			.with_signer::<Secp256k1Signature, _>(signer)
 			.build();
@@ -1679,44 +1719,56 @@ mod tests {
 		built.expect("the fixed test key signs a frame")
 	}
 
-	// Admission refuses a payload past its cap, a lifetime past its cap, a
-	// rumor outside the freshness window, and a body that is no
-	// `GossipRumor`, each as a denial.
+	// Admission refuses a payload past its cap, a missing lifetime, a lifetime
+	// that encodes no reach, and a body that is no `GossipRumor` as invalid,
+	// and a rumor outside the freshness window as stale.
 	tb_cases! {
-		fn admit_refuses((rumor, ttl, now): (Frame, u64, u64)) {
+		fn admit_refuses((rumor, now, refusal): (Frame, u64, RumorRefusal)) {
 			let verified = TestRumor::verified(rumor);
-			let admission = AdmittedGossip::admit::<Sha3_256>(&verified, ttl, WINDOW, UnixMillis::new(now));
-			assert!(matches!(admission, Err(TransitStatus::PermissionDenied)));
+			let admission = AdmittedGossip::admit::<Sha3_256>(&verified, WINDOW, UnixMillis::new(now));
+			assert_eq!(admission.err(), Some(refusal));
 		}
 		cases {
-			oversized_payload => (TestRumor::application(1_000, vec![0u8; MAX_GOSSIP_PAYLOAD_BYTES + 1]), 4, 1_000),
-			excessive_ttl => (TestRumor::fixed(), u64::from(MAX_GOSSIP_TTL) + 1, 1_000),
-			stale_rumor => (TestRumor::fixed(), 4, 100_000),
-			undecodable_body => (undecodable_rumor(), 4, 1_000),
+			oversized_payload => {
+				(TestRumor::application(1_000, vec![0u8; MAX_GOSSIP_PAYLOAD_BYTES + 1]), 1_000, RumorRefusal::Invalid)
+			},
+			no_lifetime => (rumor_at(None), 1_000, RumorRefusal::Invalid),
+			unencoded_lifetime => (rumor_at(FLOOD - 1), 1_000, RumorRefusal::Invalid),
+			stale_rumor => (TestRumor::fixed(), 100_000, RumorRefusal::Stale),
+			undecodable_body => (undecodable_rumor(), 1_000, RumorRefusal::Invalid),
 		}
 	}
 
-	/// The cap on a lifetime.
-	const CAP: u64 = MAX_GOSSIP_TTL as u64;
+	// An invalid rumor blames the relay that sent it, and a stale one does
+	// not.
+	tb_cases! {
+		fn a_refusal_blames_the_relay((refusal, blames): (RumorRefusal, bool)) {
+			assert_eq!(refusal.blames_the_relay(), blames);
+		}
+		cases {
+			invalid_blames => (RumorRefusal::Invalid, true),
+			stale_does_not => (RumorRefusal::Stale, false),
+		}
+	}
 
-	// Every cell of a read reach: a lifetime of 0, within the cap, at it, one
-	// past it, and one past the width of a byte, which no cast may wrap back
-	// within the cap.
+	// Every cell of a read reach: a lifetime of 0, one below the flood
+	// lifetime, the flood lifetime, one past it, and one past the width of a
+	// byte, which no cast may wrap back to the flood lifetime.
 	tb_cases! {
 		fn a_read_reach_is((lifetime, reach): (u64, Option<RumorReach>)) {
 			assert_eq!(RumorReach::read(lifetime), reach);
 		}
 		cases {
-			none_left_stays_local => (0, Some(RumorReach::Local)),
-			within_the_cap_floods => (3, Some(RumorReach::Flood)),
-			at_the_cap_floods => (CAP, Some(RumorReach::Flood)),
-			past_the_cap_is_refused => (CAP + 1, None),
-			past_the_width_is_refused => (256 + 3, None),
+			zero_stays_local => (0, Some(RumorReach::Local)),
+			below_the_flood_lifetime_is_refused => (FLOOD - 1, None),
+			the_flood_lifetime_floods => (FLOOD, Some(RumorReach::Flood)),
+			past_the_flood_lifetime_is_refused => (FLOOD + 1, None),
+			past_the_width_is_refused => (256 + FLOOD, None),
 		}
 	}
 
 	// A publish that asks for a lifetime of 0 stays local, and one that asks
-	// for none, for one within the cap, or for one past it floods.
+	// for none or for any other lifetime floods.
 	tb_cases! {
 		fn a_requested_reach_is((requested, reach): (Option<u64>, RumorReach)) {
 			assert_eq!(RumorReach::requested(requested), reach);
@@ -1725,23 +1777,24 @@ mod tests {
 			zero_stays_local => (Some(0), RumorReach::Local),
 			none_floods => (None, RumorReach::Flood),
 			two_floods => (Some(2), RumorReach::Flood),
-			past_the_cap_floods => (Some(u64::MAX), RumorReach::Flood),
+			the_widest_floods => (Some(u64::MAX), RumorReach::Flood),
 		}
 	}
 
-	// A local reach stamps a lifetime of 0, and the flood stamps the cap.
+	// A local reach stamps a lifetime of 0, and the flood stamps the flood
+	// lifetime.
 	tb_cases! {
 		fn a_reach_stamps((reach, lifetime): (RumorReach, u64)) {
 			assert_eq!(reach.lifetime(), lifetime);
 		}
 		cases {
 			local_as_zero => (RumorReach::Local, 0),
-			the_flood_as_the_cap => (RumorReach::Flood, CAP),
+			the_flood_as_its_lifetime => (RumorReach::Flood, FLOOD),
 		}
 	}
 
 	/// One cell of the intake table: the journal's answer, the flood, the
-	/// lifetime the rumor arrived at, and the intake.
+	/// lifetime of the rumor, and the intake.
 	type IntakeCell = (Admission, Option<()>, u64, Intake<()>);
 
 	/// The intake that consumes the rumor and refloods it.
@@ -1754,17 +1807,17 @@ mod tests {
 	// new rumor refloods only with a flood and a reach of the flood.
 	tb_cases! {
 		fn the_intake_table((journaled, flood, lifetime, intake): IntakeCell) {
-			let admitted = admitted(TestRumor::fixed(), lifetime);
+			let admitted = admitted(rumor_at(lifetime));
 			assert_eq!(admitted.intake(journaled, flood), intake);
 		}
 		cases {
-			duplicate_in_a_flood_drops => (Admission::Duplicate, Some(()), CAP, Intake::Drop),
+			duplicate_in_a_flood_drops => (Admission::Duplicate, Some(()), FLOOD, Intake::Drop),
 			duplicate_kept_local_in_a_flood_drops => (Admission::Duplicate, Some(()), 0, Intake::Drop),
-			duplicate_in_no_flood_drops => (Admission::Duplicate, None, CAP, Intake::Drop),
+			duplicate_in_no_flood_drops => (Admission::Duplicate, None, FLOOD, Intake::Drop),
 			duplicate_kept_local_in_no_flood_drops => (Admission::Duplicate, None, 0, Intake::Drop),
-			new_in_a_flood_refloods => (Admission::New, Some(()), CAP, REFLOODS),
+			new_in_a_flood_refloods => (Admission::New, Some(()), FLOOD, REFLOODS),
 			new_kept_local_in_a_flood_consumes => (Admission::New, Some(()), 0, CONSUMES),
-			new_in_no_flood_consumes => (Admission::New, None, CAP, CONSUMES),
+			new_in_no_flood_consumes => (Admission::New, None, FLOOD, CONSUMES),
 			new_kept_local_in_no_flood_consumes => (Admission::New, None, 0, CONSUMES),
 		}
 	}
@@ -1773,7 +1826,7 @@ mod tests {
 	// reads as a new rumor.
 	tb_cases! {
 		fn a_probe_reads_as((held, intake): (bool, Intake<()>)) {
-			let admitted = admitted(TestRumor::fixed(), CAP);
+			let admitted = admitted(TestRumor::fixed());
 			assert_eq!(admitted.probe(held), intake);
 		}
 		cases {
@@ -2120,7 +2173,7 @@ mod tests {
 		journal.record(b"signer-a", digest_carrying(2), &rumor_carrying(2), T0, T0)?;
 
 		let fetched = journal.fetch(&[digest_carrying(1)], T0)?;
-		assert_eq!(fetched, vec![(digest_carrying(1), rumor_carrying(1))]);
+		assert_eq!(fetched, vec![rumor_carrying(1)]);
 		Ok(())
 	}
 
@@ -2306,20 +2359,19 @@ mod tests {
 mod proofs {
 	use super::*;
 
-	/// The cap on a lifetime.
-	const CAP: u64 = MAX_GOSSIP_TTL as u64;
+	/// The lifetime of a rumor that floods.
+	const FLOOD: u64 = GOSSIP_FLOOD_LIFETIME as u64;
 
-	/// For every lifetime, a relay frame reads as local at 0, as the flood up
-	/// to the cap, and as none past it, so no cast wraps a lifetime back within
-	/// the cap.
+	/// For every lifetime, a rumor frame reads as local at 0, as the flood at
+	/// the flood lifetime, and as none at any other, so no cast wraps a
+	/// lifetime back to an encoding.
 	#[kani::proof]
-	fn a_lifetime_reads_as_its_reach_up_to_the_cap_alone() {
+	fn a_lifetime_reads_as_a_reach_at_zero_and_the_flood_lifetime_alone() {
 		let lifetime: u64 = kani::any();
-
 		match RumorReach::read(lifetime) {
 			Some(RumorReach::Local) => assert!(lifetime == 0),
-			Some(RumorReach::Flood) => assert!(lifetime > 0 && lifetime <= CAP),
-			None => assert!(lifetime > CAP),
+			Some(RumorReach::Flood) => assert!(lifetime == FLOOD),
+			None => assert!(lifetime != 0 && lifetime != FLOOD),
 		}
 	}
 
@@ -2328,7 +2380,6 @@ mod proofs {
 	#[kani::proof]
 	fn a_publish_stays_local_at_a_lifetime_of_zero_alone() {
 		let requested: Option<u64> = kani::any();
-
 		let local = RumorReach::requested(requested) == RumorReach::Local;
 		assert!(local == (requested == Some(0)));
 	}

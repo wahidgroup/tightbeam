@@ -54,7 +54,7 @@ pub use export::{
 };
 pub use gossip::{
 	Admission, AdmittedGossip, GossipAdmission, GossipConfig, GossipDigest, GossipJournal, JournalLimits, LocalClaim,
-	LocalClaimGuard, MemoryGossipJournal, TokenBucketAdmission, VerifiedRumor, WantList,
+	LocalClaimGuard, MemoryGossipJournal, RumorRefusal, TokenBucketAdmission, VerifiedRumor, WantList,
 };
 pub use peer::{AdmittedPeerAd, HopBudget, RelayTrail, WireHopBudget};
 pub use peer_table::{

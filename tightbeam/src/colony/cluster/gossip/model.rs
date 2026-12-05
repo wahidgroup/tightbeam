@@ -4,8 +4,8 @@
 //! # Steps
 //!
 //! - Each gateway holds a journal of its own.
-//! - A delivery runs the journal of the rumor's kind, and the intake of what
-//!   [`AdmittedGossip::admit`] admits at the lifetime of the flood.
+//! - A delivery runs the journal of the rumor's kind, and the intake of a
+//!   rumor that floods, as [`AdmittedGossip::admit`] admits it.
 //! - A gateway that refloods sends one copy to each neighbor.
 //! - A step delivers one copy in flight, so the search reaches every order of delivery.
 //!
@@ -37,8 +37,7 @@ use crate::testing::TestRumor;
 use crate::Frame;
 
 use super::{
-	Admission, AdmittedGossip, GossipDigest, GossipJournal, Intake, LocalClaim, MemoryGossipJournal, RumorReach,
-	VerifiedRumor,
+	Admission, AdmittedGossip, GossipDigest, GossipJournal, Intake, LocalClaim, MemoryGossipJournal, VerifiedRumor,
 };
 
 /// The links of the model: a ring from 0 through 3 and back to 0, and a chord
@@ -76,22 +75,20 @@ const MAX_STATES: usize = <DefaultRefinementChecker<'static, DefaultCache> as Re
 /// reads two as a break, and two and more lead to the same next states.
 const COUNT_STOP: u8 = 2;
 
-/// The rumor of the model and its admission at the lifetime of the flood.
+/// The rumor of the model, which floods, and its admission.
 ///
-/// Each copy carries the lifetime of the flood, and admission reads nothing
-/// else that differs between two copies, so the fixture admits the rumor once.
+/// Each copy carries the one rumor frame that the origin signed, so the
+/// fixture admits the rumor once.
 struct Rumor {
 	verified: VerifiedRumor,
 	admitted: AdmittedGossip,
 }
 
 impl Rumor {
-	/// The fixed test rumor, admitted at its issue time.
+	/// The fixed test rumor, which floods, admitted at its issue time.
 	fn fixed() -> Self {
 		let verified = TestRumor::verified(TestRumor::fixed());
-		let lifetime = RumorReach::Flood.lifetime();
-
-		let admitted = AdmittedGossip::admit::<Sha3_256>(&verified, lifetime, WINDOW, NOW);
+		let admitted = AdmittedGossip::admit::<Sha3_256>(&verified, WINDOW, NOW);
 		let admitted = admitted.expect("the rumor is fresh at its issue time");
 		Self { verified, admitted }
 	}
@@ -173,7 +170,7 @@ impl GossipJournal for Forgetful {
 		Ok(Vec::new())
 	}
 
-	fn fetch(&self, _wanted: &[GossipDigest], _now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
+	fn fetch(&self, _wanted: &[GossipDigest], _now: UnixMillis) -> Result<Vec<Frame>, ClusterError> {
 		Ok(Vec::new())
 	}
 
