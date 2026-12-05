@@ -115,7 +115,8 @@ pub(crate) const DEFAULT_MAX_FAILURES: u32 = 3;
 /// evicts its hive at `max_failures` in a row, or once the hive gave no live
 /// answer for longer than `timeout`, with no separate retry policy.
 pub struct HeartbeatConfig {
-	/// The time between heartbeat cycles.
+	/// The time between heartbeat cycles, and between the rounds of the
+	/// gossip delivery retry.
 	pub interval: Duration,
 	/// The silence after which a failed heartbeat evicts its hive. Each
 	/// heartbeat of the gateway's loop also waits this long for its answer,
@@ -677,7 +678,7 @@ pub struct ClusterConfig {
 	/// The peer-federation dial list, the advertise beat and address, and the
 	/// dial policy.
 	pub peer: PeerConfig,
-	/// The gossip freshness, origin TTL, ingress, journal, and admission.
+	/// The gossip settings of [`GossipConfig`].
 	///
 	/// Startup clamps [`GossipConfig::seen_ttl`] to the journal's retention.
 	/// The journal keeps a digest only while its rumor's issue time lies inside

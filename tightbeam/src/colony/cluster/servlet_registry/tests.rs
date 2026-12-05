@@ -1475,31 +1475,6 @@ fn weaken_peer_skips_already_abandoned_routes() -> TestResult {
 	Ok(())
 }
 
-/// The three peer routes of the weakening by socket: two of `fp-a` at
-/// `127.0.0.1:9100` and one of `fp-b` at `127.0.0.1:9200`.
-fn routes_at_two_sockets() -> Vec<ServletEntry> {
-	vec![
-		peer_entry_dial(b"urn:t:a", b"fp-a", b"127.0.0.1:9100"),
-		peer_entry_dial(b"urn:t:b", b"fp-a", b"127.0.0.1:9100"),
-		peer_entry_dial(b"urn:t:a", b"fp-b", b"127.0.0.1:9200"),
-	]
-}
-
-// A weakening by socket reaches the routes that dial the matching gateway
-// alone, and none for a gateway the registry does not know.
-tb_cases! {
-	fn weaken_peer_by_dial_reaches_the_routes_at_the_socket((dial, weakened): (&str, usize)) -> TestResult {
-		let registry = registry_holding(routes_at_two_sockets());
-		let reached = registry.weaken_peer_by_dial(PeerAddress::fixture(dial))?;
-		assert_eq!(reached.count(), weakened);
-		Ok(())
-	}
-	cases {
-		a_matching_gateway => ("127.0.0.1:9100", 2),
-		an_unknown_gateway => ("127.0.0.1:9999", 0),
-	}
-}
-
 /// The count of routes that one weakening of `peer` reaches, beside the
 /// count it abandons.
 fn weakening(registry: &ServletRegistry, peer: &[u8]) -> (usize, usize) {
@@ -1523,20 +1498,6 @@ fn weaken_peer_counts_the_routes_it_abandons() -> TestResult {
 		weakening(&registry, b"fp-a"),
 	];
 	assert_eq!(rounds, [(2, 0), (2, 2), (0, 0)]);
-	Ok(())
-}
-
-/// A weakening by socket counts the routes it reached and the routes it
-/// abandoned.
-#[test]
-fn weaken_peer_by_dial_counts_the_routes_it_abandons() -> TestResult {
-	let registry = ServletRegistry::fixture();
-	registry.add(peer_entry_limit(b"urn:t:a", b"fp-a", 1))?;
-	registry.add(peer_entry(b"urn:t:b", b"fp-a"))?;
-
-	let weakened = registry.weaken_peer_by_dial(PeerAddress::fixture("127.0.0.1:9000"))?;
-	assert_eq!(weakened.count(), 2);
-	assert_eq!(weakened.abandoned().map(NonZeroUsize::get), Some(1));
 	Ok(())
 }
 

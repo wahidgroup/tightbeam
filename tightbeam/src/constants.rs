@@ -853,15 +853,16 @@ pub const DEFAULT_MAX_HOPS: u8 = 1;
 ///   <https://cwe.mitre.org/data/definitions/770.html>
 pub const MAX_GOSSIP_PAYLOAD_BYTES: usize = 64 * 1024;
 
-/// Ceiling on the initial time-to-live an origin gossip may request.
+/// Ceiling on the `metadata.lifetime` of a gossip relay frame.
 ///
-/// The time-to-live is the hop radius of a flood, so the cap bounds the basic
-/// reproduction number of one rumor, whatever a publisher requests.
+/// A gateway refuses a relay frame past it and scores its relay. It stamps the
+/// cap on each reflood, so a peer that spends one hop of the lifetime on each
+/// relay passes the rumor on.
 ///
 /// # Sources
 ///
-/// - CWE-770, allocation of resources without limits or throttling:
-///   <https://cwe.mitre.org/data/definitions/770.html>
+/// - CWE-20, improper input validation:
+///   <https://cwe.mitre.org/data/definitions/20.html>
 pub const MAX_GOSSIP_TTL: u8 = 8;
 
 /// Ceiling on distinct gossip rumors retained in one in-memory journal.
@@ -902,11 +903,6 @@ pub const DEFAULT_GOSSIP_SEEN_TTL_MS: u64 = 120_000;
 /// Retention must be at least as long as the deduplication window, so
 /// reconciliation can repair a node that returns within the window.
 pub const DEFAULT_GOSSIP_RETENTION_MS: u64 = 120_000;
-
-/// Default initial time-to-live an origin gossip requests.
-///
-/// [`MAX_GOSSIP_TTL`] bounds it from above.
-pub const DEFAULT_GOSSIP_TTL: u8 = 8;
 
 /// Default token-bucket burst one gossip signer may spend at once.
 ///

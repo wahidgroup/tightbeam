@@ -190,9 +190,9 @@ pub enum GossipRumorKind {
 /// - The rumor frame's `metadata.id` is the rumor identity, and its
 ///   `metadata.order` the issue time in Unix milliseconds (§5.7.1 permits a
 ///   time-based order). The origin gateway copies both from the publish frame.
-/// - Hop state, such as the remaining flood radius, MUST stay outside the
-///   rumor frame. It travels in the `metadata.lifetime` of the outer relay
-///   frame, which each relay rebuilds and re-signs.
+/// - The reach of a relay MUST stay outside the rumor frame. It travels in
+///   the `metadata.lifetime` of the outer relay frame, which each relay
+///   rebuilds and re-signs.
 #[derive(Debug, Beamable, Clone, PartialEq)]
 pub struct GossipRumor {
 	/// The opaque payload: an application payload for the ingress policy, or

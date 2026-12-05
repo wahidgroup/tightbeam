@@ -60,8 +60,8 @@ pub use tightbeam::colony::urn::ColonyNamespace;
 pub use tightbeam::colony::work::{ClusterWorkRequest, ClusterWorkResponse};
 pub use tightbeam::colony::SubmitWork;
 pub use tightbeam::constants::{
-	DEFAULT_COMMAND_FRESHNESS_WINDOW_MS, DEFAULT_GOSSIP_RETENTION_MS, MAX_ADVERTISED_TYPES, MAX_GOSSIP_PAYLOAD_BYTES,
-	MAX_GOSSIP_TTL, MAX_PEER_BUCKET,
+	DEFAULT_COMMAND_FRESHNESS_WINDOW_MS, MAX_ADVERTISED_TYPES, MAX_GOSSIP_PAYLOAD_BYTES, MAX_GOSSIP_TTL,
+	MAX_PEER_BUCKET,
 };
 pub use tightbeam::crypto::key::Secp256k1KeyProvider;
 pub use tightbeam::crypto::policy::Secp256k1Policy;
@@ -582,14 +582,14 @@ pub fn gateway_fingerprint(certificate: &Certificate) -> Vec<u8> {
 }
 
 /// Signs a [`ClusterRequest::PublishGossip`] control frame with an
-/// issue-time order and a hop radius.
+/// issue-time order and the lifetime that the publish requests.
 pub async fn signed_publish_gossip(
 	key: &Secp256k1SigningKey,
 	id: impl AsRef<[u8]>,
 	body: GossipRumor,
-	hop_ttl: u64,
+	lifetime: u64,
 ) -> Result<Frame, TightBeamError> {
-	signed_publish_gossip_at(key, id, body, hop_ttl, UnixMillis::now()).await
+	signed_publish_gossip_at(key, id, body, lifetime, UnixMillis::now()).await
 }
 
 /// Signs a [`ClusterRequest::PublishGossip`] control frame issued at
@@ -598,7 +598,7 @@ pub async fn signed_publish_gossip_at(
 	key: &Secp256k1SigningKey,
 	id: impl AsRef<[u8]>,
 	body: GossipRumor,
-	hop_ttl: u64,
+	lifetime: u64,
 	issued_at: UnixMillis,
 ) -> Result<Frame, TightBeamError> {
 	let id = id.as_ref();
@@ -606,7 +606,7 @@ pub async fn signed_publish_gossip_at(
 		.compose()
 		.with_id(id)
 		.with_order(issued_at.get())
-		.with_lifetime(hop_ttl)
+		.with_lifetime(lifetime)
 		.with_message(ClusterRequest::PublishGossip(body))
 		.build()?;
 
