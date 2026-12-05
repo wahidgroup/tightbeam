@@ -493,10 +493,10 @@ impl ClusterConfigBuilder {
 
 	/// Replace the gossip section.
 	///
-	/// The section covers freshness, origin TTL, ingress, the journal, and
-	/// admission, and it defaults to [`GossipConfig::default`]. The ingress
-	/// and the admission that their own methods set win over the section,
-	/// whether those methods come before or after this one.
+	/// The section is a [`GossipConfig`], and it defaults to
+	/// [`GossipConfig::default`]. The ingress and the admission that their
+	/// own methods set win over the section, whether those methods come
+	/// before or after this one.
 	pub fn with_gossip_config(mut self, config: GossipConfig) -> Self {
 		self.gossip = config;
 		self

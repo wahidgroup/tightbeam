@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::builder::frame::FrameBuilder;
 use crate::builder::TypeBuilder;
+use crate::colony::cluster::gossip::RumorReach;
 use crate::colony::cluster::peer::AdmittedPeerAd;
 use crate::colony::cluster::runtime::bounds::{ColonyConfig, ColonyDialProtocol, ColonyDigest, GatewayRuntimeCtx};
 use crate::colony::cluster::runtime::gossip_tasks::{GossipOrigin, GossipPipelineCtx, HintSource};
@@ -16,8 +17,7 @@ use crate::colony::protocol::PeerGossip;
 use crate::colony::protocol::{
 	GossipReconciliation, GossipRumor, GossipWant, PeerAdvertisement, PeerAdvertisementResponse, ReplyForm,
 };
-use crate::constants::MAX_PEX_SAMPLE;
-use crate::constants::{MAX_GOSSIP_LOG, MAX_GOSSIP_TTL};
+use crate::constants::{MAX_GOSSIP_LOG, MAX_PEX_SAMPLE};
 use crate::instrumentation::events::{CLUSTER_PEER_ADVERTISED, CLUSTER_RECONCILE_ANSWERED};
 use crate::policy::TransitStatus;
 use crate::transport::Protocol;
@@ -122,16 +122,14 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 				return Refusal::to(&frame, audit).gossip(refusal.into());
 			}
 		};
+
 		let refusal = Refusal::to(&frame, audit).by(&relay_id);
 
-		// The outer `lifetime` is hop-authenticated, so an absent TTL is relay
-		// misbehavior and scores the relay.
-		let hop_ttl = match frame.metadata().lifetime() {
-			Some(hop_ttl) => hop_ttl,
-			None => {
-				let scored = self.weaken_invalid_relay(GossipOrigin::Relay, Some(&relay_id));
-				return refusal.gossip_scored(scored, TransitStatus::PermissionDenied);
-			}
+		// The outer `lifetime` is hop-authenticated, so a lifetime that is
+		// absent or past its cap is relay misbehavior and scores the relay.
+		let Some(reach) = frame.metadata().lifetime().and_then(RumorReach::read) else {
+			let scored = self.weaken_invalid_relay(GossipOrigin::Relay, Some(&relay_id));
+			return refusal.gossip_scored(scored, TransitStatus::PermissionDenied);
 		};
 
 		// The origin signature verifies on the peer trust plane, and the
@@ -152,11 +150,11 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 		};
 		let rumor = VerifiedRumor::new(rumor, signature);
 
-		// The freshness of a relayed rumor is its issue time, which `admit`
+		// The freshness of a relayed rumor is its issue time, which admission
 		// checks against the seen window (`seen_ttl`) in place of the control
 		// window.
-		self.run(GossipOrigin::Relay, frame, rumor, hop_ttl, relay_id, Some(rumor_signer))
-			.await
+		let ran = self.run(GossipOrigin::Relay, frame, rumor, reach, relay_id, Some(rumor_signer));
+		ran.await
 	}
 
 	/// Signs and floods origin gossip from a local hive-plane publisher.
@@ -178,10 +176,9 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			return refusal.gossip(TransitStatus::PermissionDenied);
 		}
 
-		// The handler clamps the hop radius outside the rumor body, so the
-		// rumor identity stays stable.
-		let radius_cap = u64::from(self.config.gossip.ttl.min(MAX_GOSSIP_TTL));
-		let hop_ttl = frame.metadata().lifetime().unwrap_or(radius_cap).min(radius_cap);
+		// The handler reads the reach outside the rumor body, so the rumor
+		// identity stays stable.
+		let reach = RumorReach::requested(frame.metadata().lifetime());
 
 		// The rumor copies the id and order of the publish frame, so a
 		// replayed publish rebuilds an identical digest (CWE-294).
@@ -219,8 +216,8 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			verified.map(|verified| verified.fingerprint()).ok()
 		});
 
-		self.run(GossipOrigin::Origin, frame, rumor, hop_ttl, publisher, rumor_signer)
-			.await
+		let ran = self.run(GossipOrigin::Origin, frame, rumor, reach, publisher, rumor_signer);
+		ran.await
 	}
 }
 

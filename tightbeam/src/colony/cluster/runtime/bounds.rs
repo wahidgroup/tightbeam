@@ -146,8 +146,8 @@ pub(crate) struct GatewayRuntimeCtx<P: Protocol> {
 	pub(crate) replay_guard: GatewayReplayGuard,
 	/// The owner of the background work that a request handler starts.
 	pub(crate) tasks: TaskGroup,
-	/// What each gossip target acknowledged and refused, shared by the beat
-	/// and by every inbound reflood.
+	/// The origins that each gossip target refused, shared by the beat and by
+	/// every inbound reflood.
 	pub(crate) ledgers: Arc<PeerLedgers>,
 }
 

@@ -113,6 +113,23 @@ impl LoopFault {
 		let recorded = trace.emit_marker_with_evidence(CLUSTER_LOOP_POISONED, || Some(error.to_string()));
 		drop(recorded);
 	}
+
+	/// Records on `trace` a registry fault that clears, so the loop that met
+	/// it runs on, and answers every other fault, which ends the loop.
+	///
+	/// # Errors
+	///
+	/// - [`LoopFault`] -- a runtime fault, a registry fault that never clears
+	///   ([`ClusterError::clears`]), or a trace that refuses the record.
+	pub(crate) fn outlast(self, trace: &TraceCollector) -> Result<(), LoopFault> {
+		match self {
+			Self::Registry(error) if error.clears() => {
+				trace.emit_marker_with_evidence(CLUSTER_LOOP_POISONED, || Some(error.to_string()))?;
+				Ok(())
+			}
+			Self::Registry(_) | Self::Runtime(_) => Err(self),
+		}
+	}
 }
 
 impl From<TightBeamError> for LoopFault {
@@ -365,6 +382,7 @@ where
 
 		tasks.adopt(ctx.clone().spawn_evaporation(relay_trail_ttl));
 		tasks.adopt(ctx.clone().spawn_advertise(gateway_addr));
+		tasks.adopt(ctx.clone().spawn_delivery_retry());
 
 		Ok(Self {
 			registry: Arc::clone(&ctx.registry),
@@ -782,6 +800,7 @@ impl<P: GatewayColonyProtocol> GatewayRuntimeCtx<P> {
 mod tests {
 	use super::*;
 	use crate::colony::cluster::ClusterTlsConfig;
+	use crate::tb_cases;
 	use crate::testing::TestResult;
 
 	/// The cluster error of a gateway start that `started` refused.
@@ -822,6 +841,25 @@ mod tests {
 			ClusterError::UnknownServletType(named) if named == b"urn:tightbeam::servlet:feed"
 		));
 		Ok(())
+	}
+
+	/// A step that builds one fault of a loop.
+	type Fault = fn() -> LoopFault;
+
+	// A loop outlasts a registry fault that clears, on the record, and ends at
+	// a poisoned lock or a runtime fault, which the end of the loop records.
+	tb_cases! {
+		fn a_loop_outlasts_a_fault_that_clears_alone((fault, outlasts): (Fault, bool)) {
+			let trace = TraceCollector::new();
+			let outlasted = fault().outlast(&trace);
+			let recorded = trace.recorded(&CLUSTER_LOOP_POISONED);
+			assert_eq!((outlasted.is_ok(), recorded), (outlasts, usize::from(outlasts)));
+		}
+		cases {
+			an_unavailable_journal_clears => (|| LoopFault::Registry(ClusterError::GossipJournalUnavailable), true),
+			a_poisoned_lock_stays => (|| LoopFault::Registry(ClusterError::LockPoisoned), false),
+			a_runtime_fault_stays => (|| LoopFault::Runtime(TightBeamError::ChannelClosed), false),
+		}
 	}
 
 	/// A runtime fault passes up to the caller of a request, so the request

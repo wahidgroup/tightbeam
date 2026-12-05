@@ -24,6 +24,7 @@ It drills down from [README §12](../README.md#12-testing-framework) for enginee
 - [Model harness](#model-harness)
 - [Connection model](#connection-model)
 - [Lease model](#lease-model)
+- [Flood model](#flood-model)
 - [FMEA reports](#fmea-reports)
 - [Sources](#sources)
 
@@ -775,6 +776,15 @@ The model in `tightbeam/src/colony/cluster/registry/model.rs` checks the leases 
 - Failures alone retire every hive.
 
 Each property has a control that removes the rule that guards it, and the check finds the state or the trace that breaks it. The model runs in the library tests under `testing-fdr`. The heartbeat dials, the transport, and the trace stay outside the model.
+
+## Flood model
+
+The model in `tightbeam/src/colony/cluster/gossip/model.rs` checks the flood of one rumor through a ring of four gateways with one chord, where one gateway lies two hops from the origin. Each gateway holds a journal of its own, and each delivery runs the journal and the intake of the code. The model holds these properties over every state that the search reaches:
+
+- Each gateway applies the rumor at most once. A reflood rides only on a rumor that the gateway applies, so each gateway also refloods it at most once.
+- Every path ends with nothing in flight, and each gateway applied the rumor where a path ends.
+
+The trust base of both properties is a journal that holds the rumor's digest. Two controls break it: two neighbors whose journals forget apply the rumor twice and pass it between them with no end, and a gateway that restarts while a copy to it is in flight applies the rumor twice. The model runs in the library tests under `testing-fdr`. The transport, the signatures, the rate admission, the clock, the trace, and the local delivery to the ingress stay outside the model. The retry that `GossipConfig::ingress` states covers the delivery to the ingress.
 
 ## FMEA reports
 

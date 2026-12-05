@@ -68,7 +68,7 @@ const OUTSIDE_CONTENT: &str = "forwarded under an outside provider";
 /// few beats.
 const BEAT: Duration = Duration::from_millis(100);
 
-/// The hop radius of a relay that a test builds.
+/// The lifetime of a relay frame that a test builds, which floods its rumor.
 const RELAY_TTL: u64 = 2;
 
 /// The protocol every party of the outside colony runs: TCP under the outside

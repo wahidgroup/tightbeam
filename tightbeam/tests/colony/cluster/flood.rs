@@ -117,8 +117,8 @@ fn quiet_flood_conf(
 	conf
 }
 
-/// Publishes one application rumor at `gateway` with `ttl` hops, and
-/// returns the status of the gateway's reply.
+/// Publishes one application rumor at `gateway` that requests the lifetime
+/// `ttl`, and returns the status of the gateway's reply.
 async fn publish_at(
 	certs: &ClusterTestCerts,
 	gateway: &ClusterGateway,
@@ -289,7 +289,7 @@ tb_assert_spec! {
 			(events::CLUSTER_PEER_ADVERTISED, exactly!(2)),
 			(events::CLUSTER_PEER_ADVERTISE_REFUSED, absent!()),
 			(events::CLUSTER_GOSSIP_ADMITTED, exactly!(9)),
-			(events::CLUSTER_GOSSIP_DUPLICATE, exactly!(3)),
+			(events::CLUSTER_GOSSIP_DUPLICATE, exactly!(5)),
 			(events::CLUSTER_GOSSIP_ORIGIN_UNKNOWN, exactly!(2)),
 			(events::CLUSTER_GOSSIP_ORIGIN_REFUSED_BY_PEER, exactly!(2)),
 			(events::CLUSTER_GOSSIP_RELAY_WEAKENED, exactly!(0))
@@ -305,8 +305,9 @@ tb_assert_spec! {
 //   that origin, at no cost to its score.
 // - Each side holds an advertised route of the bridge, which the refusals leave in place.
 // - The bridge's own rumor reaches both sides, because both trust the bridge.
-// - The nine admissions are three at "main", four at the bridge, and two at
-//   "third", and each side drops the echo of its own rumors as a duplicate.
+// - The nine admissions are three at "main", four at the bridge, and two at "third".
+// - Each side drops the echo of its own rumors as a duplicate, and the bridge
+//   drops the echo of its own rumor from each side.
 tb_scenario! {
 	name: cluster_flood_bridge_relays_only_what_each_side_can_verify,
 	spec: ClusterFloodBridgeSpec,
@@ -356,6 +357,7 @@ tb_scenario! {
 			assert_eq!(replied, TransitStatus::Ok, "the gateway admits the rumor");
 
 			wait_for_recorded(&trace, events::CLUSTER_GOSSIP_ADMITTED, 9).await;
+			wait_for_recorded(&trace, events::CLUSTER_GOSSIP_DUPLICATE, 5).await;
 
 			let routes = (main.peer_routes()?.len(), third.peer_routes()?.len());
 			assert_eq!(routes, (1, 1));

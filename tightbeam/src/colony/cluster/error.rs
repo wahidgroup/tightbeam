@@ -238,6 +238,43 @@ impl ClusterError {
 		}
 	}
 
+	/// Whether a later round of a loop can succeed where this one met this
+	/// fault.
+	///
+	/// - A poisoned std lock stays poisoned, so it never clears.
+	/// - Every other fault belongs to one call: a backend that failed, a peer
+	///   that did not answer, or one input.
+	#[must_use]
+	pub(crate) fn clears(&self) -> bool {
+		match self {
+			Self::LockPoisoned => false,
+			Self::InvalidPeerAddress
+			| Self::AdvertiseAddressRequired
+			| Self::ClockParks
+			| Self::UnknownServletType(_)
+			| Self::NoHivesAvailable(_)
+			| Self::ConnectFailed
+			| Self::PeerMismatch
+			| Self::NoResponse
+			| Self::Transport(_)
+			| Self::Frame(_)
+			| Self::OwnSignatureRefused(_)
+			| Self::MalformedResponse
+			| Self::RegistrationFailed
+			| Self::InvalidAddress(_)
+			| Self::ServletNotOwned
+			| Self::ServletNotFound
+			| Self::SignerMismatch
+			| Self::PeerSlateConflict
+			| Self::PeerCapExceeded
+			| Self::StalePeerAd
+			| Self::GossipJournalAtCapacity
+			| Self::GossipJournalUnavailable
+			| Self::OversizedReconcileReply
+			| Self::InvalidUrn(_) => true,
+		}
+	}
+
 	/// The label of a refused hive registration or address update for this
 	/// error: the name of [`Self::transit_status`], a slash, and the error's
 	/// stable kebab-case name, such as `PermissionDenied/invalid-urn`.

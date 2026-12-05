@@ -3,7 +3,6 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use super::{ClusterError, PheromoneConfig, RouteKind, ServletEntry, ServletRegistry, SharedId};
-use crate::colony::cluster::PeerAddress;
 use crate::colony::urn::ServletTypeKey;
 
 impl ServletRegistry {
@@ -183,40 +182,6 @@ impl ServletRegistry {
 		Ok(Weakened::all(live))
 	}
 
-	/// Weakens every live peer route that dials `gateway`, relay trails
-	/// included, and returns what the weakening did. Misbehavior at one
-	/// gateway therefore weakens every trail through it.
-	///
-	/// # Errors
-	///
-	/// - [`ClusterError::LockPoisoned`] -- the route lock is poisoned.
-	///
-	/// # Examples
-	///
-	/// ```
-	/// use std::sync::Arc;
-	///
-	/// use tightbeam::clock::SystemClock;
-	/// use tightbeam::colony::cluster::{PeerAddress, PheromoneConfig, ServletRegistry};
-	///
-	/// let registry = ServletRegistry::new(PheromoneConfig::default(), Arc::new(SystemClock));
-	/// let gateway = PeerAddress::from("127.0.0.1:9000".parse::<std::net::SocketAddr>()?);
-	/// let weakened = registry.weaken_peer_by_dial(gateway)?;
-	///
-	/// assert!(weakened.abandoned().is_none());
-	/// # Ok::<(), Box<dyn core::error::Error>>(())
-	/// ```
-	pub fn weaken_peer_by_dial(&self, gateway: impl Into<PeerAddress>) -> Result<Weakened, ClusterError> {
-		let gateway: PeerAddress = gateway.into();
-		let routes = self.routes.read()?;
-		let live = routes
-			.values()
-			.filter(|entry| entry.is_peer_route_to(gateway))
-			.filter(|entry| entry.is_live());
-
-		Ok(Weakened::all(live))
-	}
-
 	/// Evaporates pheromone on every tracked entry at the configured rate.
 	///
 	/// # Errors
@@ -304,9 +269,8 @@ impl ServletRegistry {
 	}
 }
 
-/// What one weakening of a set of live peer routes did, as the weakenings
-/// [`ServletRegistry::weaken_peer`] and
-/// [`ServletRegistry::weaken_peer_by_dial`] return it.
+/// What one weakening of a set of live peer routes did, as
+/// [`ServletRegistry::weaken_peer`] returns it.
 ///
 /// # Examples
 ///

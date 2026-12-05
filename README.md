@@ -4288,7 +4288,7 @@ When more than one instance serves one type, a load balancer picks one across lo
 
 ##### Colony Gossip
 
-Colony gossip floods origin-signed rumors across member gateways: the pheromone broadcast of the swarm. A publisher asks the local gateway to create a rumor. Peers relay and repair until hop budget or freshness expires.
+Colony gossip floods origin-signed rumors across member gateways: the pheromone broadcast of the swarm. A publisher asks the local gateway to create a rumor. Peers relay and repair until each gateway holds the rumor or its freshness expires.
 
 The flood is the namespace. A rumor travels between the gateways that federate under [Colony Membership](#colony-membership), so many parties can share state while each keeps its own colony.
 
@@ -4317,7 +4317,7 @@ let conf = ClusterConfig::builder(tls)
 	.with_peers([peer_addr.to_string()])?
 	.with_advertise_interval(Duration::from_secs(5))
 	.with_gossip_config(GossipConfig {
-		ttl: 4, // hop radius cap (clamped to MAX_GOSSIP_TTL)
+		seen_ttl: Duration::from_secs(60), // freshness window of a rumor's issue time
 		..GossipConfig::default()
 	})
 	.with_gossip_ingress(servlet_type_urn)? // optional local delivery target
@@ -4330,9 +4330,9 @@ Flow:
 
 1. **Publish**: A hive sends a signed `PublishGossip`. The origin gateway signs the rumor and starts the flood.
 2. **Relay**: Peers forward the rumor unchanged under the origin's signature. A gateway sends rumors only to a flood member, and accepts one only from a member and under an origin it trusts.
-3. **Admit**: Each gateway checks size, freshness, hop limit, and sender rate, and drops duplicates.
+3. **Admit**: Each gateway checks size, freshness, lifetime cap, and sender rate, and drops duplicates.
 4. **Deliver**: The gossip ingress names the local servlet type that receives rumors. The servlet receives the origin-signed rumor frame: its message decodes as `GossipRumor`, and its signature names the gateway that published it. A gateway with no ingress only relays.
-5. **Reflood**: The rumor continues to peers while hops remain.
+5. **Reflood**: A gateway passes a new rumor on to its peers, and a duplicate ends the flood. The gateway refloods none of a publish with a lifetime of 0, and repair still carries it to each peer that reconciles.
 6. **Repair**: `ReconcileGossip` compares held digests, so peers fill gaps.
 
 A tampered relay weakens that peer's routes.
@@ -4659,21 +4659,21 @@ The label of an event names why the event fired, its value is what a spec assert
 
 A scenario asserts these refusal and decision events in place of a test marker (see [§12.2.8](#1228-recording-trace-events)):
 
-| Domain                         | Refusal and decision events                                                                                                                                                                                                                                                       |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cluster` (gateway)            | `gate-blocked`, `hive-registered`, `register-refused`, `update-accepted`, `update-refused`, `work-routed`, `work-refused`, `work-unavailable`, `work-failed`, `work-forwarded`, `edge-refused`, `heartbeat-failed`, `hive-evicted`, `dial-refused`                                |
-| `cluster` (exports)            | `export-granted`, `export-refused`, `export-unbounded`, `export-identity-unavailable`                                                                                                                                                                                             |
-| `cluster` (peer advertisement) | `peer-advertised`, `peer-advertise-refused`, `peer-ad-learned`, `peer-ad-dropped`, `peer-ad-publish-failed`, `peer-discovered`, `peer-evicted`, `peer-expelled`, `peer-hints-learned`, `peer-routes-installed`, `peer-routes-withdrawn`, `peer-route-abandoned`                   |
-| `cluster` (relay)              | `relay-trail-installed`                                                                                                                                                                                                                                                           |
-| `cluster` (gossip)             | `gossip-admitted`, `gossip-delivered`, `gossip-duplicate`, `gossip-refused`, `gossip-relay-weakened`, `gossip-drop-signal`, `gossip-fanout-unreached`, `gossip-origin-unknown`, `gossip-origin-refused-by-peer`, `gossip-repair-pushed`, `reconcile-answered`, `reconcile-failed` |
-| `hive`                         | `established`, `command-refused`, `reregistered`                                                                                                                                                                                                                                  |
-| `gate`                         | `accept`, `reject`, with the normalized status of the verdict as the value                                                                                                                                                                                                        |
-| `handler`                      | `failed`, for a handler error that a plane answers with a status other than `Unimplemented`                                                                                                                                                                                       |
-| `mux`                          | `stream-refused`, `budget-refused`, `streams-exhausted`, `emit-draining`, `protocol-error`, `cancel-budget`, `rekey-refused`, `rekey-verify-failed`, `rekey-expired`, `rekey-renewed`, `goaway-sent`, `goaway-recv`                                                               |
-| `connection`                   | `accepted`, `closed`                                                                                                                                                                                                                                                              |
-| `pool`                         | `exhausted`, `mux-declined`, `failover`, `failover-refused`, `evicted`                                                                                                                                                                                                            |
-| `session`                      | `cert-rejected`, `receipt-refused`, `receipt-settled`, `authorization-refused`, `handshake-expired`                                                                                                                                                                               |
-| `transport`                    | `envelope-refused`, `rekey-required`                                                                                                                                                                                                                                              |
+| Domain                         | Refusal and decision events                                                                                                                                                                                                                                     |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cluster` (gateway)            | `gate-blocked`, `hive-registered`, `register-refused`, `update-accepted`, `update-refused`, `work-routed`, `work-refused`, `work-unavailable`, `work-failed`, `work-forwarded`, `edge-refused`, `heartbeat-failed`, `hive-evicted`, `dial-refused`              |
+| `cluster` (exports)            | `export-granted`, `export-refused`, `export-unbounded`, `export-identity-unavailable`                                                                                                                                                                           |
+| `cluster` (peer advertisement) | `peer-advertised`, `peer-advertise-refused`, `peer-ad-learned`, `peer-ad-dropped`, `peer-ad-publish-failed`, `peer-discovered`, `peer-evicted`, `peer-expelled`, `peer-hints-learned`, `peer-routes-installed`, `peer-routes-withdrawn`, `peer-route-abandoned` |
+| `cluster` (relay)              | `relay-trail-installed`                                                                                                                                                                                                                                         |
+| `cluster` (gossip)             | `gossip-admitted`, `gossip-delivered`, `gossip-duplicate`, `gossip-refused`, `gossip-relay-weakened`, `gossip-fanout-unreached`, `gossip-origin-unknown`, `gossip-origin-refused-by-peer`, `gossip-repair-pushed`, `reconcile-answered`, `reconcile-failed`     |
+| `hive`                         | `established`, `command-refused`, `reregistered`                                                                                                                                                                                                                |
+| `gate`                         | `accept`, `reject`, with the normalized status of the verdict as the value                                                                                                                                                                                      |
+| `handler`                      | `failed`, for a handler error that a plane answers with a status other than `Unimplemented`                                                                                                                                                                     |
+| `mux`                          | `stream-refused`, `budget-refused`, `streams-exhausted`, `emit-draining`, `protocol-error`, `cancel-budget`, `rekey-refused`, `rekey-verify-failed`, `rekey-expired`, `rekey-renewed`, `goaway-sent`, `goaway-recv`                                             |
+| `connection`                   | `accepted`, `closed`                                                                                                                                                                                                                                            |
+| `pool`                         | `exhausted`, `mux-declined`, `failover`, `failover-refused`, `evicted`                                                                                                                                                                                          |
+| `session`                      | `cert-rejected`, `receipt-refused`, `receipt-settled`, `authorization-refused`, `handshake-expired`                                                                                                                                                             |
+| `transport`                    | `envelope-refused`, `rekey-required`                                                                                                                                                                                                                            |
 
 Internal detail, a setting that is off by default ([§10.5](#105-configuration)), turns on six internal events:
 
