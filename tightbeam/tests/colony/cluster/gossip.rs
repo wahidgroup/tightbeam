@@ -10,7 +10,7 @@ use std::sync::PoisonError;
 use tightbeam::clock::{Clock, ManualClock};
 use tightbeam::colony::cluster::{PeerRecord, PeerStore};
 use tightbeam::colony::protocol::PeerGossip;
-use tightbeam::constants::{MAX_PEER_TRIED_FAILURES, MAX_PEX_SAMPLE};
+use tightbeam::constants::{DEFAULT_GOSSIP_SEEN_TTL_MS, MAX_PEER_TRIED_FAILURES, MAX_PEX_SAMPLE};
 use tightbeam::crypto::key::{KeyBackend, KeyError, SigningKeyProvider};
 use tightbeam::crypto::sign::Error as SignatureError;
 use tightbeam::crypto::x509::KeyPurposes;
@@ -22,6 +22,8 @@ use tightbeam::trace::IntoEventLabel;
 use tightbeam::transport::{EncryptedProtocol, TransportEncryptionConfig};
 use tightbeam::{compose, server};
 
+use super::common::*;
+use super::federation::{drive_until_advertised, federation_conf, flood_ad_rumor};
 use crate::common::clock::ParkingClock;
 use crate::common::poll::within_hang_guard;
 use crate::common::result::TestResult;
@@ -29,9 +31,6 @@ use crate::seams::outside_identity_of;
 
 #[cfg(feature = "instrument")]
 use crate::common::trace::recorded_labels;
-
-use super::common::*;
-use super::federation::{drive_until_advertised, federation_conf, flood_ad_rumor};
 
 /// A peering configuration that refloods to `peers`, and the journal handle
 /// that a scenario reads through the public journal trait.
@@ -87,23 +86,37 @@ pub async fn hive_publish_gossip_at(
 ///
 /// - The flood scope is the namespace, and the origin certificate's colony URN proves membership.
 /// - Local delivery is the ingress policy of the gateway that receives the rumor.
-/// - The outer frame's `metadata.lifetime` carries the hop radius, and the body carries none.
+/// - The rumor frame's `metadata.lifetime` carries the reach, and the body carries none.
 pub fn rumor_body(payload: impl Into<Vec<u8>>) -> GossipRumor {
 	let payload: Vec<u8> = payload.into();
 	GossipRumor::application(payload)
 }
 
-/// Creates an origin-signed rumor [`Frame`], the nested gossip content.
+/// Creates an origin-signed rumor [`Frame`], the nested gossip content, at
+/// `lifetime`.
 async fn mint_origin_rumor(
 	key: &Secp256k1SigningKey,
 	id: impl AsRef<[u8]>,
 	body: GossipRumor,
+	lifetime: u64,
+) -> Result<Frame, TightBeamError> {
+	mint_origin_rumor_at(key, id, body, lifetime, UnixMillis::now()).await
+}
+
+/// Creates the rumor of [`mint_origin_rumor`] issued at `issued_at`.
+async fn mint_origin_rumor_at(
+	key: &Secp256k1SigningKey,
+	id: impl AsRef<[u8]>,
+	body: GossipRumor,
+	lifetime: u64,
+	issued_at: UnixMillis,
 ) -> Result<Frame, TightBeamError> {
 	let id = id.as_ref();
 	let mut signed = Version::V2
 		.compose()
 		.with_id(id)
-		.with_order(UnixMillis::now().get())
+		.with_order(issued_at.get())
+		.with_lifetime(lifetime)
 		.with_message(body)
 		.build()?;
 
@@ -118,14 +131,12 @@ async fn signed_relay_gossip(
 	key: &Secp256k1SigningKey,
 	id: impl AsRef<[u8]>,
 	rumor: Frame,
-	hop_ttl: u64,
 ) -> Result<Frame, TightBeamError> {
 	let id = id.as_ref();
 	let mut signed = Version::V2
 		.compose()
 		.with_id(id)
 		.with_order(UnixMillis::now().get())
-		.with_lifetime(hop_ttl)
 		.with_message(ClusterRequest::Gossip(Box::new(rumor)))
 		.build()?;
 
@@ -171,34 +182,33 @@ pub struct RumorRelay<'k> {
 }
 
 impl RumorRelay<'_> {
-	/// Relays the rumor to `cluster` in a zero-hop envelope, and returns the
-	/// status of the gateway's reply. Frame ids derive from `label`, so each
-	/// call floods a distinct digest.
+	/// Relays the rumor to `cluster`, signed at a lifetime of 0, and returns
+	/// the status of the gateway's reply. Frame ids derive from `label`, so
+	/// each call floods a distinct digest.
 	pub async fn send(
 		self,
 		connect_certs: &ClusterTestCerts,
 		cluster: &ClusterGateway,
 		label: impl AsRef<str>,
 	) -> Result<TransitStatus, TightBeamError> {
-		self.status_with_hops(connect_certs, cluster, label, 0).await
+		self.status_at_lifetime(connect_certs, cluster, label, 0).await
 	}
 
-	/// Relays the rumor as [`Self::send`] does, in an envelope with
-	/// `hop_ttl` hops left, so the gateway that receives the rumor floods it
-	/// on.
-	async fn status_with_hops(
+	/// Relays the rumor as [`Self::send`] does, signed at `lifetime`. Any
+	/// lifetime but 0 floods the rumor on from the gateway that receives it.
+	async fn status_at_lifetime(
 		self,
 		connect_certs: &ClusterTestCerts,
 		cluster: &ClusterGateway,
 		label: impl AsRef<str>,
-		hop_ttl: u64,
+		lifetime: u64,
 	) -> Result<TransitStatus, TightBeamError> {
 		let label = label.as_ref();
 		let inner_id = format!("{label}-inner");
 		let relay_id = format!("{label}-relay");
 		let body = rumor_body(encode(&PingRequest { value: 21 })?);
-		let rumor = mint_origin_rumor(self.origin_key, inner_id.as_bytes(), body).await?;
-		let frame = signed_relay_gossip(self.relay_key, relay_id.as_bytes(), rumor, hop_ttl).await?;
+		let rumor = mint_origin_rumor(self.origin_key, inner_id.as_bytes(), body, lifetime).await?;
+		let frame = signed_relay_gossip(self.relay_key, relay_id.as_bytes(), rumor).await?;
 		send_gossip_frame(connect_certs, cluster, frame).await
 	}
 }
@@ -239,7 +249,7 @@ async fn reconcile_reply(
 /// delivery, or the attempts run out.
 ///
 /// A rumor that the gateway accepts before the ingress servlet registers
-/// stays pending for the beat to retry.
+/// stays pending for the delivery retry.
 async fn wait_for_pending_local(
 	journal: &Arc<MemoryGossipJournal>,
 	count: usize,
@@ -383,7 +393,7 @@ tb_scenario! {
 				&certs,
 				b"chain-rumor",
 				rumor_body(encode(&PingRequest { value: 21 })?),
-				2,
+				u64::from(GOSSIP_FLOOD_LIFETIME),
 			)
 			.await?;
 			let replied = send_gossip_frame(&certs, &gateway_a, frame).await?;
@@ -460,11 +470,11 @@ tb_scenario! {
 }
 
 tb_assert_spec! {
-	pub ClusterGossipTtlClampSpec,
+	pub ClusterGossipLocalPublishSpec,
 	V(1,0,0): {
 		mode: Accept,
 		assertions: [
-			(events::CLUSTER_HIVE_REGISTERED, exactly!(2), equals!(1u64)),
+			(events::CLUSTER_HIVE_REGISTERED, exactly!(1), equals!(1u64)),
 			(events::CLUSTER_GOSSIP_ADMITTED, exactly!(1), equals!(0u64)),
 			(events::CLUSTER_GOSSIP_DELIVERED, exactly!(1)),
 			(events::CLUSTER_GOSSIP_DUPLICATE, exactly!(0)),
@@ -473,42 +483,32 @@ tb_assert_spec! {
 	}
 }
 
-// The configured gossip ttl caps the hops of an origin publish: at 0, the
-// gateway admits a publish that asks for the maximum with 0 hops left, starts
-// no reflood to B, and delivers before it answers, so no count needs a poll.
+// A publish that asks for a lifetime of 0 admits as a local rumor: the gateway
+// admits it at 0 and delivers it before it answers, so no count needs a poll.
 tb_scenario! {
-	name: cluster_gossip_origin_clamps_configured_ttl,
-	spec: ClusterGossipTtlClampSpec,
+	name: cluster_gossip_origin_publish_at_zero_admits_as_local,
+	spec: ClusterGossipLocalPublishSpec,
 	environment Hive {
 		context: cluster_certs(),
 		start: |SetupEnv { trace, context: certs }| {
 			start_scenario_rumor_hive(trace, &certs)
 		},
 		client: |HiveEnv { trace, context: certs, hive }| async move {
-			let (conf_b, _journal_b) = gossip_cluster_conf(&certs, vec![]);
-			let gateway_b = start_cluster(&trace, conf_b).await?;
-
-			let (mut conf_a, _journal_a) = gossip_cluster_conf(&certs, vec![gateway_b.addr().to_string()]);
-			conf_a.gossip.ttl = 0;
-
-			let gateway_a = start_cluster(&trace, conf_a).await?;
-			let hive_b = start_scenario_rumor_hive(trace.share(), &certs).await?;
-			hive.register_with_cluster(gateway_a.addr()).await?;
-			hive_b.register_with_cluster(gateway_b.addr()).await?;
+			let (conf, _journal) = gossip_cluster_conf(&certs, vec![]);
+			let gateway = start_cluster(&trace, conf).await?;
+			hive.register_with_cluster(gateway.addr()).await?;
 
 			let frame = hive_publish_gossip(
 				&certs,
-				b"clamped-rumor",
+				b"local-rumor",
 				rumor_body(encode(&PingRequest { value: 21 })?),
-				u64::from(MAX_GOSSIP_TTL),
+				0,
 			)
 			.await?;
-			let replied = send_gossip_frame(&certs, &gateway_a, frame).await?;
+			let replied = send_gossip_frame(&certs, &gateway, frame).await?;
 			assert_eq!(replied, TransitStatus::Ok, "the gateway admits the rumor");
 
-			gateway_a.stop();
-			gateway_b.stop();
-			hive_b.stop();
+			gateway.stop();
 			hive.stop();
 			Ok(())
 		}
@@ -590,9 +590,10 @@ tb_scenario! {
 				&ctx.gateway.key,
 				b"cross-plane-inner",
 				rumor_body(encode(&PingRequest { value: 21 })?),
+				2,
 			)
 			.await?;
-			let frame = signed_relay_gossip(&ctx.gateway.key, b"cross-plane-relay", dummy, 2).await?;
+			let frame = signed_relay_gossip(&ctx.gateway.key, b"cross-plane-relay", dummy).await?;
 			let replied = send_gossip_frame(&ctx.gateway, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::PermissionDenied, "peer trust refuses a relay that a hive-plane signer signs");
 
@@ -728,9 +729,10 @@ tb_assert_spec! {
 	}
 }
 
-// The beat retries a local delivery. The rumor reaches R before R's ingress
-// servlet registers, so R admits it and holds it pending. R has no peers, so
-// its beat runs for the `pending_local` retry alone, which delivers and acks.
+// The delivery retry of R delivers a rumor that waits for its ingress. The
+// rumor reaches R before R's ingress servlet registers, so R admits it and
+// holds it pending. R runs no advertise beat, so its retry at the heartbeat
+// interval alone delivers and acks.
 tb_scenario! {
 	name: cluster_gossip_retries_pending_local_delivery,
 	spec: ClusterGossipRetrySpec,
@@ -741,7 +743,8 @@ tb_scenario! {
 		},
 		client: |HiveEnv { trace, context: certs, hive }| async move {
 			let (mut conf_r, journal_r) = gossip_cluster_conf(&certs, vec![]);
-			conf_r.peer.advertise_interval = Some(Duration::from_millis(100));
+			conf_r.peer.advertise_interval = None;
+			conf_r.heartbeat.interval = Duration::from_millis(100);
 			let gateway_r = start_cluster(&trace, conf_r).await?;
 
 			let (conf_f, _journal_f) = gossip_cluster_conf(&certs, vec![gateway_r.addr().to_string()]);
@@ -820,7 +823,7 @@ impl GossipJournal for CountingJournal {
 		self.inner.held_digests(now)
 	}
 
-	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
+	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError> {
 		self.inner.fetch(wanted, now)
 	}
 
@@ -1100,6 +1103,7 @@ tb_scenario! {
 
 			let records = journal.records.load(Ordering::SeqCst);
 			assert_eq!(records, 1, "the gateway records the publish through the injected journal");
+
 			let acks = journal.acks.load(Ordering::SeqCst);
 			assert_eq!(acks, 1, "the gateway acks the delivered rumor through the injected journal");
 
@@ -1112,8 +1116,8 @@ tb_scenario! {
 
 /// A journal that reports every rumor as claimed by another task.
 ///
-/// The reconcile beat sees this while an admission is mid-delivery, and the
-/// admission sees it while the beat is mid-delivery. Either way the second
+/// The delivery retry sees this while an admission is mid-delivery, and the
+/// admission sees it while the retry is mid-delivery. Either way the second
 /// caller skips the delivery.
 struct HeldJournal {
 	inner: MemoryGossipJournal,
@@ -1156,7 +1160,7 @@ impl GossipJournal for HeldJournal {
 		self.inner.held_digests(now)
 	}
 
-	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
+	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError> {
 		self.inner.fetch(wanted, now)
 	}
 
@@ -1258,9 +1262,10 @@ tb_assert_spec! {
 	}
 }
 
-// Each over-TTL relay that admission refuses weakens the relay's work route by
-// one trial until the gateway abandons it, so the fourth finds it gone. The
-// abandonment spares the flood, and the signer's honest relay delivers.
+// Each relay of a rumor whose lifetime encodes no reach weakens the relay's
+// work route by one trial until the gateway abandons it, so the fourth finds
+// it gone. The abandonment spares the flood, and the signer's honest relay
+// delivers.
 tb_scenario! {
 	name: cluster_gossip_abandons_invalid_relay_routes,
 	spec: ClusterGossipInvalidRelaySpec,
@@ -1282,19 +1287,21 @@ tb_scenario! {
 			assert_eq!(gateway.peer_servlets()?.len(), 1, "the advertisement installs the relay's ping route");
 
 			// The scenario sends one more relay than the abandonment budget.
-			// Each relay carries a valid origin-signed rumor, so the
-			// over-radius hop lifetime alone draws the refusal.
-			let refused = over_radius_relays(&certs, &gateway, CONTAINMENT_ABANDON_LIMIT.get() + 1).await?;
+			// The origin signature of each rumor verifies, so its lifetime,
+			// which encodes no reach, alone draws the refusal.
+			let refused = over_ttl_relays(&certs, &gateway, CONTAINMENT_ABANDON_LIMIT.get() + 1).await?;
 			let expected = [TransitStatus::PermissionDenied; CONTAINMENT_ABANDON_LIMIT.get() as usize + 1];
-			assert_eq!(refused, expected, "the gateway refuses each over-radius relay");
+			assert_eq!(refused, expected, "the gateway refuses each rumor whose lifetime encodes no reach");
 
 			let honest = mint_origin_rumor(
 				&certs.key,
 				b"honest-inner",
 				rumor_body(encode(&PingRequest { value: 21 })?),
+				0,
 			)
 			.await?;
-			let frame = signed_relay_gossip(&certs.key, b"honest-relay", honest, 0).await?;
+
+			let frame = signed_relay_gossip(&certs.key, b"honest-relay", honest).await?;
 			let replied = send_gossip_frame(&certs, &gateway, frame).await?;
 			assert_eq!(replied, TransitStatus::Ok, "the gateway admits the rumor");
 
@@ -1305,9 +1312,10 @@ tb_scenario! {
 	}
 }
 
-/// Relays `count` valid origin-signed rumors to `gateway`, each in an envelope
-/// one hop past the radius cap, and returns the status of each reply.
-async fn over_radius_relays(
+/// Relays `count` rumors whose origin signature verifies to `gateway`, each at
+/// a lifetime one past [`GOSSIP_FLOOD_LIFETIME`], and returns the status of
+/// each reply.
+async fn over_ttl_relays(
 	certs: &ClusterTestCerts,
 	gateway: &ClusterGateway,
 	count: u32,
@@ -1316,161 +1324,52 @@ async fn over_radius_relays(
 	for index in 0..count {
 		let index_octet = u8::try_from(index).expect("a fixture count fits a u8");
 		let rumor_id = [b'r', index_octet];
-		let rumor =
-			mint_origin_rumor(&certs.key, &rumor_id, rumor_body(encode(&PingRequest { value: index })?)).await?;
+		let body = rumor_body(encode(&PingRequest { value: index })?);
+		let rumor = mint_origin_rumor(&certs.key, &rumor_id, body, u64::from(GOSSIP_FLOOD_LIFETIME) + 1).await?;
 		let id = [b'b', b'a', b'd', index_octet];
-		let frame = signed_relay_gossip(&certs.key, &id, rumor, u64::from(MAX_GOSSIP_TTL) + 1).await?;
+		let frame = signed_relay_gossip(&certs.key, &id, rumor).await?;
 		statuses.push(send_gossip_frame(certs, gateway, frame).await?);
 	}
 
 	Ok(statuses)
 }
 
-/// A grey-hole [`GossipJournal`] that records every rumor as new and retains
-/// none. Its gateway acknowledges each push with `Ok`, then re-wants the same
-/// digest on every reconciliation round.
-#[derive(Default)]
-struct AmnesiacJournal;
-
-impl GossipJournal for AmnesiacJournal {
-	fn record(
-		&self,
-		_signer: &[u8],
-		_digest: GossipDigest,
-		_rumor: &Frame,
-		_issued_at: UnixMillis,
-		_now: UnixMillis,
-	) -> Result<Admission, ClusterError> {
-		Ok(Admission::New)
-	}
-
-	fn witness(
-		&self,
-		_signer: &[u8],
-		_digest: GossipDigest,
-		_issued_at: UnixMillis,
-		_now: UnixMillis,
-	) -> Result<Admission, ClusterError> {
-		Ok(Admission::New)
-	}
-
-	// The grey hole retains nothing, so `seen` answers `false` for every
-	// digest, and every repair push reaches `record` and earns a fresh
-	// acknowledgement.
-	fn seen(&self, _digest: &GossipDigest, _now: UnixMillis) -> Result<bool, ClusterError> {
-		Ok(false)
-	}
-
-	fn held_digests(&self, _now: UnixMillis) -> Result<Vec<GossipDigest>, ClusterError> {
-		Ok(Vec::new())
-	}
-
-	fn fetch(&self, _wanted: &[GossipDigest], _now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
-		Ok(Vec::new())
-	}
-
-	fn pending_local(&self, _now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
-		Ok(Vec::new())
-	}
-
-	// The grey hole retains nothing, so it answers every claim as untracked.
-	fn claim_local(&self, _digest: &GossipDigest, _now: UnixMillis) -> Result<LocalClaim, ClusterError> {
-		Ok(LocalClaim::Untracked)
-	}
-
-	fn release_local(&self, _digest: &GossipDigest) -> Result<(), ClusterError> {
-		Ok(())
-	}
-
-	fn ack_local(&self, _digest: &GossipDigest) -> Result<(), ClusterError> {
-		Ok(())
-	}
-
-	// The grey hole claims the default retention while it retains nothing. A
-	// faulty journal can lie, so the start-time seen-ttl clamp defends against
-	// honest misconfiguration alone.
-	fn retention(&self) -> Duration {
-		Duration::from_millis(DEFAULT_GOSSIP_RETENTION_MS)
-	}
-}
-
 tb_assert_spec! {
-	pub ClusterGossipGreyHoleSpec,
+	pub ClusterGossipStaleRelaySpec,
 	V(1,0,0): {
 		mode: Accept,
 		assertions: [
-			(events::CLUSTER_HIVE_REGISTERED, exactly!(2), equals!(1u64)),
-			(events::CLUSTER_GOSSIP_ADMITTED, at_least!(2)),
-			(events::CLUSTER_GOSSIP_DROP_SIGNAL, at_least!(3)),
-			(events::CLUSTER_PEER_ROUTE_ABANDONED, exactly!(1), equals!(1u64)),
-			(events::CLUSTER_GOSSIP_DELIVERED, exactly!(2))
+			(events::CLUSTER_PEER_ADVERTISED, exactly!(1)),
+			(events::CLUSTER_GOSSIP_REFUSED, exactly!(1), equals!(TransitStatus::PermissionDenied)),
+			(events::CLUSTER_GOSSIP_RELAY_WEAKENED, exactly!(0))
 		]
 	}
 }
 
-// The beat contains a grey hole. B acknowledges every repair push with `Ok`
-// and retains nothing, so each round re-wants a digest A saw acknowledged.
-//
-// - A's beat reads each reappearance as a drop signal and weakens B's work route until it abandons it.
-// - The same beat carries the rumor to honest C (DELIVERED at A and C).
-// - B and C admit the slate rumors of A's beat, and B admits each repair again, so ADMITTED is a lower bound.
-// - The flood to B runs off the static peer list, so only work routing drops the grey hole.
+// A rumor that a relay admitted fresh reaches a gateway stale after the delay
+// of the hop, or under a clock or a window of the gateway's own (CWE-367).
+// The gateway refuses it and leaves the relay's routes as they are.
 tb_scenario! {
-	name: cluster_gossip_abandons_grey_hole_peer,
-	spec: ClusterGossipGreyHoleSpec,
-	environment Hive {
+	name: cluster_gossip_refuses_a_stale_relay_unscored,
+	spec: ClusterGossipStaleRelaySpec,
+	environment Cluster {
 		context: cluster_certs(),
-		start: |SetupEnv { trace, context: certs }| {
-			start_scenario_rumor_hive(trace, &certs)
+		start: |SetupEnv { trace, context: certs }| async move {
+			start_cluster(&trace, containment_cluster_conf(&certs)).await
 		},
-		client: |HiveEnv { trace, context: certs, hive }| async move {
-			let (conf_c, _journal_c) = gossip_cluster_conf(&certs, vec![]);
-			let gateway_c = start_cluster(&trace, conf_c).await?;
-			let hive_c = start_scenario_rumor_hive(trace.share(), &certs).await?;
-			hive_c.register_with_cluster(gateway_c.addr()).await?;
-
-			let mut conf_b = peering_cluster_conf(&certs);
-			conf_b.gossip = GossipConfig {
-				journal: Arc::new(AmnesiacJournal) as Arc<dyn GossipJournal>,
-				..Default::default()
-			};
-
-			let gateway_b = start_cluster(&trace, conf_b).await?;
-			let peers_a = vec![gateway_b.addr().to_string(), gateway_c.addr().to_string()];
-			let (mut conf_a, _journal_a) = gossip_cluster_conf(&certs, peers_a);
-			conf_a.peer.advertise_interval = Some(Duration::from_millis(100));
-			conf_a.pheromone.abandonment_limit = CONTAINMENT_ABANDON_LIMIT;
-
-			let gateway_a = start_cluster(&trace, conf_a).await?;
-			hive.register_with_cluster(gateway_a.addr()).await?;
-
-			// B advertises a ping route dialed at the same address A
-			// reconciles with, so the drop signals have a trail to weaken.
-			let dial = gateway_b.addr().to_string();
-			let ad_reply = advertise_peer(&certs, &gateway_a, dial.as_bytes(), vec![servlet_urn("ping")]).await?;
+		client: |ClusterEnv { context: certs, cluster, .. }| async move {
+			let ad_reply = install_ping_peer(&certs, &cluster).await?;
 			assert_eq!(ad_reply, TransitStatus::Ok, "the gateway admits the advertisement");
-			assert_eq!(gateway_a.peer_servlets()?.len(), 1, "B's advertisement installs its ping route at A");
 
-			let frame = hive_publish_gossip(
-				&certs,
-				b"grey-hole-rumor",
-				rumor_body(encode(&PingRequest { value: 21 })?),
-				0,
-			)
-			.await?;
-			let replied = send_gossip_frame(&certs, &gateway_a, frame).await?;
-			assert_eq!(replied, TransitStatus::Ok, "the gateway admits the rumor");
+			let two_windows_ago = UnixMillis::now().get().saturating_sub(DEFAULT_GOSSIP_SEEN_TTL_MS * 2);
+			let issued_at = UnixMillis::new(two_windows_ago);
+			let body = rumor_body(encode(&PingRequest { value: 21 })?);
+			let rumor = mint_origin_rumor_at(&certs.key, b"stale-inner", body, 0, issued_at).await?;
+			let frame = signed_relay_gossip(&certs.key, b"stale-relay", rumor).await?;
+			let replied = send_gossip_frame(&certs, &cluster, frame).await?;
+			assert_eq!(replied, TransitStatus::PermissionDenied, "the gateway refuses the stale rumor");
 
-			// Honest delivery comes first: A delivers its own publish, and the
-			// beat repairs C. B delivers nothing by design.
-			wait_for_recorded(&trace, events::CLUSTER_GOSSIP_DELIVERED, 2, 50).await;
-			wait_for_recorded(&trace, events::CLUSTER_PEER_ROUTE_ABANDONED, 1, 100).await;
-
-			gateway_a.stop();
-			gateway_b.stop();
-			gateway_c.stop();
-			hive_c.stop();
-			hive.stop();
+			cluster.stop();
 			Ok(())
 		}
 	}
@@ -1521,15 +1420,16 @@ tb_scenario! {
 				&certs.key,
 				b"tamper-inner",
 				rumor_body(encode(&PingRequest { value: 21 })?),
+				0,
 			)
 			.await?;
 
 			let rumor = TestFrame::tamper(&signed, &signed_body, &forged_body);
-			let frame = signed_relay_gossip(&certs.key, b"tamper-relay", rumor, 0).await?;
+			let frame = signed_relay_gossip(&certs.key, b"tamper-relay", rumor).await?;
 			let replied = send_gossip_frame(&certs, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::PermissionDenied, "the gateway refuses the tampered rumor");
 
-			let frame = signed_relay_gossip(&certs.key, b"honest-relay", signed, 0).await?;
+			let frame = signed_relay_gossip(&certs.key, b"honest-relay", signed).await?;
 			let replied = send_gossip_frame(&certs, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::Ok);
 
@@ -1942,17 +1842,17 @@ fn partial_trust_ctx() -> PartialTrustCtx {
 	}
 }
 
-/// Places one rumor of `origin` at `cluster`, which the origin itself relays
-/// with `hop_ttl` hops left, and returns the status of the reply.
+/// Places one rumor of `origin` at `cluster`, which the origin signs at
+/// `lifetime` and relays itself, and returns the status of the reply.
 async fn place_origin_rumor(
 	connect_certs: &ClusterTestCerts,
 	cluster: &ClusterGateway,
 	origin: &Secp256k1SigningKey,
 	label: impl AsRef<str>,
-	hop_ttl: u64,
+	lifetime: u64,
 ) -> Result<TransitStatus, TightBeamError> {
 	let relay = RumorRelay { origin_key: origin, relay_key: origin };
-	relay.status_with_hops(connect_certs, cluster, label, hop_ttl).await
+	relay.status_at_lifetime(connect_certs, cluster, label, lifetime).await
 }
 
 /// Polls until a peer has refused `count` origins, or five seconds pass.
@@ -1968,8 +1868,7 @@ tb_assert_spec! {
 			(events::CLUSTER_GOSSIP_ADMITTED, at_least!(3)),
 			(events::CLUSTER_GOSSIP_ORIGIN_UNKNOWN, exactly!(2)),
 			(events::CLUSTER_GOSSIP_ORIGIN_REFUSED_BY_PEER, exactly!(2)),
-			(events::CLUSTER_GOSSIP_RELAY_WEAKENED, exactly!(0)),
-			(events::CLUSTER_GOSSIP_DROP_SIGNAL, exactly!(0))
+			(events::CLUSTER_GOSSIP_RELAY_WEAKENED, exactly!(0))
 		]
 	}
 }
@@ -2005,10 +1904,11 @@ tb_scenario! {
 			drive_until_advertised(&clock, &trace, 1).await;
 			wait_for_refused_origins(&trace, 1).await;
 
-			let again = place_origin_rumor(&ctx.bridge, &bridge, &ctx.first_origin, "first-origin-again", 1).await?;
+			let flood = u64::from(GOSSIP_FLOOD_LIFETIME);
+			let again = place_origin_rumor(&ctx.bridge, &bridge, &ctx.first_origin, "first-origin-again", flood).await?;
 			assert_eq!(again, TransitStatus::Ok, "the bridge admits a second rumor of the first origin");
 
-			let second = place_origin_rumor(&ctx.bridge, &bridge, &ctx.second_origin, "second-origin", 1).await?;
+			let second = place_origin_rumor(&ctx.bridge, &bridge, &ctx.second_origin, "second-origin", flood).await?;
 			assert_eq!(second, TransitStatus::Ok, "the bridge admits the second origin's rumor");
 			wait_for_refused_origins(&trace, 2).await;
 
@@ -2239,10 +2139,11 @@ tb_scenario! {
 				&ctx.origin_key,
 				b"budget-rumor-1",
 				rumor_body(encode(&PingRequest { value: 21 })?),
+				0,
 			)
 			.await?;
 
-			let frame = signed_relay_gossip(&ctx.relay_a_key, b"budget-relay-1", first, 0).await?;
+			let frame = signed_relay_gossip(&ctx.relay_a_key, b"budget-relay-1", first).await?;
 			let replied = send_gossip_frame(&ctx.gateway, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::Ok, "the gateway admits the rumor");
 
@@ -2250,10 +2151,11 @@ tb_scenario! {
 				&ctx.origin_key,
 				b"budget-rumor-2",
 				rumor_body(encode(&PingRequest { value: 22 })?),
+				0,
 			)
 			.await?;
 
-			let frame = signed_relay_gossip(&ctx.relay_b_key, b"budget-relay-2", second, 0).await?;
+			let frame = signed_relay_gossip(&ctx.relay_b_key, b"budget-relay-2", second).await?;
 			let replied = send_gossip_frame(&ctx.gateway, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::ResourceExhausted, "the origin's one token is spent through relay A");
 			assert_eq!(cluster.peer_routes()?.len(), 1);
@@ -3738,7 +3640,7 @@ impl GossipJournal for FaultSwitchJournal {
 		self.inner.held_digests(now)
 	}
 
-	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
+	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError> {
 		self.guard(JournalStep::Reads)?;
 		self.inner.fetch(wanted, now)
 	}

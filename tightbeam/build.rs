@@ -14,6 +14,10 @@ fn main() {
 	// because tokio reads `loom` and drops its networking under it.
 	println!("cargo::rustc-check-cfg=cfg(tightbeam_loom)");
 
+	// Declare the `kani` cfg, which `cargo kani` sets and the code proofs that
+	// sit beside the code they prove read.
+	println!("cargo::rustc-check-cfg=cfg(kani)");
+
 	// The aliases name the compound predicates that gate whole subsystems, so
 	// the build graph holds one definition of each predicate instead of copied
 	// clause lists that can drift apart.

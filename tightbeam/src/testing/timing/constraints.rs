@@ -309,6 +309,7 @@ impl TimingConstraints {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::testing::fixtures::TestProcess;
 	use crate::testing::schedulability::{ResponseTime, TaskResponseTime};
 	use crate::testing::timing::{DefaultStatisticalAnalyzer, Percentile, StatisticalAnalyzer, WcetPercentile};
 	use crate::testing::TestResult;
@@ -335,7 +336,7 @@ mod tests {
 		cases {
 			under_another_analyzer => (p99_wcet_under_its_own_analyzer(), p99_wcet_under_its_own_analyzer()),
 			of_another_kind => (
-				TimingConstraint::Wcet(WcetConfig::of_millis(10)),
+				TimingConstraint::Wcet(TestProcess::wcet_of_millis(10)),
 				TimingConstraint::Jitter(Duration::from_millis(5), None),
 			),
 		}
@@ -348,8 +349,8 @@ mod tests {
 	#[test]
 	fn a_task_set_keeps_the_rate_order_of_periods_past_four_seconds() -> TestResult {
 		let mut constraints = TimingConstraints::default();
-		constraints.add(Event("fast"), TimingConstraint::Wcet(WcetConfig::of_millis(1_000)))?;
-		constraints.add(Event("slow"), TimingConstraint::Wcet(WcetConfig::of_millis(2_000)))?;
+		constraints.add(Event("fast"), TimingConstraint::Wcet(TestProcess::wcet_of_millis(1_000)))?;
+		constraints.add(Event("slow"), TimingConstraint::Wcet(TestProcess::wcet_of_millis(2_000)))?;
 
 		let periods = HashMap::from([(Event("fast"), Duration::from_secs(4)), (Event("slow"), Duration::from_secs(5))]);
 		let task_set = constraints.to_task_set(&periods, SchedulerType::RateMonotonic)?;

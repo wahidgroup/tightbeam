@@ -26,7 +26,7 @@ use crate::transport::TransportResult;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use super::flow::renewal_floor;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use super::shared::RekeyPhase;
+use super::shared::Expiry;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::clock::{Lapse, MonotonicInstant, Timer};
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
@@ -228,8 +228,13 @@ where
 	/// 2. When the queue is momentarily empty, a held `RekeyAck` whose owed chunks have quiesced.
 	///
 	/// The order guarantees that every data envelope enqueued before the
-	/// quiesce point precedes the ack on the wire.
+	/// quiesce point precedes the ack on the wire. The quiesce check therefore
+	/// reads before the queue: a producer enqueues its chunk under the lock
+	/// that the check takes, so the queue read sees it.
 	fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<WriterStep> {
+		#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+		let ack_due = self.pending_ack.is_some() && self.shared.poll_ack_due(cx);
+
 		match Pin::new(&mut self.commands).poll_next(cx) {
 			Poll::Ready(Some(command)) => return Poll::Ready(WriterStep::Command(command)),
 			Poll::Ready(None) => return Poll::Ready(WriterStep::Closed),
@@ -237,7 +242,7 @@ where
 		}
 
 		#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-		if self.pending_ack.is_some() && self.shared.poll_chunks_quiesced(cx) {
+		if ack_due {
 			return Poll::Ready(WriterStep::WriteAck);
 		}
 
@@ -249,7 +254,7 @@ where
 	/// past every instant the clock can return never arrives, so it is `None`.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	fn renewal_deadline(&mut self) -> Option<MonotonicInstant> {
-		if self.exchange.is_none() || self.shared.rekey_phase() == RekeyPhase::Idle {
+		if self.exchange.is_none() || !self.shared.rekey_phase().in_flight() {
 			self.renewal_started = None;
 			return None;
 		}
@@ -325,18 +330,21 @@ where
 		self.pending_ack = None;
 		self.renewal_started = None;
 
+		// The reader may have concluded the renewal while the timer ran.
+		let Expiry::Expired { last_peer } = self.shared.expire_renewal() else {
+			return Ok(());
+		};
+
 		#[cfg(feature = "instrument")]
 		self.shared.emit_event(events::MUX_REKEY_EXPIRED)?;
 
-		if let Some(package) = self.shared.goaway_package(GoAwayReason::Shutdown) {
-			let envelope = TransportEnvelope::from(package);
+		if let Some(last_peer) = last_peer {
+			let envelope = TransportEnvelope::from(GoAwayPackage::new(last_peer, GoAwayReason::Shutdown));
 			self.writer.write_envelope(envelope).await?;
 
 			#[cfg(feature = "instrument")]
 			self.shared.emit_goaway_event(events::MUX_GOAWAY_SENT, GoAwayReason::Shutdown)?;
 		}
-
-		self.shared.finish_renewal();
 
 		Ok(())
 	}
@@ -346,7 +354,10 @@ where
 	/// - A client with rekey materials opens an in-band renewal at a headroom
 	///   above the drain threshold, with [`DEFAULT_REKEY_RENEWAL_ALLOWANCE`]
 	///   records of slack for the exchange legs. At the drain threshold, with
-	///   the renewal in flight, it parks data chunks at the hard floor.
+	///   the renewal in flight, it parks new streams and data chunks at the
+	///   hard floor, and the response releases the owed chunks.
+	/// - Records too few for the owed chunks and the `RekeyAck` drain the
+	///   session with a GoAway, as without rekey materials.
 	/// - A session without rekey materials drains through a GoAway while enough
 	///   records remain to answer in-flight peer streams and flush
 	///   registered-but-unsent chunks. The caller then reestablishes the
@@ -372,7 +383,7 @@ where
 			if remaining > drain_floor {
 				return Ok(());
 			}
-			if self.shared.park_hard_floor() {
+			if self.shared.park_hard_floor(remaining) {
 				return Ok(());
 			}
 		}
@@ -389,6 +400,14 @@ where
 
 			#[cfg(feature = "instrument")]
 			self.shared.emit_goaway_event(events::MUX_GOAWAY_SENT, GoAwayReason::Shutdown)?;
+		}
+
+		// A drain ends any renewal, so a floor that it parked holds no owed
+		// chunk back from the drain.
+		#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+		{
+			self.pending_ack = None;
+			self.shared.finish_renewal();
 		}
 
 		Ok(())
@@ -692,5 +711,83 @@ mod tests {
 
 		let polled = step.as_mut().poll(&mut noop_cx());
 		assert!(matches!(polled, Poll::Ready(WriterStep::Untimed)));
+	}
+
+	/// A renewal that concluded while the writer's timer still ran leaves the
+	/// connection open when the timer fires.
+	#[tokio::test]
+	async fn a_renewal_that_concluded_does_not_expire() -> TransportResult<()> {
+		let (mut driver, _queue) = stalled_driver(OpenSink, Duration::from_secs(30));
+		let shared = Arc::clone(&driver.shared);
+
+		// The reader concludes the renewal while the writer still waits.
+		shared.finish_renewal();
+		driver.fail_renewal().await?;
+
+		assert!(!shared.shutdown_begun());
+		Ok(())
+	}
+
+	/// A sink that reports the records it holds as left.
+	struct BoundedSink(u64);
+
+	impl EnvelopeSink for BoundedSink {
+		async fn write_envelope(&mut self, envelope: TransportEnvelope) -> TransportResult<()> {
+			OpenSink.write_envelope(envelope).await
+		}
+
+		fn remaining_records(&self) -> u64 {
+			self.0
+		}
+
+		fn install_send_cipher(&mut self, cipher: SendCipher) -> TransportResult<()> {
+			OpenSink.install_send_cipher(cipher)
+		}
+
+		fn clock(&self) -> Arc<dyn Clock> {
+			OpenSink.clock()
+		}
+	}
+
+	/// The chunks that the limit cases owe.
+	const OWED: u64 = 5;
+
+	/// Whether a writer with `records` left, a renewal in flight, and [`OWED`]
+	/// chunks owed began a GoAway drain, parked the next chunk, and kept the
+	/// renewal, after one look at its record limit under a drain headroom of 3.
+	async fn at_the_record_limit(records: u64) -> TransportResult<(bool, bool, bool)> {
+		let shared = MuxShared::fixture(MuxRole::Client, &MuxSettings::symmetric(FIXTURE_PEER_CAP));
+		shared.enter_renewal(|| Some(())).expect("an idle connection enters renewal");
+		shared.register_send_stream(1);
+		shared.add_send_records(1, OWED).await?;
+
+		let (_queue, commands) = mpsc::channel(1);
+		let mut driver = MuxWriterDriver::new(BoundedSink(records), commands, Arc::clone(&shared), 3);
+		driver.set_exchange(Some(Arc::new(FuturesMutex::new(Box::new(StalledExchange)))));
+		driver.enforce_rekey_limit().await?;
+
+		let (mut outbound, _wire) = mpsc::channel(1);
+		let mut envelope = Some(TransportEnvelope::from(MuxPingPackage::new(false, 0)));
+		let chunk = shared.poll_send_enqueue(1, &mut outbound, &mut envelope, &mut noop_cx());
+		let in_flight = shared.rekey_phase().in_flight();
+		Ok((shared.shutdown_begun(), chunk.is_pending(), in_flight))
+	}
+
+	/// At the drain floor the writer parks the floor while the records left
+	/// carry each owed chunk and the `RekeyAck`.
+	#[tokio::test]
+	async fn the_writer_parks_the_floor_while_the_owed_chunks_and_ack_fit() -> TransportResult<()> {
+		let outcome = at_the_record_limit(OWED + 1).await?;
+		assert_eq!(outcome, (false, true, true));
+		Ok(())
+	}
+
+	/// Records that cannot carry each owed chunk and the `RekeyAck` drain the
+	/// session with a GoAway in place of a park.
+	#[tokio::test]
+	async fn the_writer_drains_when_the_owed_chunks_and_ack_cannot_fit() -> TransportResult<()> {
+		let outcome = at_the_record_limit(OWED).await?;
+		assert_eq!(outcome, (true, false, false));
+		Ok(())
 	}
 }

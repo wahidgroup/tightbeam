@@ -280,9 +280,14 @@ mod tests {
 	#[cfg(feature = "instrument")]
 	mod audit {
 		use super::*;
+		use crate::colony::cluster::{ClusterConfig, ColonyConfig};
+		use crate::colony::protocol::GossipRumor;
+		use crate::crypto::hash::{Digest, Sha3_256};
+		use crate::policy::SessionContext;
 		use crate::tb_cases;
 		use crate::testing::fixtures::TestTrace;
 		use crate::testing::TestResult;
+		use crate::transport::TokioListener;
 
 		/// A refusal of a frame whose signature has not verified names no
 		/// signer, though the frame names one, so the trail never names a
@@ -293,6 +298,30 @@ mod tests {
 			let frame = TestRumor::fixed();
 			Refusal::to(&frame, &RequestAudit::proven(&trace)).gossip(TransitStatus::PermissionDenied)?;
 			assert_eq!(TestTrace::payloads(&trace, CLUSTER_GOSSIP_REFUSED), [None]);
+			Ok(())
+		}
+
+		/// The fingerprint of the signer that `gateway` proves on its peer
+		/// plane for `frame`.
+		fn verified_signer(gateway: &ColonyConfig<TokioListener>, frame: &Frame) -> VerifiedSignerId {
+			let verified = gateway.verify_peer(frame).map(|verified| verified.fingerprint());
+			verified.expect("the peer plane enrolls the signer of the frame")
+		}
+
+		/// A refusal after the frame verified on its plane names the
+		/// fingerprint of the signer that the verification proved.
+		#[test]
+		fn a_verified_refusal_names_its_signer() -> TestResult {
+			let (trace, connections) = (Arc::new(TestTrace::with_payloads()), Arc::new(TraceCollector::new()));
+			let gateway = ColonyConfig::house(ClusterConfig::self_peering());
+			let frame = gateway.self_signed(b"verified-rumor", GossipRumor::application(vec![1, 2, 3]));
+			let signer = verified_signer(&gateway, &frame);
+			let audit = RequestAudit::of(&trace, &connections, &SessionContext::default());
+			let refusal = Refusal::to(&frame, &audit).by(&signer);
+			refusal.gossip(TransitStatus::PermissionDenied)?;
+
+			let expected: [u8; 32] = Sha3_256::digest(signer.as_shared().as_ref()).into();
+			assert_eq!(TestTrace::payloads(&trace, CLUSTER_GOSSIP_REFUSED), [Some(expected)]);
 			Ok(())
 		}
 

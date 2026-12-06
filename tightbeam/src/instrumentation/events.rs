@@ -813,16 +813,16 @@ pub const CLUSTER_WORK_FORWARDED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "eve
 /// assert_eq!(CLUSTER_EDGE_REFUSED.to_string(), "urn:tightbeam:event:cluster/edge-refused");
 /// ```
 pub const CLUSTER_EDGE_REFUSED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "event:cluster/edge-refused");
-/// Marks one heartbeat that a registered hive failed, as the gateway counts
-/// the failure toward the eviction of the hive. A hive fails a heartbeat when
-/// it answers a status other than `Ok` or `ResourceExhausted`, or when the
-/// dial or the exchange fails. It fires under `colony`.
+/// Marks one heartbeat that a registered hive failed. A hive fails a heartbeat
+/// when it answers a status other than `Ok` or `ResourceExhausted`, when the
+/// dial or the exchange fails, or when no answer comes within the heartbeat
+/// `timeout`. It fires under `colony`.
 ///
 /// - The label is the name of the status in the value.
-/// - The value is the `TransitStatus` that the hive answered, or the status
-///   that a dial or an exchange fault forwards as.
+/// - The value is the `TransitStatus` that the hive answered, or the status that a fault forwards as.
+/// - A heartbeat with no answer within `timeout` forwards as `DeadlineExceeded`.
 /// - The payload is the hive's address.
-/// - It precedes the [`CLUSTER_HIVE_EVICTED`] of the failure that reaches `max_failures`.
+/// - It precedes the [`CLUSTER_HIVE_EVICTED`] of the failure that ends the lease.
 ///
 /// ```
 /// use tightbeam::instrumentation::events::CLUSTER_HEARTBEAT_FAILED;
@@ -833,10 +833,9 @@ pub const CLUSTER_HEARTBEAT_FAILED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "e
 /// Marks a hive that the gateway retires with its servlet routes. It fires
 /// under `colony`, once for each hive it retires.
 ///
-/// - The heartbeat failure that reaches `max_failures` retires it, after its [`CLUSTER_HEARTBEAT_FAILED`].
-/// - The heartbeat loop retires a hive whose lease expired.
-/// - The value is the count of hives in the registry that its own retire left,
-///   as a `u64`, so the hives of one lease sweep count down.
+/// - A failed heartbeat retires it, after its [`CLUSTER_HEARTBEAT_FAILED`], at `max_failures` in a row.
+/// - A failed heartbeat also retires it once the hive gave no live answer for longer than `timeout`.
+/// - The value is the count of hives in the registry that its own retire left, as a `u64`.
 /// - The payload is the hive's address.
 ///
 /// ```
@@ -858,14 +857,17 @@ pub const CLUSTER_HIVE_EVICTED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "event
 /// assert_eq!(CLUSTER_DIAL_REFUSED.to_string(), "urn:tightbeam:event:cluster/dial-refused");
 /// ```
 pub const CLUSTER_DIAL_REFUSED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "event:cluster/dial-refused");
-/// Marks a gateway loop that ended on a local fault. It fires under `colony`.
+/// Marks a local fault of a gateway loop or of a reflood task. It fires under
+/// `colony`.
 ///
 /// - The fault is a registry, table, or journal that the loop reads and that
 ///   is poisoned or failed, or a local step of the loop that failed, such as
 ///   the build, the signature, or the send of a repair.
 /// - The payload names the fault.
-/// - A poisoned std lock stays poisoned, and the loop's task returns `()` to
-///   its owner, so this event is the one place the end is visible.
+/// - A poisoned std lock stays poisoned, and it ends the loop or the task. Its
+///   task returns `()` to its owner, so this event is the one place the end is
+///   visible.
+/// - The delivery retry runs on past a fault that clears, and retries on its next round.
 ///
 /// ```
 /// use tightbeam::instrumentation::events::CLUSTER_LOOP_POISONED;
@@ -1107,12 +1109,10 @@ pub const CLUSTER_PEER_ROUTES_WITHDRAWN: Urn<'static> =
 /// limit, so route selection skips them until the evaporation sweep drops
 /// them. It fires under `colony`, and only for a count above 0.
 ///
-/// - The label names the cause:
-///   - `relay-score`: a relay sent invalid gossip, and the gateway weakened each route attributed to it.
-///   - `drop-signal`: a flood target dropped rumors that it acknowledged, and
-///     the gateway weakened each route that dials it.
+/// - The label names the cause, `relay-score`: a relay sent invalid gossip,
+///   and the gateway weakened each route attributed to it.
 /// - The value is the count of routes abandoned, as a `u64`.
-/// - The payload is the relay's fingerprint or, for `drop-signal`, the target's dial address.
+/// - The payload is the relay's fingerprint.
 ///
 /// ```
 /// use tightbeam::instrumentation::events::CLUSTER_PEER_ROUTE_ABANDONED;
@@ -1162,11 +1162,12 @@ pub const CLUSTER_RELAY_TRAIL_PRUNED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, 
 // Cluster gossip events
 /// Marks a rumor that the gossip pipeline of the gateway admits, ahead of its
 /// reflood and its `Ok` reply. It fires under `colony`, once the journal
-/// admits the rumor as new, the kind of the rumor consumes it, and the
-/// gateway reads its flood targets.
+/// admits the rumor as new and the kind of the rumor consumes it.
 ///
 /// - The label is the kind of the rumor: `application` or `peer-advertisement`.
-/// - The value is the hop TTL that the rumor arrived with, as a `u64`.
+/// - The value is the lifetime of the rumor's reach, as a `u64`: 0 for a rumor
+///   that the gateway refloods none of, and
+///   [`GOSSIP_FLOOD_LIFETIME`](crate::constants::GOSSIP_FLOOD_LIFETIME) for one that floods.
 /// - The payload is the identifier of the signer whose budget the rumor spends:
 ///   the origin gateway of a relayed rumor, or the hive of a local publish.
 /// - A rumor of the application kind reaches the local ingress at [`CLUSTER_GOSSIP_DELIVERED`].
@@ -1182,8 +1183,8 @@ pub const CLUSTER_GOSSIP_ADMITTED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "ev
 /// the delivery and the journal acknowledged it.
 ///
 /// - A delivery on the admission path fires ahead of the [`CLUSTER_GOSSIP_ADMITTED`] of the rumor.
-/// - The beat retries the delivery of a rumor whose ingress registered after
-///   its admission, or whose delivery hit a transient fault.
+/// - The delivery retry of the gateway delivers a rumor whose ingress
+///   registered after its admission, or whose delivery hit a transient fault.
 ///
 /// ```
 /// use tightbeam::instrumentation::events::CLUSTER_GOSSIP_DELIVERED;
@@ -1232,17 +1233,6 @@ pub const CLUSTER_GOSSIP_REFUSED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "eve
 /// ```
 pub const CLUSTER_GOSSIP_RELAY_WEAKENED: Urn<'static> =
 	crate::urn!(TIGHTBEAM_NID, "event:cluster/gossip-relay-weakened");
-/// Marks a flood target whose ledger shows drops of rumors that it
-/// acknowledged: a reconcile reply wants again a digest that the target
-/// acknowledged while the journal retains it. The gateway weakens each live
-/// peer route that dials the target, once per round. It fires under `colony`.
-///
-/// ```
-/// use tightbeam::instrumentation::events::CLUSTER_GOSSIP_DROP_SIGNAL;
-///
-/// assert_eq!(CLUSTER_GOSSIP_DROP_SIGNAL.to_string(), "urn:tightbeam:event:cluster/gossip-drop-signal");
-/// ```
-pub const CLUSTER_GOSSIP_DROP_SIGNAL: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "event:cluster/gossip-drop-signal");
 /// Marks a reflood whose outer relay frame this gateway could not build or
 /// sign, so no peer received the rumor. It fires under `colony`.
 ///
@@ -1302,8 +1292,8 @@ pub const CLUSTER_GOSSIP_WITNESS_REFUSED: Urn<'static> =
 	crate::urn!(TIGHTBEAM_NID, "event:cluster/gossip-witness-refused");
 /// Marks one repair push that a reconcile round sends to a peer, once the
 /// peer's reply decodes. A repair resends a journaled rumor that the peer
-/// wants, with an outer lifetime of 0, so the rumor stops at that peer. It
-/// fires under `colony`.
+/// wants, and the peer refloods a rumor that floods. It fires under
+/// `colony`.
 ///
 /// - The label is the name of the status in the value.
 /// - The value is the `TransitStatus` of the peer's reply.

@@ -18,6 +18,8 @@
 mod common;
 // The rules over the crate's own sources.
 mod tooling;
+// The mapping of the protocol models to the code.
+mod tamarin;
 // The job and pipeline tests.
 mod jobs;
 
@@ -81,7 +83,8 @@ mod gate;
 #[cfg(feature = "testing")]
 mod config;
 
-// Teardown on the panic path.
+// The service arm of `tb_scenario!`: teardown on the panic path, and the
+// grade of the answer of its server.
 #[cfg(feature = "testing")]
 mod teardown;
 

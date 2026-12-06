@@ -444,6 +444,9 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 
 	/// Emits the event to the assertion log and to instrumentation, when each
 	/// is enabled. The builder also emits the event on drop.
+	///
+	/// The assertion lands before the instrument record, so a reader that the
+	/// sink wakes finds the assertion.
 	pub fn emit(mut self) {
 		self.emit_internal();
 	}
@@ -475,45 +478,40 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 		let label = core::mem::take(&mut self.label);
 		let value: Option<EventValue> = self.value.take().map(Into::into);
 
-		// A testing build asserts the label after the record, so the record
-		// takes a copy of the label there. Any other build moves the label into
-		// the record.
+		#[cfg(feature = "testing-fuzz")]
+		self.collector.dispatch_csp_event(&label);
+
+		// The record renders from the label and the value before the
+		// assertion takes them, and it reaches the sink after the assertion.
+		// A testing build copies the label for the record, and only when the
+		// sink retains it. Any other build moves the label into the record.
 		#[cfg(all(feature = "instrument", any(test, feature = "testing")))]
 		let record_label = || Some(label.clone());
 		#[cfg(all(feature = "instrument", not(any(test, feature = "testing"))))]
 		let record_label = move || Some(label);
 
 		#[cfg(feature = "instrument")]
-		if self.instrumented {
-			match &value {
-				Some(EventValue::None) | None => {
-					let urn = if self.duration_ns.is_some() {
-						events::TIMING_WCET
-					} else {
-						events::ASSERT_LABEL
-					};
+		let record = match (self.instrumented, &value) {
+			(false, _) => None,
+			(true, Some(EventValue::None) | None) => {
+				let urn = if self.duration_ns.is_some() {
+					events::TIMING_WCET
+				} else {
+					events::ASSERT_LABEL
+				};
 
-					let payload = self.payload;
-					self.collector
-						.emit_internal(urn, record_label, || payload, self.duration_ns, None);
-				}
-				Some(EventValue::Value(assertion_value)) => {
-					// An event with a value takes no payload, so the rendered
-					// value fills the one payload of the record.
-					let rendered = || Some(assertion_value.render());
-					self.collector.emit_internal(
-						events::ASSERT_PAYLOAD,
-						record_label,
-						rendered,
-						self.duration_ns,
-						None,
-					);
-				}
+				let payload = self.payload;
+				self.collector
+					.event_record(urn, record_label, || payload, self.duration_ns, None, 0)
 			}
-		}
-
-		#[cfg(feature = "testing-fuzz")]
-		self.collector.dispatch_csp_event(&label);
+			(true, Some(EventValue::Value(assertion_value))) => {
+				// An event with a value takes no payload, so the rendered
+				// value fills the one payload of the record.
+				let rendered = || Some(assertion_value.render());
+				self.collector
+					.event_record(events::ASSERT_PAYLOAD, record_label, rendered, self.duration_ns, None, 0)
+			}
+		};
 
 		#[cfg(any(test, feature = "testing"))]
 		{
@@ -531,6 +529,11 @@ impl<'a, V: Into<EventValue>> EventBuilder<'a, V> {
 			};
 
 			assertions.push(assertion);
+		}
+
+		#[cfg(feature = "instrument")]
+		if let Some(record) = record {
+			self.collector.emit_record(record);
 		}
 
 		#[cfg(not(any(test, feature = "testing")))]
@@ -1338,13 +1341,30 @@ impl TraceCollector {
 		timestamp_ns: Option<u64>,
 		flags: u32,
 	) {
-		// A dropped event takes a sequence number too, so gaps in `seq` show
-		// where truncation occurred. The write asks the sink before it builds
-		// the event, so an event that the sink refuses costs no allocation.
+		if let Some(record) = self.event_record(urn, label, evidence, duration_ns, timestamp_ns, flags) {
+			self.emit_record(record);
+		}
+	}
+
+	/// The event that [`Self::write_record`] writes, or [`None`] when the sink
+	/// refuses it.
+	///
+	/// - A refused event takes a sequence number too, so gaps in `seq` show where truncation occurred.
+	/// - The record asks the sink before it builds the event, so an event that
+	///   the sink refuses costs no allocation.
+	#[cfg(feature = "instrument")]
+	fn event_record<E: AsRef<[u8]>>(
+		&self,
+		urn: Urn<'static>,
+		label: impl FnOnce() -> Option<Cow<'static, str>>,
+		evidence: impl FnOnce() -> Option<E>,
+		duration_ns: Option<u64>,
+		timestamp_ns: Option<u64>,
+		flags: u32,
+	) -> Option<TbEvent> {
 		let seq = self.next_seq();
-		let sink = &self.state.sink.0;
-		if !sink.retains() {
-			return;
+		if !self.state.sink.0.retains() {
+			return None;
 		}
 
 		let cfg = self.state.config;
@@ -1356,7 +1376,7 @@ impl TraceCollector {
 			None
 		};
 
-		sink.emit(TbEvent {
+		Some(TbEvent {
 			seq,
 			urn,
 			label,
@@ -1369,7 +1389,13 @@ impl TraceCollector {
 			timestamp_ns,
 			flags,
 			extras: None,
-		});
+		})
+	}
+
+	/// Hands `record` to the sink.
+	#[cfg(feature = "instrument")]
+	fn emit_record(&self, record: TbEvent) {
+		self.state.sink.0.emit(record);
 	}
 
 	#[cfg(feature = "instrument")]
@@ -1418,11 +1444,7 @@ impl TraceCollector {
 	/// ```
 	#[cfg(feature = "instrument")]
 	pub fn emit_event(&self, event: Urn<'static>) -> Result<(), crate::TightBeamError> {
-		#[cfg(feature = "testing")]
-		self.assert_dual_write(&event, &[], ())?;
-
-		self.emit_stamped(event, || None, no_evidence);
-		Ok(())
+		self.dual_write(event, &[], (), || None, no_evidence)
 	}
 
 	/// Dual-writes `event` with no label or value, and with the payload that
@@ -1438,11 +1460,7 @@ impl TraceCollector {
 		event: Urn<'static>,
 		evidence: impl FnOnce() -> Option<E>,
 	) -> Result<(), crate::TightBeamError> {
-		#[cfg(feature = "testing")]
-		self.assert_dual_write(&event, &[], ())?;
-
-		self.emit_stamped(event, || None, evidence);
-		Ok(())
+		self.dual_write(event, &[], (), || None, evidence)
 	}
 
 	/// Dual-writes a production control-plane event that carries evidence.
@@ -1651,13 +1669,37 @@ impl TraceCollector {
 		L: Into<Cow<'static, str>>,
 		E: AsRef<[u8]>,
 	{
+		self.dual_write(event, tags, value, || Some(label().into()), evidence)
+	}
+
+	/// Dual-writes `event`: the assertion of `tags` and `value` first, and
+	/// then the instrument record of the label that `label` renders and the
+	/// payload that `evidence` renders, so a reader that the sink wakes finds
+	/// the assertion.
+	///
+	/// # Errors
+	///
+	/// - The injected error, when the runtime fault model injects a fault at `event`.
+	#[cfg(any(feature = "instrument", feature = "colony"))]
+	fn dual_write<V, E>(
+		&self,
+		event: Urn<'static>,
+		tags: &'static [&'static str],
+		value: V,
+		label: impl FnOnce() -> Option<Cow<'static, str>>,
+		evidence: impl FnOnce() -> Option<E>,
+	) -> Result<(), crate::TightBeamError>
+	where
+		V: Into<EventValue>,
+		E: AsRef<[u8]>,
+	{
 		#[cfg(feature = "testing")]
 		self.assert_dual_write(&event, tags, value)?;
 		#[cfg(not(feature = "testing"))]
 		let _ = (tags, value);
 
 		#[cfg(feature = "instrument")]
-		self.emit_stamped(event, || Some(label().into()), evidence);
+		self.emit_stamped(event, label, evidence);
 		#[cfg(not(feature = "instrument"))]
 		let _ = (event, label, evidence);
 
@@ -2373,51 +2415,6 @@ impl ConsumedTrace {
 		}
 	}
 
-	/// The trace that drains `collector`, as a scenario takes it once its run
-	/// completes ([`Self::populate_from_collector`]).
-	#[cfg(test)]
-	pub(crate) fn drained_from(collector: &TraceCollector) -> Self {
-		let mut trace = Self::new();
-		trace.populate_from_collector(collector);
-		trace
-	}
-
-	/// The trace of a run that records each of `urns` once, in order, drained
-	/// as [`Self::drained_from`] drains it.
-	#[cfg(test)]
-	pub(crate) fn recording(urns: impl IntoIterator<Item = impl IntoEventLabel>) -> Self {
-		let collector = TraceCollector::new();
-		for urn in urns {
-			collector.event(urn).expect("the run injects no fault").emit();
-		}
-
-		Self::drained_from(&collector)
-	}
-
-	/// The trace of `records` on a collector that keeps durations, each record
-	/// a kind, a label, and a measure in nanoseconds, or `None` for a record
-	/// that its sink files with no measure.
-	///
-	/// A deadline marker carries its measure as a timestamp, and every other
-	/// record carries it as a duration. A measure is a `u64` or an
-	/// `Option<u64>`, so a table of measured records names no `Some`.
-	#[cfg(all(test, feature = "testing-timing"))]
-	pub(crate) fn timed<M: Into<Option<u64>> + Copy>(records: &[(Urn<'static>, &'static str, M)]) -> Self {
-		let config = TbInstrumentationConfig { record_durations: true, ..TbInstrumentationConfig::default() };
-		let collector = crate::testing::fixtures::TestTrace::with_config(config);
-		for (urn, label, measure) in records {
-			let (urn, label) = (urn.clone(), *label);
-			let measure: Option<u64> = (*measure).into();
-			match measure.map(Duration::from_nanos) {
-				None => collector.emit(urn, label),
-				Some(at) if urn == events::TIMING_DEADLINE => collector.emit_with_timestamp(urn, label, at),
-				Some(span) => collector.emit_with_timing(urn, label, span),
-			}
-		}
-
-		Self::drained_from(&collector)
-	}
-
 	/// Marks the trace as one whose sink dropped events, so a test of a
 	/// reader can refuse an incomplete record without a dropping sink.
 	#[cfg(all(test, feature = "testing-timing"))]
@@ -2764,7 +2761,7 @@ mod tests {
 	mod overflow {
 		use crate::instrumentation::{events, TbInstrumentationConfig};
 		use crate::testing::fixtures::TestTrace;
-		use crate::trace::{ConsumedTrace, EventRecordTruncated, TraceCollector};
+		use crate::trace::{EventRecordTruncated, TraceCollector};
 
 		/// A trace whose sink holds `max_events` events, after it records
 		/// `count` events: one [`events::START`], then [`events::END`] for each
@@ -2816,7 +2813,7 @@ mod tests {
 		// whose sink dropped an event is not.
 		crate::tb_cases! {
 			fn a_drained_trace_is_complete_unless_its_sink_dropped((max_events, complete): (u32, bool)) {
-				let trace = ConsumedTrace::drained_from(&emitted(max_events, 2));
+				let trace = TestTrace::drained_from(&emitted(max_events, 2));
 				assert_eq!(trace.is_complete(), complete);
 			}
 			cases {
@@ -2834,7 +2831,7 @@ mod tests {
 
 			collector.emit(events::END, "left");
 
-			let trace = ConsumedTrace::drained_from(&collector);
+			let trace = TestTrace::drained_from(&collector);
 			assert_eq!((collector.overflowed(), trace.is_complete()), (false, false));
 		}
 
@@ -2842,15 +2839,19 @@ mod tests {
 		/// any event.
 		#[test]
 		fn a_truncated_trace_counts_no_event() {
-			let trace = ConsumedTrace::drained_from(&emitted(1, 2));
+			let trace = TestTrace::drained_from(&emitted(1, 2));
 			assert_eq!(trace.count_event_urn(events::START), Err(EventRecordTruncated));
 		}
 	}
 
 	#[cfg(feature = "instrument")]
 	mod sink {
+		use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+		use super::{Emit, ALPHA};
 		use crate::instrumentation::{events, BoundedMemorySink, EventSink, TbEvent, TbInstrumentationConfig};
 		use crate::testing::fixtures::TestTrace;
+		use crate::testing::TestResult;
 		use crate::trace::{ConsumedTrace, TraceCollector, TraceConfig};
 
 		/// A sink of its own replaces the bounded buffer that the config of the
@@ -2912,7 +2913,7 @@ mod tests {
 			let sink = Lossy { keeps, kept: BoundedMemorySink::new(u32::MAX) };
 			let collector = TraceCollector::from(TraceConfig::default().with_sink(sink));
 			collector.emit(events::START, "only");
-			ConsumedTrace::drained_from(&collector)
+			TestTrace::drained_from(&collector)
 		}
 
 		// A trace over a sink that keeps no event, or over one that reports a
@@ -2954,6 +2955,78 @@ mod tests {
 
 			let seqs = TestTrace::drained(&collector, |event| event.seq);
 			assert_eq!(seqs, [u64::from(u32::MAX), u64::from(u32::MAX) + 1]);
+		}
+
+		/// The state that a [`Witnessing`] sink shares with its test.
+		#[derive(Default)]
+		struct Witness {
+			/// The collector whose assertions the sink counts.
+			trace: OnceLock<TraceCollector>,
+			/// The count that the sink read at each record, in order.
+			counts: Mutex<Vec<usize>>,
+		}
+
+		/// A sink that counts the assertions of [`ALPHA`] on its collector as
+		/// each record reaches it, as a test that the record wakes does.
+		///
+		/// The house sink keeps its records and reads no assertion, so a test
+		/// of what a woken reader finds holds this double.
+		struct Witnessing(Arc<Witness>);
+
+		impl EventSink for Witnessing {
+			// The first stamped record of a trace follows the record of its
+			// clock origin, which the count skips.
+			fn emit(&self, event: TbEvent) {
+				if event.urn == events::TRACE_CLOCK_ORIGIN {
+					return;
+				}
+
+				let Some(trace) = self.0.trace.get() else {
+					return;
+				};
+
+				let count = trace.recorded(ALPHA);
+				self.0.counts.lock().unwrap_or_else(PoisonError::into_inner).push(count);
+			}
+
+			fn drain(&self) -> Vec<TbEvent> {
+				Vec::new()
+			}
+
+			fn overflowed(&self) -> bool {
+				false
+			}
+		}
+
+		// A record reaches the sink after its assertion on the builder and on
+		// the dual-write, so a reader that the record wakes finds the
+		// assertion.
+		crate::tb_cases! {
+			fn a_record_reaches_the_sink_after_its_assertion(emit: Emit) -> TestResult {
+				let witness = Arc::new(Witness::default());
+				let trace = TraceCollector::from(TraceConfig::default().with_sink(Witnessing(Arc::clone(&witness))));
+
+				witness.trace.get_or_init(|| trace.share());
+
+				emit(&trace)?;
+
+				let counts = witness.counts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+				assert_eq!(counts, [1]);
+				Ok(())
+			}
+			cases {
+				event => |trace| {
+					trace.event(ALPHA)?.emit();
+					Ok(())
+				},
+				event_with_a_value => |trace| {
+					trace.event_with(ALPHA, &[], 7u32)?.emit();
+					Ok(())
+				},
+				/// A dual-write asserts under `testing` alone.
+				#[cfg(feature = "testing")]
+				emit_event => |trace| trace.emit_event(ALPHA),
+			}
 		}
 	}
 
@@ -3455,6 +3528,85 @@ mod tests {
 			let forwarded = destination.drain().into_iter().filter(|event| event.urn == ALPHA).count();
 			assert_eq!(forwarded, 1);
 			Ok(())
+		}
+	}
+
+	/// The exchanges that a client records, and the response that a trace
+	/// reads from them.
+	mod exchanges {
+		use crate::testing::fixtures::TestTrace;
+		use crate::testing::TestFrame;
+		use crate::trace::{ConsumedTrace, Exchange, Presence, TraceCollector};
+		use crate::Frame;
+
+		/// The request and the response of one exchange, as distinct frames.
+		fn frames() -> (Frame, Frame) {
+			(TestFrame::v0(None, Some("request")), TestFrame::v0(None, Some("response")))
+		}
+
+		/// The exchange in which `response` answered `request`.
+		fn answered(request: &Frame, response: &Frame) -> Exchange {
+			Exchange::Accepted { request: request.clone(), response: Some(Box::new(response.clone())) }
+		}
+
+		/// The trace of a run whose client recorded `exchanges` in order.
+		fn traced(exchanges: Vec<Exchange>) -> ConsumedTrace {
+			let collector = TraceCollector::new();
+			exchanges.into_iter().for_each(|exchange| collector.record_exchange(exchange));
+			TestTrace::drained_from(&collector)
+		}
+
+		/// An accepted exchange records its request and its response.
+		#[test]
+		fn an_accepted_exchange_records_its_request_and_its_response() {
+			let (request, response) = frames();
+			let trace = traced(vec![answered(&request, &response)]);
+			assert_eq!((trace.accepted_frame(), trace.response()), (Some(&request), Some(&response)));
+		}
+
+		/// A rejected exchange records its request as the rejected frame alone.
+		#[test]
+		fn a_rejected_exchange_records_its_request() {
+			let (request, _) = frames();
+			let trace = traced(vec![Exchange::Rejected { request: request.clone() }]);
+			assert_eq!((trace.rejected_frame(), trace.accepted_frame()), (Some(&request), None));
+		}
+
+		/// The response of a run is the first response that arrived.
+		#[test]
+		fn the_response_of_a_run_is_the_first_that_arrived() {
+			let (request, response) = frames();
+			let trace = traced(vec![answered(&request, &response), answered(&request, &request)]);
+			assert_eq!(trace.response(), Some(&response));
+		}
+
+		/// A trace that already holds a response keeps it over the response of
+		/// the collector it drains.
+		#[test]
+		fn a_trace_keeps_its_own_response_over_a_drained_one() {
+			let (request, response) = frames();
+			let collector = TraceCollector::new();
+			collector.record_exchange(answered(&request, &request));
+
+			let mut trace = ConsumedTrace::new();
+			trace.record_accepted(response.clone(), Some(response.clone()));
+			trace.populate_from_collector(&collector);
+			assert_eq!(trace.response(), Some(&response));
+		}
+
+		// A run reports whether a response arrived from the exchanges that its
+		// client recorded.
+		crate::tb_cases! {
+			fn a_run_reports_the_presence_of_its_response((exchanges, presence): (Vec<Exchange>, Option<Presence>)) {
+				let trace = traced(exchanges);
+				let reported = trace.response_presence();
+				assert_eq!(reported, presence);
+			}
+
+			cases {
+				with_no_exchange => (Vec::new(), None),
+				after_a_refused_request => (vec![Exchange::Rejected { request: frames().0 }], Some(Presence::Absent)),
+			}
 		}
 	}
 }

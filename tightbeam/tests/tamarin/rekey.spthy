@@ -2,24 +2,60 @@ theory TightbeamRekey
 begin
 
 /*
- * The rekey exchange of transport/rekey.rs.
+ * The rekey exchange of transport/rekey.rs, over the rekey packages of
+ * transport/envelopes.rs.
  *
  * A session starts from a handshake the model takes as done: both sides hold
  * one epoch secret and one chain hash, and each knows the signing key of the
- * other. The model runs one renewal from that epoch, and the chain repeats the
- * same step. The epoch secret may leak at any time, and the legs travel in
- * clear, which is what a holder of the epoch secret reads.
+ * other. The root of the chain stands for the handshake transcript, and the
+ * first epoch for epoch_0.
  *
- * Each signature carries the role of its signer, as RECEIPT_ROLE does in
- * receipt.rs.
+ * Each install starts the next link from the epoch it derives and the chain
+ * hash it advances, so the model runs the chain to any length. Every epoch
+ * secret may leak at any time. The legs travel in clear, because a holder of
+ * an epoch secret reads them.
+ *
+ * An identity is a name and a key in a registry, and the group of the model
+ * has prime order, so certificate paths, byte encodings, and the checks of
+ * PeerStatics sit outside the model. So do records, the key confirmation of
+ * a new epoch, and RekeyDone. The rekey of preview-pqc runs over the hybrid
+ * exchange, which the model leaves out, and hpke.spthy holds that claim.
+ *
+ * Each signature carries the role of its signer, as the RECEIPT_ROLE of
+ * oids.rs does in receipt.rs. An epoch receipt also carries the terms, the
+ * settlement challenge, and the answer of the client, which the model leaves
+ * out. The answer travels in the RekeyAck under the keys of the current
+ * epoch, so it leaks with that epoch.
  *
  * Each control removes one protection, and each must give an attack:
  *
  *   NO_FRESH_EXCHANGE   the next epoch takes the last epoch alone
  *   UNPINNED_SHARE      the receipt pin leaves out the server share
+ *   UNCHAINED_PIN       the receipt pin leaves out the chain hash, so a
+ *                       response to a request forwarded from another
+ *                       session verifies
  *   NO_ROLE_TAG         a receipt signature names no role, so a party whose
  *                       client and server identity share one key can have its
  *                       receipt reflected as its countersignature
+ *
+ * Labels of constants.rs:
+ *
+ *   TIGHTBEAM_EPOCH_KDF_INFO   'epoch'
+ *
+ * Fields of MuxRekeyRequestPackage in transport/envelopes.rs:
+ *
+ *   client_random      cr
+ *   client_ephemeral   'g'^~x
+ *
+ * Fields of MuxRekeyResponsePackage in transport/envelopes.rs:
+ *
+ *   server_random      sr
+ *   server_ephemeral   Se
+ *   epoch_receipt      receipt
+ *
+ * Fields of MuxRekeyAckPackage in transport/envelopes.rs:
+ *
+ *   countersignature   counter
  */
 
 builtins: diffie-hellman, signing, hashing
@@ -34,7 +70,13 @@ macros: next_input(epoch, ee) = <epoch, ee>
 
 #ifdef UNPINNED_SHARE
 macros: pin(hash, request, sr, share) = h(<hash, request, sr>)
-#else
+#endif
+
+#ifdef UNCHAINED_PIN
+macros: pin(hash, request, sr, share) = h(<request, sr, share>)
+#endif
+
+#ifdef not UNPINNED_SHARE & not UNCHAINED_PIN
 macros: pin(hash, request, sr, share) = h(<hash, request, sr, share>)
 #endif
 
@@ -68,22 +110,22 @@ rule Compromise:
 rule Session_Established:
     [ Fr(~sid), Fr(~epoch), Fr(~hash), !Pk($C, pkC), !Pk($S, pkS) ]
   --[ Established(~sid, $C, $S) ]->
-    [ St_Client_Epoch(~sid, $C, $S, pkS, ~epoch, ~hash),
-      St_Server_Epoch(~sid, $C, $S, pkC, ~epoch, ~hash),
+    [ St_Client_Epoch(~sid, $C, $S, ~epoch, ~hash),
+      St_Server_Epoch(~sid, $C, $S, ~epoch, ~hash),
       !Epoch(~sid, ~epoch),
       Out(~hash) ]
 
 rule Reveal_Epoch:
     [ !Epoch(sid, epoch) ]
-  --[ EpochRevealed(sid) ]->
+  --[ EpochRevealed(sid, epoch) ]->
     [ Out(epoch) ]
 
 rule Client_Request:
   let request = <'rekey_request', ~cr, 'g'^~x>
   in
-    [ St_Client_Epoch(sid, C, S, pkS, epoch, hash), Fr(~cr), Fr(~x) ]
-  --[ ]->
-    [ St_Client_Pending(sid, C, S, pkS, epoch, hash, ~cr, ~x, request), Out(request) ]
+    [ St_Client_Epoch(sid, C, S, epoch, hash), Fr(~cr), Fr(~x) ]
+  --[ ClientLink(sid, hash, epoch) ]->
+    [ St_Client_Pending(sid, C, S, epoch, hash, ~cr, ~x, request), Out(request) ]
 
 rule Server_Respond:
   let request = <'rekey_request', cr, share>
@@ -91,50 +133,89 @@ rule Server_Respond:
       next = kdf(next_input(epoch, share^~e), <cr, ~sr>, 'epoch')
       pinned = pin(hash, request, ~sr, Se)
       receipt = sign(receipt_signed('server', pinned), ltk)
+      response = <'rekey_response', ~sr, Se, receipt>
   in
-    [ St_Server_Epoch(sid, C, $S, pkC, epoch, hash), In(request), Fr(~sr), Fr(~e), !Ltk($S, ltk) ]
-  --[ ServerResponded(sid, pinned, next) ]->
-    [ St_Server_Pending(sid, C, $S, pkC, pinned, next),
-      Out(<'rekey_response', ~sr, Se, receipt>) ]
+    [ St_Server_Epoch(sid, C, $S, epoch, hash), In(request), Fr(~sr), Fr(~e), !Ltk($S, ltk) ]
+  --[ ServerLink(sid, hash, epoch), ServerResponded(sid, pinned, next) ]->
+    [ St_Server_Pending(sid, C, $S, hash, request, response, pinned, next, share^~e), Out(response) ]
 
 rule Client_Install:
-  let next = kdf(next_input(epoch, Se^~x), <cr, sr>, 'epoch')
+  let response = <'rekey_response', sr, Se, receipt>
+      next = kdf(next_input(epoch, Se^~x), <cr, sr>, 'epoch')
       pinned = pin(hash, request, sr, Se)
-      counter = sign(receipt_signed('client', pinned), ltk)
+      ack = <'rekey_ack', sign(receipt_signed('client', pinned), ltk)>
   in
-    [ St_Client_Pending(sid, $C, S, pkS, epoch, hash, cr, ~x, request),
-      In(<'rekey_response', sr, Se, receipt>),
-      !Ltk($C, ltk) ]
+    [ St_Client_Pending(sid, $C, S, epoch, hash, cr, ~x, request),
+      In(response),
+      !Ltk($C, ltk),
+      !Pk(S, pkS) ]
   --[ Eq(verify(receipt, receipt_signed('server', pinned), pkS), true),
+      ClientExchanged(S, Se^~x),
       ClientInstalled(sid, S, pinned, next) ]->
-    [ Out(<'rekey_ack', counter>) ]
+    [ St_Client_Epoch(sid, $C, S, next, h(<hash, request, response, ack>)),
+      !Epoch(sid, next),
+      Out(ack) ]
 
 rule Server_Install:
-    [ St_Server_Pending(sid, C, S, pkC, pinned, next), In(<'rekey_ack', counter>) ]
+  let ack = <'rekey_ack', counter>
+  in
+    [ St_Server_Pending(sid, C, S, hash, request, response, pinned, next, ee), In(ack), !Pk(C, pkC) ]
   --[ Eq(verify(counter, receipt_signed('client', pinned), pkC), true),
+      ServerExchanged(C, ee),
       ServerInstalled(sid, C, pinned, next) ]->
-    [ ]
+    [ St_Server_Epoch(sid, C, S, next, h(<hash, request, response, ack>)),
+      !Epoch(sid, next) ]
 
-lemma executable: exists-trace
-  "Ex sid C S pinned next #i #j.
-     ClientInstalled(sid, S, pinned, next) @ i & ServerInstalled(sid, C, pinned, next) @ j
-     & not (Ex A #r. Compromised(A) @ r)"
+// The chain runs two links, with no compromise and no leak. The search of
+// the default heuristic follows the loop, and the consecutive one finds the
+// trace.
+lemma executable [heuristic=C]: exists-trace
+  "Ex sid C S p1 n1 p2 n2 #i #j #k #l.
+     ClientInstalled(sid, S, p1, n1) @ i & ServerInstalled(sid, C, p1, n1) @ j
+     & ClientInstalled(sid, S, p2, n2) @ k & ServerInstalled(sid, C, p2, n2) @ l
+     & not (p1 = p2)
+     & not (Ex A #r. Compromised(A) @ r)
+     & not (Ex s e #r. EpochRevealed(s, e) @ r)"
 
-// A holder of one epoch secret derives nothing of the next epoch, at the
-// client. The epoch secret leaks freely here.
+// The chain hash names one session and one epoch: two links that hold one
+// hash hold one epoch of one session. Each step of the induction is one
+// renewal, and its base is the root of a session.
+lemma links_agree [reuse, use_induction]:
+  "All s1 s2 hash e1 e2 #i #j.
+     ClientLink(s1, hash, e1) @ i & ServerLink(s2, hash, e2) @ j
+     ==> s1 = s2 & e1 = e2"
+
+// The secret of each rekey exchange stays secret at the client, whatever epoch
+// leaks.
+lemma exchange_secret_at_client [reuse]:
+  "All S ee #i #j.
+     ClientExchanged(S, ee) @ i & K(ee) @ j
+     ==> Ex #r. Compromised(S) @ r & #r < #i"
+
+// The same claim at the server.
+lemma exchange_secret_at_server [reuse]:
+  "All C ee #i #j.
+     ServerExchanged(C, ee) @ i & K(ee) @ j
+     ==> Ex #r. Compromised(C) @ r & #r < #i"
+
+// A holder of any other epoch secret of the chain derives nothing of the next
+// epoch, at the client.
 lemma next_epoch_secret_at_client:
   "All sid S pinned next #i #j.
      ClientInstalled(sid, S, pinned, next) @ i & K(next) @ j
-     ==> Ex #r. Compromised(S) @ r & #r < #i"
+     ==> (Ex #r. Compromised(S) @ r & #r < #i)
+       | (Ex s #r. EpochRevealed(s, next) @ r)"
 
 // The same claim at the server, which an accepted countersignature backs.
 lemma next_epoch_secret_at_server:
   "All sid C pinned next #i #j.
      ServerInstalled(sid, C, pinned, next) @ i & K(next) @ j
-     ==> Ex #r. Compromised(C) @ r & #r < #i"
+     ==> (Ex #r. Compromised(C) @ r & #r < #i)
+       | (Ex s #r. EpochRevealed(s, next) @ r)"
 
-// Both ephemerals are authenticated: each side agrees with the other on the
-// pin and on the next epoch.
+// Both ephemerals are authenticated, and the pin carries the chain: at each
+// link, each side agrees with the other on the session, the pin, and the next
+// epoch.
 lemma client_agrees_with_server:
   "All sid S pinned next #i.
      ClientInstalled(sid, S, pinned, next) @ i

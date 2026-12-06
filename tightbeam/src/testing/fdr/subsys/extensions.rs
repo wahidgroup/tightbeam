@@ -476,6 +476,7 @@ impl ConsumedTrace {
 mod tests {
 	use super::*;
 	use crate::testing::fdr::{Decision, FdrConfig};
+	use crate::testing::fixtures::{TestProcess, TestTrace};
 	use crate::urn::Urn;
 
 	#[cfg(feature = "instrument")]
@@ -495,7 +496,7 @@ mod tests {
 	/// The trace of a run that records each of `urns` and whose gate decided
 	/// `gate`.
 	fn decided(urns: &[Urn<'static>], gate: TransitStatus) -> ConsumedTrace {
-		let mut trace = ConsumedTrace::recording(urns);
+		let mut trace = TestTrace::recording(urns);
 		trace.gate_decision = Some(gate);
 		trace
 	}
@@ -528,7 +529,7 @@ mod tests {
 		let collector = TraceCollector::new();
 		record(&collector).expect("the run records each event");
 
-		let trace = ConsumedTrace::drained_from(&collector);
+		let trace = TestTrace::drained_from(&collector);
 		let process = trace.to_process_with_mode(TraceProcessMode::WithObservableInstrumentation);
 		chain_of(&process)
 	}
@@ -566,7 +567,7 @@ mod tests {
 	#[test]
 	fn a_trace_with_no_event_converts_to_a_process_free_of_deadlock() {
 		let process = ConsumedTrace::new().to_process();
-		let verdict = process.verdict_under(FdrConfig::default());
+		let verdict = TestProcess::verdict_under(&process, FdrConfig::default());
 		assert_eq!(verdict.deadlock_free, Decision::Holds);
 	}
 

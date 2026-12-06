@@ -14,14 +14,14 @@
 use core::num::NonZeroUsize;
 use core::str::from_utf8;
 use core::time::Duration;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::builder::frame::FrameBuilder;
 use crate::builder::TypeBuilder;
 use crate::clock::UnixMillis;
 use crate::colony::cluster::export::ExportScope;
-use crate::colony::cluster::gossip::{LocalClaimGuard, RumorConsumer};
+use crate::colony::cluster::gossip::{Intake, LocalClaimGuard, RumorConsumer, RumorReach};
 use crate::colony::cluster::peer::AdmittedPeerAd;
 use crate::colony::cluster::runtime::advertise::{Advertiser, SignedAdvertisement};
 use crate::colony::cluster::runtime::bounds::{ColonyConfig, ColonyDialProtocol, ColonyDigest, GatewayRuntimeCtx};
@@ -31,23 +31,24 @@ use crate::colony::cluster::runtime::verify::RequestAudit;
 use crate::colony::cluster::runtime::work::RouteChoice;
 use crate::colony::cluster::runtime::{LoopFault, VerifiedSignerId};
 use crate::colony::cluster::servlet_registry::SlateChange;
-use crate::colony::cluster::{
-	Admission, AdmittedGossip, FreshnessWindow, GossipDigest, PeerCaps, PeerHint, RouteKind, VerifiedRumor, WantList,
-};
 use crate::colony::cluster::{AdmittedDial, ClusterConfig, ClusterError, PeerAddress, ServletRegistry, SharedId};
+use crate::colony::cluster::{
+	AdmittedGossip, FreshnessWindow, GossipDigest, PeerCaps, PeerHint, RouteKind, RumorRefusal, VerifiedRumor, WantList,
+};
 use crate::colony::protocol::IssuedAt;
 use crate::colony::protocol::ReplyForm;
 use crate::colony::protocol::{
 	ClusterRequest, GossipReconciliation, GossipResponse, GossipRumor, GossipWant, PeerGossip,
 };
-use crate::constants::{MAX_ADVERTISED_TYPES, MAX_GOSSIP_LOG, MAX_GOSSIP_TTL, MAX_PEX_SAMPLE};
+use crate::colony::urn::ServletTypeKey;
+use crate::constants::{MAX_ADVERTISED_TYPES, MAX_GOSSIP_LOG, MAX_PEX_SAMPLE};
 use crate::decode;
 use crate::encode;
 use crate::instrumentation::events::{
-	CLUSTER_GOSSIP_ADMITTED, CLUSTER_GOSSIP_DELIVERED, CLUSTER_GOSSIP_DROP_SIGNAL, CLUSTER_GOSSIP_DUPLICATE,
-	CLUSTER_GOSSIP_FANOUT_UNREACHED, CLUSTER_GOSSIP_ORIGIN_REFUSED_BY_PEER, CLUSTER_GOSSIP_REFLOOD_FAILED,
-	CLUSTER_GOSSIP_RELAY_WEAKENED, CLUSTER_GOSSIP_REPAIR_PUSHED, CLUSTER_GOSSIP_WITNESS_REFUSED,
-	CLUSTER_PEER_DISCOVERED, CLUSTER_PEER_EVICTED, CLUSTER_PEER_EXPELLED,
+	CLUSTER_GOSSIP_ADMITTED, CLUSTER_GOSSIP_DELIVERED, CLUSTER_GOSSIP_DUPLICATE, CLUSTER_GOSSIP_FANOUT_UNREACHED,
+	CLUSTER_GOSSIP_ORIGIN_REFUSED_BY_PEER, CLUSTER_GOSSIP_REFLOOD_FAILED, CLUSTER_GOSSIP_RELAY_WEAKENED,
+	CLUSTER_GOSSIP_REPAIR_PUSHED, CLUSTER_GOSSIP_WITNESS_REFUSED, CLUSTER_PEER_DISCOVERED, CLUSTER_PEER_EVICTED,
+	CLUSTER_PEER_EXPELLED,
 };
 use crate::instrumentation::events::{
 	CLUSTER_PEER_AD_DROPPED, CLUSTER_PEER_AD_LEARNED, CLUSTER_PEER_AD_PUBLISH_FAILED, CLUSTER_PEER_AD_REFUSED_BY_PEER,
@@ -129,13 +130,10 @@ impl<P: ColonyDialProtocol> ColonyConfig<P> {
 
 		let minted_at = self.clock.unix();
 		let body = GossipRumor::peer_advertisement(ad_bytes);
-		let builder = FrameBuilder::from(Version::V2)
-			.with_id(b"peer-ad-rumor")
-			.with_order(minted_at.get())
-			.with_message(body)
-			.with_priority(MessagePriority::NetworkControl);
+		let builder = self.rumor_frame(b"peer-ad-rumor", minted_at.get(), RumorReach::Flood, body);
+		let builder = builder.with_priority(MessagePriority::NetworkControl);
 
-		let mut rumor = self.witnessed(builder).build().ok()?;
+		let mut rumor = builder.build().ok()?;
 		rumor.sign_with_provider(self.tls.identity()).await.ok()?;
 
 		let verified = self.tls.verify_own(rumor).ok()?;
@@ -147,19 +145,14 @@ impl<P: ColonyDialProtocol> ColonyConfig<P> {
 }
 
 impl<P: Protocol> ColonyConfig<P> {
-	/// Admits one verified rumor under the colony digest, `hop_ttl` hops from
-	/// its origin, against this gateway's seen window at `now`.
+	/// Admits one verified rumor under the colony digest, against this
+	/// gateway's seen window at `now`.
 	///
 	/// # Errors
 	///
-	/// - [`TransitStatus::PermissionDenied`] -- every refusal of [`AdmittedGossip::admit`].
-	pub(crate) fn admit_rumor(
-		&self,
-		rumor: &VerifiedRumor,
-		hop_ttl: u64,
-		now: UnixMillis,
-	) -> Result<AdmittedGossip, TransitStatus> {
-		AdmittedGossip::admit::<ColonyDigest<P>>(rumor, hop_ttl, self.gossip.seen_window(), now)
+	/// - [`RumorRefusal`] -- every refusal of [`AdmittedGossip::admit`].
+	pub(crate) fn admit_rumor(&self, rumor: &VerifiedRumor, now: UnixMillis) -> Result<AdmittedGossip, RumorRefusal> {
+		AdmittedGossip::admit::<ColonyDigest<P>>(rumor, self.gossip.seen_window(), now)
 	}
 
 	/// The entries of a peer's `want` list that read as rumor digests under
@@ -395,32 +388,12 @@ impl PeerLedgers {
 /// What this gateway knows about one target's reception of its gossip.
 #[derive(Default)]
 struct PeerLedger {
-	/// The digests the target acknowledged with an explicit `Ok`.
-	acked: HashSet<GossipDigest>,
 	/// The origins the target answered as outside its trust, each with the
 	/// time of that answer.
 	refused_origins: HashMap<Vec<u8>, UnixMillis>,
 }
 
 impl PeerLedger {
-	/// Records that the target acknowledged `digest`.
-	fn ack(&mut self, digest: GossipDigest) {
-		self.acked.insert(digest);
-	}
-
-	/// Decides whether the target drops rumors, and forgets the acknowledgement
-	/// of every digest in `wanted`. An acknowledged digest wanted again while
-	/// retained is a drop.
-	fn drop_signal(&mut self, wanted: impl AsRef<[GossipDigest]>) -> bool {
-		let wanted = wanted.as_ref();
-		let dropped = wanted.iter().any(|digest| self.acked.contains(digest));
-		for digest in wanted {
-			self.acked.remove(digest);
-		}
-
-		dropped
-	}
-
 	/// Records that the target answered `origin` as outside its trust.
 	fn refuse_origin(&mut self, origin: impl Into<Vec<u8>>, now: UnixMillis) {
 		self.refused_origins.insert(origin.into(), now);
@@ -619,10 +592,10 @@ impl<P: ColonyDialProtocol> AdvertiseBeat<P> {
 }
 
 impl<P: ColonyDialProtocol> FloodBeat<P> {
-	/// Refloods a live rumor, with a decremented TTL, to the anchors and the
-	/// verified tried peers. Each dial proves in [`PeerPlane::connect_member`]
-	/// that the answer is a flood member before the rumor leaves, so a
-	/// configured peer outside the flood gets none (CWE-668).
+	/// Refloods a live rumor to the anchors and the verified tried peers. Each
+	/// dial proves in [`PeerPlane::connect_member`] that the answer is a flood
+	/// member before the rumor leaves, so a configured peer outside the flood
+	/// gets none (CWE-668).
 	///
 	/// # Re-encoding
 	///
@@ -631,7 +604,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 	/// signature and the witness digest survive the hop. A splice of the
 	/// received bytes would need an opaque passthrough field in the codec and
 	/// buy no correctness.
-	async fn reflood(&self, rumor: Frame, ttl: u64) -> Result<(), LoopFault> {
+	async fn reflood(&self, rumor: Frame) -> Result<(), LoopFault> {
 		let targets = self.config.peer.table.target_set()?;
 		if targets.is_empty() {
 			return Ok(());
@@ -646,8 +619,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 		let builder = FrameBuilder::from(Version::V2)
 			.with_id(b"gossip-reflood")
 			.with_message(request)
-			.with_priority(MessagePriority::NetworkControl)
-			.with_lifetime(ttl);
+			.with_priority(MessagePriority::NetworkControl);
 		let mut signed_frame = match self.config.witnessed(builder).build() {
 			Ok(signed_frame) => signed_frame,
 			Err(_unbuilt) => {
@@ -754,24 +726,22 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 			return Ok(false);
 		};
 
-		// The creation instant is the rumor's stated time and the prune clock.
+		// The creation instant is the rumor's stated time. The prune reads the
+		// clock after the signature, so a slow signer reads as no clock step.
 		let journal = &self.config.gossip.journal;
-		let witnessed = journal.witness(&minted.signer_id, minted.digest, minted.minted_at, minted.minted_at);
+		let now = self.config.clock.unix();
+		let witnessed = journal.witness(&minted.signer_id, minted.digest, minted.minted_at, now);
 		if witnessed.is_err() {
 			self.trace.emit_marker(CLUSTER_GOSSIP_WITNESS_REFUSED)?;
 		}
 
-		// The stamped lifetime is the budget left after this first hop, as the
-		// pipeline stamps when it refloods a published rumor.
-		let hop_ttl = u64::from(self.config.gossip.ttl.min(MAX_GOSSIP_TTL));
-		self.reflood(minted.rumor, hop_ttl.saturating_sub(1)).await?;
+		self.reflood(minted.rumor).await?;
 
 		Ok(true)
 	}
 
-	/// Runs one anti-entropy reconcile round with a peer, and scores the
-	/// grey-hole drops it finds. The beat loops score a [`Round::Failed`]
-	/// toward the peer's eviction or probe discard.
+	/// Runs one anti-entropy reconcile round with a peer. The beat loops score
+	/// a [`Round::Failed`] toward the peer's eviction or probe discard.
 	///
 	/// # Round order
 	///
@@ -779,7 +749,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 	/// 2. Complete the handshake and prove flood membership.
 	/// 3. Emit a signed reconcile request and decode the reply.
 	/// 4. Reject an oversized want-list or PEX sample.
-	/// 5. Promote the peer, learn PEX hints, and score grey-hole drops.
+	/// 5. Promote the peer, and learn PEX hints.
 	/// 6. Repair the rumors the peer lacks from the journal.
 	///
 	/// # Fault attribution
@@ -905,8 +875,8 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 		Ok(())
 	}
 
-	/// Applies one answered round's bookkeeping: promotion, PEX hints,
-	/// grey-hole scores, and journal repair.
+	/// Applies one answered round's bookkeeping: promotion, PEX hints, and
+	/// journal repair.
 	///
 	/// A local fault in any step, a repair emit included, skips the rest, and
 	/// the peer stays scored on its answer. A trace fault ends the beat.
@@ -943,23 +913,6 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 			.learn_hints(&self.trace, HintSource::Pex(peer.address()), hints, now)?;
 
 		let wanted = self.config.read_want(&want);
-
-		// Grey-hole containment: one weaken per round scores a target whose
-		// ledger shows drops of rumors it acknowledged.
-		let dropping = self.ledgers.with(peer, |ledger| ledger.drop_signal(wanted.digests()));
-		if dropping {
-			let weakened = self.servlet_registry.weaken_peer_by_dial(peer.address())?;
-			self.trace.emit_marker(CLUSTER_GOSSIP_DROP_SIGNAL)?;
-
-			if let Some(abandoned) = weakened.abandoned() {
-				let cause = "drop-signal";
-				let address = peer.address().route_bytes();
-				let payload = Some(address.as_ref());
-				let trace = &self.trace;
-				trace.emit_event_with_value_and_evidence(CLUSTER_PEER_ROUTE_ABANDONED, cause, abandoned, payload)?;
-			}
-		}
-
 		self.push_repairs(client, wanted.digests(), peer).await
 	}
 
@@ -1026,9 +979,9 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 
 	/// Resends the journaled rumors that this peer wants.
 	///
-	/// - Each push carries an outer lifetime of 0, so a repair never refloods.
+	/// - Each push carries the rumor at the reach that its origin signed, so
+	///   the peer refloods a rumor that floods.
 	/// - Only a rumor inside the seen window is admissible.
-	/// - Only an explicit `Ok` reply arms the grey-hole ledger.
 	/// - A peer lacks for good each rumor of an origin outside its trust. Its
 	///   first refusal settles the origin, so the push goes once a window.
 	/// - Each push whose reply decodes records [`CLUSTER_GOSSIP_REPAIR_PUSHED`] with the reply's status.
@@ -1047,13 +1000,12 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 		let now = self.config.clock.unix();
 		let seen = self.config.gossip.seen_window();
 		let missing = self.config.gossip.journal.fetch(wanted, now)?;
-		let admissible = missing.into_iter().filter(|(_, rumor)| seen.admits(rumor.issued_at(), now));
+		let admissible = missing.into_iter().filter(|rumor| seen.admits(rumor.issued_at(), now));
 
 		// The address renders at the first reply that decodes, so a round that
 		// pushes nothing renders nothing.
 		let mut address: Option<SharedId> = None;
-
-		for (pushed_digest, rumor) in admissible {
+		for rumor in admissible {
 			let origin = rumor.signer_id();
 			if !self.offers(peer, origin.as_deref(), now) {
 				continue;
@@ -1065,8 +1017,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 			let builder = FrameBuilder::from(Version::V2)
 				.with_id(b"gossip-repair")
 				.with_message(push)
-				.with_priority(MessagePriority::NetworkControl)
-				.with_lifetime(0);
+				.with_priority(MessagePriority::NetworkControl);
 
 			let mut signed = self.config.witnessed(builder).build().map_err(ClusterError::from)?;
 			let signing = signed.sign_with_provider(self.config.tls.identity()).await;
@@ -1086,11 +1037,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 			self.trace
 				.emit_event_with_value_and_evidence(CLUSTER_GOSSIP_REPAIR_PUSHED, label, status, payload)?;
 
-			let acknowledged = gossip_reply.status == TransitStatus::Ok;
 			let refused_origin = origin.filter(|_| gossip_reply.refuses_origin());
-			if acknowledged {
-				self.ledgers.with(peer, |ledger| ledger.ack(pushed_digest));
-			}
 			if let Some(origin) = refused_origin {
 				self.settle_refused_origin(peer, origin, now)?;
 			}
@@ -1116,7 +1063,7 @@ pub(crate) struct GossipPipelineCtx<P: Protocol> {
 	/// The gateway's task group, which owns the reflood this pipeline starts,
 	/// so a stop of the gateway also stops a reflood in flight.
 	pub(crate) tasks: TaskGroup,
-	/// What each gossip target acknowledged and refused, shared with the beat.
+	/// The origins that each gossip target refused, shared with the beat.
 	pub(crate) ledgers: Arc<PeerLedgers>,
 }
 
@@ -1137,7 +1084,7 @@ impl<P: Protocol> From<GatewayRuntimeCtx<P>> for GossipPipelineCtx<P> {
 
 /// The consumers of one rumor on a gateway's gossip pipeline: the local
 /// ingress, and the routing state an advertisement applies to.
-struct RumorIntake<'a, P: Protocol> {
+struct PipelineConsumer<'a, P: Protocol> {
 	/// The pipeline that delivers and applies the rumor.
 	pipeline: &'a GossipPipelineCtx<P>,
 	/// The verified relay that carried the rumor, when a peer relayed it.
@@ -1147,9 +1094,13 @@ struct RumorIntake<'a, P: Protocol> {
 	rumor_signer: Option<VerifiedSignerId>,
 }
 
-impl<P: ColonyDialProtocol> RumorConsumer for RumorIntake<'_, P> {
+impl<P: ColonyDialProtocol> RumorConsumer for PipelineConsumer<'_, P> {
 	async fn deliver(self, rumor: Frame, digest: GossipDigest) -> Result<(), LoopFault> {
 		self.pipeline.deliver_local(rumor, digest).await
+	}
+
+	async fn redeliver(self, rumor: Frame, digest: GossipDigest) -> Result<(), LoopFault> {
+		self.pipeline.redeliver_local(rumor, digest).await
 	}
 
 	fn apply_advertisement(self, payload: &[u8]) -> Result<(), LoopFault> {
@@ -1166,7 +1117,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 	///   names the publishing gateway, so a servlet that serves many parties
 	///   can tell them apart and verify each one.
 	/// - A guard holds the claim from before the round trip, so admission and
-	///   the reconcile beat never deliver one rumor twice (CWE-362).
+	///   the delivery retry never deliver one rumor twice (CWE-362).
 	/// - A delivery this task never finishes returns the rumor to the retry set.
 	async fn deliver_local(&self, rumor: Frame, digest_value: GossipDigest) -> Result<(), LoopFault> {
 		let journal = &self.config.gossip.journal;
@@ -1177,12 +1128,38 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			return Ok(());
 		};
 
-		// Each early exit below drops the guard, which returns the rumor to the
-		// retry set.
-		let Some(claim) = LocalClaimGuard::take(journal.as_ref(), &digest_value, self.config.clock.unix())? else {
+		let claim = LocalClaimGuard::take(journal.as_ref(), &digest_value, self.config.clock.unix())?;
+		self.deliver_claimed(type_key, rumor, claim).await
+	}
+
+	/// Delivers one pending rumor of the journal again, under a claim that
+	/// takes only a rumor that the journal retains, by the rule of
+	/// [`LocalClaimGuard::retake`].
+	async fn redeliver_local(&self, rumor: Frame, digest_value: GossipDigest) -> Result<(), LoopFault> {
+		let journal = &self.config.gossip.journal;
+		let Some(type_key) = self.config.gossip_ingress() else {
 			return Ok(());
 		};
 
+		let claim = LocalClaimGuard::retake(journal.as_ref(), &digest_value, self.config.clock.unix())?;
+		self.deliver_claimed(type_key, rumor, claim).await
+	}
+
+	/// Delivers `rumor` to an ingress servlet of `type_key` under `claim`, and
+	/// acks it on an answer. With no claim, another task holds the delivery,
+	/// or nothing is left to deliver.
+	async fn deliver_claimed(
+		&self,
+		type_key: &ServletTypeKey,
+		rumor: Frame,
+		claim: Option<LocalClaimGuard<'_>>,
+	) -> Result<(), LoopFault> {
+		let Some(claim) = claim else {
+			return Ok(());
+		};
+
+		// Each early exit below drops the guard, which returns the rumor to the
+		// retry set.
 		let entries = self.servlet_registry.local_entries_for_type(type_key)?;
 		// An out-of-range balancer answer skips the delivery, and the gossip
 		// task runs on (see `ClusterConfig::pick_instance`).
@@ -1212,25 +1189,33 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 				continue;
 			};
 
-			let intake = RumorIntake { pipeline: self, relay_id: None, rumor_signer: None };
-			body.kind.retry(intake, rumor, digest).await?;
+			let consumer = PipelineConsumer { pipeline: self, relay_id: None, rumor_signer: None };
+			body.kind.retry(consumer, rumor, digest).await?;
 		}
 
 		Ok(())
 	}
 
+	/// Drops a copy of a rumor that the journal holds, and answers `Ok`,
+	/// because a relay echo is normal flood traffic.
+	fn drop_duplicate(&self, frame: &Frame) -> Result<Option<Frame>, TightBeamError> {
+		self.trace.emit_marker(CLUSTER_GOSSIP_DUPLICATE)?;
+		ReplyForm::Plain.reply(frame.metadata().id(), GossipResponse { status: TransitStatus::Ok })
+	}
+
 	/// Admits, rate-limits, journals, delivers locally, and optionally
-	/// refloods one rumor.
+	/// refloods one rumor at the reach that its origin signed.
 	///
 	/// # Pipeline order
 	///
-	/// 1. Admit against the hop TTL and the seen window, and charge the verified origin signer's budget.
-	/// 2. Drop known duplicates before rate admission.
+	/// 1. Admit against the seen window, and charge the verified origin signer's budget.
+	/// 2. Drop a digest that the journal holds before rate admission, by [`AdmittedGossip::probe`].
 	/// 3. Rate-limit before the journal and the reflood.
 	/// 4. Witness advertisement rumors, and retain application rumors for repair.
-	/// 5. Deliver application rumors locally, or apply advertisement rumors to routing.
-	/// 6. Record the admission as [`CLUSTER_GOSSIP_ADMITTED`], once the flood targets read.
-	/// 7. Reflood on a separate task when hop TTL and targets remain.
+	/// 5. Decide the intake of the journal's answer through [`AdmittedGossip::intake`].
+	/// 6. Deliver application rumors locally, or apply advertisement rumors to routing.
+	/// 7. Record the admission as [`CLUSTER_GOSSIP_ADMITTED`].
+	/// 8. Reflood on a separate task when the intake names a flood. The reflood reads the targets.
 	///
 	/// # Errors
 	///
@@ -1242,7 +1227,6 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 		origin: GossipOrigin,
 		frame: Frame,
 		rumor: VerifiedRumor,
-		hop_ttl: u64,
 		sender: VerifiedSignerId,
 		rumor_signer: Option<VerifiedSignerId>,
 	) -> Result<Option<Frame>, TightBeamError> {
@@ -1252,13 +1236,14 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 		let relay_id = origin.relay(&sender);
 
 		let now = self.config.clock.unix();
-		let admitted = self.config.admit_rumor(&rumor, hop_ttl, now);
+		let admitted = self.config.admit_rumor(&rumor, now);
 		let rumor = rumor.into_frame();
 		let admitted = match admitted {
 			Ok(admitted) => admitted,
-			Err(status) => {
-				let scored = self.weaken_invalid_relay(origin, relay_id);
-				return refusal.gossip_scored(scored, status);
+			Err(refused) => {
+				let blamed = relay_id.filter(|_| refused.blames_the_relay());
+				let scored = self.weaken_invalid_relay(blamed);
+				return refusal.gossip_scored(scored, refused.into());
 			}
 		};
 
@@ -1273,17 +1258,19 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			return refusal.gossip(TransitStatus::PermissionDenied);
 		};
 
-		// A duplicate drops before rate admission, so only unseen rumors spend.
-		let now = self.config.clock.unix();
-		match self.config.gossip.journal.seen(admitted.digest(), now) {
-			Ok(true) => {
-				self.trace.emit_marker(CLUSTER_GOSSIP_DUPLICATE)?;
-				return ReplyForm::Plain.reply(frame.metadata().id(), GossipResponse { status: TransitStatus::Ok });
-			}
-			Ok(false) => {}
+		// A held digest drops before rate admission, so only unseen rumors
+		// spend. The probe reads the clock of the admission, so the journal
+		// judges the instant that admission judged (CWE-367).
+		let held = match self.config.gossip.journal.seen(admitted.digest(), now) {
+			Ok(held) => held,
 			Err(error) => {
 				return refusal.gossip_error(&error);
 			}
+		};
+
+		let probed = admitted.probe(held);
+		if matches!(probed, Intake::Drop) {
+			return self.drop_duplicate(&frame);
 		}
 
 		// The rate limit runs before the journal and the reflood (CWE-770). A
@@ -1300,38 +1287,13 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 
 		let digest = *admitted.digest();
 		let journal = self.config.gossip.journal.as_ref();
-		let journaled = admitted.kind().journal(journal, &signer_id, digest, &rumor, now);
-		match journaled {
-			Ok(Admission::Duplicate) => {
-				self.trace.emit_marker(CLUSTER_GOSSIP_DUPLICATE)?;
-				return ReplyForm::Plain.reply(frame.metadata().id(), GossipResponse { status: TransitStatus::Ok });
-			}
-			Ok(Admission::New) => {}
-			Err(error) => {
-				return refusal.gossip_error(&error);
-			}
-		}
-
-		// The kind decides local consumption. Only a relayed rumor names a
-		// relay hop to fall back on, and the origin already holds its slate.
-		let intake = RumorIntake { pipeline: &self, relay_id: relay_id.cloned(), rumor_signer };
-		let applied = admitted.kind().consume(intake, &rumor, digest, admitted.payload()).await;
-		if let Err(fault) = applied {
-			return refusal.gossip_fault(fault);
-		}
-
-		let has_targets = match self.config.peer.table.has_targets() {
-			Ok(has_targets) => has_targets,
+		let journaled = admitted.journal(journal, &signer_id, &rumor, now);
+		let journaled = match journaled {
+			Ok(journaled) => journaled,
 			Err(error) => {
 				return refusal.gossip_error(&error);
 			}
 		};
-
-		// Every check passed, and the payload names the budget's signer.
-		let kind = admitted.kind().label();
-		let signer = Some(signer_id.as_slice());
-		self.trace
-			.emit_event_with_value_and_evidence(CLUSTER_GOSSIP_ADMITTED, kind, hop_ttl, signer)?;
 
 		let flood = FloodBeat::new(
 			self.config.clone(),
@@ -1340,21 +1302,40 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			Arc::clone(&self.trace),
 			Arc::clone(&self.ledgers),
 		);
-		let GossipPipelineCtx { tasks, .. } = self;
+
+		let decided = admitted.intake(journaled, flood);
+		let reflood = match decided {
+			Intake::Drop => {
+				return self.drop_duplicate(&frame);
+			}
+			Intake::Consume { reflood } => reflood,
+		};
+
+		// The kind decides local consumption. Only a relayed rumor names a
+		// relay hop to fall back on, and the origin already holds its slate.
+		let consumer = PipelineConsumer { pipeline: &self, relay_id: relay_id.cloned(), rumor_signer };
+		let applied = admitted.kind().consume(consumer, &rumor, digest, admitted.payload()).await;
+		if let Err(fault) = applied {
+			return refusal.gossip_fault(fault);
+		}
+
+		// Every check passed, and the payload names the budget's signer.
+		let kind = admitted.kind().label();
+		let lifetime = admitted.reach().lifetime();
+		let signer = Some(signer_id.as_slice());
+		let trace = &self.trace;
+		trace.emit_event_with_value_and_evidence(CLUSTER_GOSSIP_ADMITTED, kind, lifetime, signer)?;
 
 		// The reflood runs on its own task, so the Ok reply returns at this
 		// gateway's pace, and the reply needs only the outer frame id.
-		match (flood, hop_ttl.checked_sub(1)) {
-			(Some(flood), Some(next_ttl)) if has_targets => {
-				tasks.spawn(async move {
-					// With no caller, the task records a poisoned table
-					// here. The reflood traces its unreached hops.
-					if let Err(fault) = flood.reflood(rumor, next_ttl).await {
-						fault.record(&flood.trace);
-					}
-				});
-			}
-			_ => {}
+		if let Some(flood) = reflood {
+			self.tasks.spawn(async move {
+				// With no caller, the task records a poisoned table here. The
+				// reflood traces its unreached hops.
+				if let Err(fault) = flood.reflood(rumor).await {
+					fault.record(&flood.trace);
+				}
+			});
 		}
 
 		ReplyForm::Plain.reply(frame.metadata().id(), GossipResponse { status: TransitStatus::Ok })
@@ -1512,8 +1493,8 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 // A relay score reads only the registry and the trace, so this impl bounds
 // `P` by `Protocol` alone.
 impl<P: Protocol> GossipPipelineCtx<P> {
-	/// Scores a relay peer that sent invalid input. An origin publish has no
-	/// relay to score.
+	/// Scores the relay peer `relay_id` that sent invalid input. [`None`]
+	/// names no relay to score, as for an origin publish.
 	///
 	/// A weakened route records [`CLUSTER_GOSSIP_RELAY_WEAKENED`], and a route
 	/// the score drives to its abandonment limit records
@@ -1523,14 +1504,7 @@ impl<P: Protocol> GossipPipelineCtx<P> {
 	///
 	/// - [`LoopFault::Registry`] -- the route lock is poisoned.
 	/// - [`LoopFault::Runtime`] -- the trace refused the event.
-	pub(crate) fn weaken_invalid_relay(
-		&self,
-		origin: GossipOrigin,
-		relay_id: Option<&VerifiedSignerId>,
-	) -> Result<(), LoopFault> {
-		if matches!(origin, GossipOrigin::Origin) {
-			return Ok(());
-		}
+	pub(crate) fn weaken_invalid_relay(&self, relay_id: Option<&VerifiedSignerId>) -> Result<(), LoopFault> {
 		let Some(peer_id) = relay_id else {
 			return Ok(());
 		};
@@ -1639,14 +1613,50 @@ impl AdPublishState {
 }
 
 impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
+	/// Spawns the loop that retries the local delivery of each pending rumor,
+	/// once each heartbeat interval.
+	///
+	/// - A gateway with no gossip ingress delivers no rumor locally, so its loop ends at once.
+	/// - A fault that clears ends one round on the record of
+	///   [`CLUSTER_LOOP_POISONED`], and the next round retries.
+	/// - A poisoned journal or registry lock never clears, so it ends the loop on that record.
+	///
+	/// [`CLUSTER_LOOP_POISONED`]: crate::instrumentation::events::CLUSTER_LOOP_POISONED
+	pub(crate) fn spawn_delivery_retry(self) -> rt::JoinHandle {
+		let interval = self.config.heartbeat.interval;
+		let (config, trace) = (self.config.clone(), Arc::clone(&self.trace));
+		let delivery = GossipPipelineCtx::from(self);
+
+		rt::spawn(async move {
+			let retried: Result<(), LoopFault> = async {
+				if config.gossip_ingress().is_none() {
+					return Ok(());
+				}
+
+				loop {
+					config.clock.sleep(interval).await;
+					if let Err(fault) = delivery.retry_pending_local().await {
+						fault.outlast(&trace)?;
+					}
+				}
+			}
+			.await;
+
+			// A trace fault ends the loop silently, which is the effect a
+			// `testing-fault` injection observes. A poisoned lock ends it on
+			// the record.
+			if let Err(fault) = retried {
+				fault.record(&trace);
+			}
+		})
+	}
+
 	/// Spawns the beat that re-announces local types to peers.
 	///
-	/// Each beat retries pending local delivery, publishes due advertisement
-	/// rumors, dials beat targets with one shared signed frame, and runs
-	/// reconcile rounds for flood members and feeler probes.
+	/// Each beat publishes due advertisement rumors, dials beat targets with
+	/// one shared signed frame, and runs reconcile rounds for flood members
+	/// and feeler probes.
 	pub(crate) fn spawn_advertise(self, gateway_addr: Arc<[u8]>) -> rt::JoinHandle {
-		// Repair delivery runs the gossip pipeline, so it reuses its context.
-		let delivery = GossipPipelineCtx::from(self.clone());
 		let peer_plane = self.peer_plane.clone();
 		let beat = AdvertiseBeat {
 			config: self.config.clone(),
@@ -1679,13 +1689,12 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 				let ad_publish = Arc::new(AdPublishState::new(config.rumor_refresh()));
 				loop {
 					config.clock.sleep(interval).await;
-					delivery.retry_pending_local().await?;
 
 					// Probes are unverified candidates awaiting a feeler dial.
 					let targets = config.peer.table.target_set()?;
 					let probes = config.peer.table.probe_sample(config.clock.unix())?;
 
-					// The ledgers feed grey-hole detection and hold refusals.
+					// The ledgers hold the refusals of the live targets.
 					if let Some(flood) = flood.as_ref() {
 						flood.prune_ledgers(&targets, &probes);
 					}
@@ -1769,19 +1778,21 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 
 #[cfg(test)]
 mod tests {
-	use core::num::{NonZeroU32, NonZeroUsize};
+	use core::num::NonZeroUsize;
+	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	use super::*;
 	use crate::clock::{Clock, ManualClock};
+	use crate::colony::cluster::runtime::bounds::fixtures::Audited;
+	use crate::colony::cluster::{Admission, GossipJournal, LocalClaim, MemoryGossipJournal};
 	use crate::colony::cluster::{Cluster, ClusterGateway, ClusterTlsConfig, PeerConfig};
 	use crate::colony::cluster::{ServletEntry, DEFAULT_ABANDONMENT_LIMIT};
 	use crate::colony::urn::ColonyNamespace;
-	use crate::constants::MAX_PEER_TRIED_FAILURES;
-	use crate::crypto::hash::Sha3_256;
+	use crate::constants::{GOSSIP_FLOOD_LIFETIME, MAX_PEER_TRIED_FAILURES};
 	use crate::crypto::sign::ecdsa::Secp256k1SigningKey;
 	use crate::crypto::x509::store::CertificateTrust;
 	use crate::crypto::x509::Certificate;
-	use crate::instrumentation::events::CLUSTER_RECONCILE_ANSWERED;
+	use crate::instrumentation::events::{CLUSTER_LOOP_POISONED, CLUSTER_RECONCILE_ANSWERED};
 	use crate::oids::HASH_SHA3_256;
 	use crate::testing::fixtures::{TestClock, TestStore};
 	use crate::testing::{unhex, SetupEnv, TestCertificate, TestKey, TestResult, TestRumor};
@@ -1822,25 +1833,6 @@ mod tests {
 		assert_eq!(held, vec![b"origin-b".as_slice()]);
 	}
 
-	/// A SHA3-256 rumor digest of 32 octets of `fill`.
-	fn digest_of(fill: u8) -> GossipDigest {
-		GossipDigest::read::<Sha3_256>([fill; 32]).expect("32 octets read as a SHA3-256 digest")
-	}
-
-	/// A peer that wants again a digest it acknowledged signals one drop.
-	#[test]
-	fn ledger_reads_an_acknowledged_digest_wanted_again_as_a_drop() {
-		let mut ledger = PeerLedger::default();
-		ledger.ack(digest_of(1));
-
-		let signals = [
-			ledger.drop_signal([digest_of(2)]),
-			ledger.drop_signal([digest_of(1)]),
-			ledger.drop_signal([digest_of(1)]),
-		];
-		assert_eq!(signals, [false, true, false]);
-	}
-
 	/// A prune keeps the ledgers of the live targets alone.
 	#[test]
 	fn ledgers_keep_the_live_targets_alone() {
@@ -1862,7 +1854,7 @@ mod tests {
 	/// The SHA3-256 digest of the to-be-signed encoding and then the signature
 	/// of the fixed test rumor, `TestRumor::application(1_000, [1, 2, 3])`,
 	/// computed with Python's `hashlib.sha3_256`.
-	const HOUSE_RUMOR_DIGEST: &str = "6d94eba786b7f0f7dc8edf6f96289336b4d2fe4ffeddec6052ee8ccafbf70e20";
+	const HOUSE_RUMOR_DIGEST: &str = "9ef94e4d0439b067e53f064709c618ed88d11ea60468f51f4ef01167204d440f";
 
 	/// The configuration of a house gateway on the default fixture config,
 	/// whose colony digest is SHA3-256.
@@ -1882,8 +1874,7 @@ mod tests {
 	#[test]
 	fn a_house_gateway_digests_a_rumor_under_sha3_256() {
 		let rumor = TestRumor::verified(TestRumor::fixed());
-
-		let admitted = house_config().admit_rumor(&rumor, 0, UnixMillis::new(1_000));
+		let admitted = house_config().admit_rumor(&rumor, UnixMillis::new(1_000));
 
 		let digest = admitted.map(|admitted| admitted.digest().as_bytes().to_vec());
 		assert_eq!(digest, Ok(unhex(HOUSE_RUMOR_DIGEST)));
@@ -2220,16 +2211,22 @@ mod tests {
 		minted.expect("the test identity mints a rumor")
 	}
 
+	/// The advertisement of the slate `ping` at a fixed gateway socket, which
+	/// `config` signs.
+	async fn ping_advertisement(config: &ColonyConfig<TokioListener>) -> Result<SignedAdvertisement, ClusterError> {
+		config.mint_ad_frame(b"127.0.0.1:9000", ad_slate(&["ping"])).await
+	}
+
 	/// A beat witnesses its slate rumor under the digest its echo admits under,
 	/// so the journal refuses the echo that a peer floods back as a duplicate.
 	#[tokio::test]
 	async fn a_slate_rumor_carries_the_digest_its_echo_admits_under() -> TestResult {
 		let config = house_config();
-		let advertisement = config.mint_ad_frame(b"127.0.0.1:9000", ad_slate(&["ping"])).await?;
+		let advertisement = ping_advertisement(&config).await?;
 		let minted = minted_rumor(&config, &advertisement).await;
 
 		let echo = config.tls.verify_own(minted.rumor)?;
-		let admitted = config.admit_rumor(&echo, 0, minted.minted_at);
+		let admitted = config.admit_rumor(&echo, minted.minted_at);
 		assert_eq!(admitted.map(|admitted| *admitted.digest()), Ok(minted.digest));
 		Ok(())
 	}
@@ -2242,7 +2239,7 @@ mod tests {
 	async fn a_slate_rumor_wraps_the_frame_its_beat_dials_out() -> TestResult {
 		let clock = TestClock::manual();
 		let config = house_on(&clock);
-		let advertisement = config.mint_ad_frame(b"127.0.0.1:9000", ad_slate(&["ping"])).await?;
+		let advertisement = ping_advertisement(&config).await?;
 
 		clock.advance(Duration::from_millis(1));
 
@@ -2299,20 +2296,23 @@ mod tests {
 		}
 	}
 
-	/// Records, in `beat`'s journal, one application rumor that `beat`'s own
-	/// identity signs at its clock reading, and returns its digest.
+	/// Records, in `beat`'s journal, one application rumor that floods, which
+	/// `beat`'s own identity signs at its clock reading, and returns its
+	/// digest.
 	fn journal_a_rumor(beat: &FloodBeat<TokioListener>) -> GossipDigest {
 		let config = &beat.config;
 		let now = config.clock.unix();
-		let rumor = config.self_signed(b"repaired", GossipRumor::application(vec![1, 2, 3]));
+		let rumor = config.own_rumor(b"repaired", GossipRumor::application(vec![1, 2, 3]), RumorReach::Flood);
 
 		let verified = config.tls.verify_own(rumor).expect("the member verifies its own rumor");
-		let admitted = config.admit_rumor(&verified, 0, now).expect("the member admits its own rumor");
+		let admitted = config.admit_rumor(&verified, now);
+		let admitted = admitted.expect("the member admits its own rumor");
 		let rumor = verified.into_frame();
 		let signer = rumor.signer_id().expect("a signed rumor names its signer");
-
 		let digest = *admitted.digest();
-		let recorded = config.gossip.journal.record(&signer, digest, &rumor, rumor.issued_at(), now);
+		let journal = config.gossip.journal.as_ref();
+
+		let recorded = admitted.journal(journal, &signer, &rumor, now);
 		recorded.expect("the member's journal records its own rumor");
 		digest
 	}
@@ -2324,7 +2324,7 @@ mod tests {
 			assertions: [
 				(CLUSTER_RECONCILE_ANSWERED, exactly!(1), equals!(1u64)),
 				(CLUSTER_GOSSIP_REPAIR_PUSHED, exactly!(1), equals!(TransitStatus::Ok)),
-				(CLUSTER_GOSSIP_ADMITTED, exactly!(1), equals!(0u64)),
+				(CLUSTER_GOSSIP_ADMITTED, exactly!(1), equals!(u64::from(GOSSIP_FLOOD_LIFETIME))),
 				(CLUSTER_PEER_DISCOVERED, exactly!(1)),
 				(CLUSTER_RECONCILE_FAILED, absent!())
 			]
@@ -2333,7 +2333,8 @@ mod tests {
 
 	// A member answers a round that holds one rumor it lacks. The member
 	// records the answer and its want, the requester promotes the member and
-	// pushes the rumor, and the member admits the push with no hop left.
+	// pushes the rumor, and the member admits the push at the reach that its
+	// origin signed, which floods.
 	tb_scenario! {
 		name: an_answered_round_records_the_answer_the_push_and_the_admission,
 		spec: AnsweredRoundSpec,
@@ -2343,7 +2344,6 @@ mod tests {
 				journal_a_rumor(&rotation.beat);
 
 				let round = rotation.enrolled_round().await;
-
 				assert!(matches!(round, Ok(Round::Settled)));
 				Ok(())
 			}
@@ -2408,11 +2408,11 @@ mod tests {
 	}
 
 	/// The advertisement of `gw` at the fixture socket `dial`, at `order`,
-	/// whose slate names `types`, each route abandoned after `limit` failures.
-	fn advertisement(dial: &str, types: &[&[u8]], order: u64, limit: NonZeroU32) -> AdmittedPeerAd {
+	/// whose slate names `types`, each route abandoned at the default limit.
+	fn advertisement(dial: &str, types: &[&[u8]], order: u64) -> AdmittedPeerAd {
 		let route = |servlet_type: &&[u8]| {
 			let route = ServletEntry::peer_fixture(servlet_type, b"gw", dial);
-			route.with_abandonment_limit(limit)
+			route.with_abandonment_limit(DEFAULT_ABANDONMENT_LIMIT)
 		};
 
 		AdmittedPeerAd::fixture(b"gw", dial, types.iter().map(route), order)
@@ -2424,7 +2424,7 @@ mod tests {
 	fn record_slates(trace: &TraceCollector, slates: &[(&[&[u8]], u64)]) {
 		let registry = ServletRegistry::fixture();
 		for &(types, order) in slates {
-			let slate = advertisement("127.0.0.1:9000", types, order, DEFAULT_ABANDONMENT_LIMIT);
+			let slate = advertisement("127.0.0.1:9000", types, order);
 			let change = registry.reconcile_peer_slate(slate, PeerCaps::default());
 			let recorded = change.expect("the registry installs the slate").record_direct(trace, b"gw");
 			recorded.expect("the trace takes the record");
@@ -2525,45 +2525,10 @@ mod tests {
 				let peer = AdmittedDial::fixture(closed.to_string());
 				beat.config.peer.table.promote(peer, None, UnixMillis::new(1_000))?;
 
-				let slate = advertisement(&closed.to_string(), &[b"ping"], 1, DEFAULT_ABANDONMENT_LIMIT);
+				let slate = advertisement(&closed.to_string(), &[b"ping"], 1);
 				beat.servlet_registry.reconcile_peer_slate(slate, PeerCaps::default())?;
 
 				fail_rounds(&beat, closed, MAX_PEER_TRIED_FAILURES).await;
-				Ok(())
-			}
-		}
-	}
-
-	tb_assert_spec! {
-		pub DroppingTargetSpec,
-		V(1,0,0): {
-			mode: Accept,
-			assertions: [
-				(CLUSTER_GOSSIP_DROP_SIGNAL, exactly!(1)),
-				(CLUSTER_PEER_ROUTE_ABANDONED, exactly!(1), equals!(1u64))
-			]
-		}
-	}
-
-	// A target that wants again a rumor it acknowledged drops rumors, so the
-	// round weakens the route that dials it, here to its abandonment limit.
-	tb_scenario! {
-		name: a_dropping_target_abandons_the_route_that_dials_it,
-		spec: DroppingTargetSpec,
-		environment Bare {
-			exec: |SetupEnv { trace, .. }| async move {
-				let rotation = SignerRotation::start(&trace).await;
-				let beat = &rotation.beat;
-				let digest = journal_a_rumor(beat);
-				let enrolled = rotation.enrolled.addr().to_string();
-
-				beat.ledgers.with(AdmittedDial::fixture(&enrolled), |ledger| ledger.ack(digest));
-
-				let slate = advertisement(&enrolled, &[b"ping"], 1, NonZeroU32::MIN);
-				beat.servlet_registry.reconcile_peer_slate(slate, PeerCaps::default())?;
-
-				let round = rotation.enrolled_round().await;
-				assert!(matches!(round, Ok(Round::Settled)));
 				Ok(())
 			}
 		}
@@ -2612,5 +2577,205 @@ mod tests {
 
 		let round = rotation.enrolled_round().await;
 		assert!(matches!(round, Err(LoopFault::Runtime(TightBeamError::ChannelClosed))));
+	}
+
+	tb_assert_spec! {
+		pub FloodedSlateRumorSpec,
+		V(1,0,0): {
+			mode: Accept,
+			assertions: [
+				(CLUSTER_GOSSIP_ADMITTED, exactly!(1), equals!(u64::from(GOSSIP_FLOOD_LIFETIME)))
+			]
+		}
+	}
+
+	// A member beat signs its slate rumor at the lifetime of the flood, so
+	// the one gateway that the beat anchors on admits the rumor to flood on.
+	// The gateway enrolls the member, and both record on the scenario trace.
+	tb_scenario! {
+		name: a_slate_rumor_reaches_its_anchor_at_the_lifetime_of_the_flood,
+		spec: FloodedSlateRumorSpec,
+		environment Bare {
+			exec: |SetupEnv { trace, .. }| async move {
+				let colony = main_colony();
+				let member = TestCertificate::with_uri_sans(&TestKey::insecure_fixed_signing(), &[&colony]);
+				let anchor_key = TestKey::fixed(0x07);
+				let anchor_certificate = TestCertificate::with_uri_sans(&anchor_key, &[&colony]);
+				let anchor = SignerRotation::serve(anchor_certificate.clone(), &anchor_key, &member, &trace).await;
+
+				let peers = [anchor.addr().to_string()];
+				let builder = ClusterConfig::builder(member_tls([anchor_certificate])).with_peers(peers);
+				let config = builder?.build();
+				let beat = flood_beat(config, Arc::new(trace.share()));
+
+				let advertisement = ping_advertisement(&beat.config).await?;
+				let published = beat.publish_slate_rumor(Some(&advertisement)).await;
+				anchor.stop();
+
+				assert!(matches!(published, Ok(true)));
+				Ok(())
+			}
+		}
+	}
+
+	/// The reply of `gateway` to its own rumor at `reach`, which its pipeline
+	/// takes in from `origin`, beside the digest that the rumor admits under.
+	async fn take_in_own(
+		gateway: &GatewayRuntimeCtx<TokioListener>,
+		origin: GossipOrigin,
+		reach: RumorReach,
+	) -> (Frame, GossipDigest) {
+		let config = &gateway.config;
+		let frame = config.own_rumor(b"published", GossipRumor::application(vec![1]), reach);
+		let verified = config.verify_peer(&frame).expect("the gateway trusts itself as a peer");
+		let sender = verified.fingerprint();
+		let own = config.tls.verify_own(frame.clone());
+		let rumor = own.expect("the gateway verifies its own rumor");
+
+		let admitted = config.admit_rumor(&rumor, config.clock.unix());
+		let digest = *admitted.expect("the rumor admits").digest();
+		let pipeline = GossipPipelineCtx::from(gateway.clone());
+		let ran = pipeline.run(origin, frame, rumor, sender, None);
+		let replied = ran.await.expect("the pipeline answers");
+		let reply = replied.expect("the gateway answers each rumor");
+
+		(reply, digest)
+	}
+
+	/// Where a rumor comes from and its reach, beside the count of the
+	/// refloods that it spawns.
+	type Refloods = (GossipOrigin, RumorReach, usize);
+
+	// A poisoned peer table leaves the intake of a rumor whole: the gateway
+	// journals the rumor and answers `Ok`, because the reflood alone reads the
+	// table. A rumor of the flood spawns the reflood, which records the
+	// poisoned table, and a local rumor spawns none. A relayed rumor, as a
+	// repair push is, takes the intake of a published one.
+	tb_cases! {
+		async fn a_poisoned_peer_table_leaves_the_intake_of_a_rumor_whole((origin, reach, refloods): Refloods) -> TestResult {
+			let audited = Audited::of(ClusterConfig::self_peering());
+			let config = &audited.gateway.config;
+			config.peer.table.poison();
+
+			let (reply, digest) = take_in_own(&audited.gateway, origin, reach).await;
+
+			// The test runtime runs on one thread, and the reflood fails at its
+			// first read of the table, so one yield runs it to its record. The
+			// flood case shows that the yield reaches the record.
+			tokio::task::yield_now().await;
+
+			let answer: GossipResponse = reply.decode_message()?;
+			let held = config.gossip.journal.seen(&digest, config.clock.unix())?;
+			let (poisoned, _) = audited.counts(CLUSTER_LOOP_POISONED);
+			assert_eq!(answer.status, TransitStatus::Ok);
+			assert!(held);
+			assert_eq!(poisoned, refloods);
+			Ok(())
+		}
+		cases {
+			published_flood_refloods => (GossipOrigin::Origin, RumorReach::Flood, 1),
+			published_local_refloods_none => (GossipOrigin::Origin, RumorReach::Local, 0),
+			relayed_flood_refloods => (GossipOrigin::Relay, RumorReach::Flood, 1),
+			relayed_local_refloods_none => (GossipOrigin::Relay, RumorReach::Local, 0),
+		}
+	}
+
+	/// A journal that fails its first list of pending rumors, as a backend
+	/// that is unavailable for one round, and counts each list.
+	#[derive(Default)]
+	struct UnavailableOnce {
+		journal: MemoryGossipJournal,
+		lists: AtomicUsize,
+	}
+
+	impl GossipJournal for UnavailableOnce {
+		fn record(
+			&self,
+			signer: &[u8],
+			digest: GossipDigest,
+			rumor: &Frame,
+			issued_at: UnixMillis,
+			now: UnixMillis,
+		) -> Result<Admission, ClusterError> {
+			self.journal.record(signer, digest, rumor, issued_at, now)
+		}
+
+		fn witness(
+			&self,
+			signer: &[u8],
+			digest: GossipDigest,
+			issued_at: UnixMillis,
+			now: UnixMillis,
+		) -> Result<Admission, ClusterError> {
+			self.journal.witness(signer, digest, issued_at, now)
+		}
+
+		fn seen(&self, digest: &GossipDigest, now: UnixMillis) -> Result<bool, ClusterError> {
+			self.journal.seen(digest, now)
+		}
+
+		fn held_digests(&self, now: UnixMillis) -> Result<Vec<GossipDigest>, ClusterError> {
+			self.journal.held_digests(now)
+		}
+
+		fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError> {
+			self.journal.fetch(wanted, now)
+		}
+
+		fn pending_local(&self, now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
+			match self.lists.fetch_add(1, Ordering::SeqCst) {
+				0 => Err(ClusterError::GossipJournalUnavailable),
+				_ => self.journal.pending_local(now),
+			}
+		}
+
+		fn claim_local(&self, digest: &GossipDigest, now: UnixMillis) -> Result<LocalClaim, ClusterError> {
+			self.journal.claim_local(digest, now)
+		}
+
+		fn release_local(&self, digest: &GossipDigest) -> Result<(), ClusterError> {
+			self.journal.release_local(digest)
+		}
+
+		fn ack_local(&self, digest: &GossipDigest) -> Result<(), ClusterError> {
+			self.journal.ack_local(digest)
+		}
+
+		fn retention(&self) -> Duration {
+			self.journal.retention()
+		}
+	}
+
+	/// Whether `journal` lists its pending rumors `count` times within two
+	/// seconds.
+	async fn lists_at_least(journal: &UnavailableOnce, count: usize) -> bool {
+		for _ in 0..200 {
+			if journal.lists.load(Ordering::SeqCst) >= count {
+				return true;
+			}
+
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+
+		false
+	}
+
+	/// The delivery retry outlasts a journal that fails one round: the first
+	/// list fails, and the loop lists again on a later round.
+	#[tokio::test]
+	async fn the_delivery_retry_outlasts_a_journal_that_fails_one_round() -> TestResult {
+		let journal = Arc::new(UnavailableOnce::default());
+		let mut config = ClusterConfig::self_peering();
+		config.gossip.ingress = Some(config.namespace.servlet("ping")?);
+		config.gossip.journal = Arc::clone(&journal) as Arc<dyn GossipJournal>;
+		config.heartbeat.interval = Duration::from_millis(1);
+
+		let gateway = GatewayRuntimeCtx::<TokioListener>::new(config, Arc::new(TraceCollector::new()))?;
+		let retry = gateway.spawn_delivery_retry();
+		let listed = lists_at_least(&journal, 2).await;
+		retry.abort();
+
+		assert!(listed);
+		Ok(())
 	}
 }

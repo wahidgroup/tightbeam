@@ -480,13 +480,26 @@ The dial list, the advertised address, the dial allowlist, the discovery table, 
 
 ### Heartbeats
 
-| `HeartbeatConfig` field | Builder method        | Default                                                                |
-| ----------------------- | --------------------- | ---------------------------------------------------------------------- |
-| `interval`              | `with_interval`       | 5 s                                                                    |
-| `timeout`               | `with_timeout`        | 15 s                                                                   |
-| `max_concurrent`        | `with_max_concurrent` | 10, a `NonZeroUsize`, so each cycle dials every hive in turn (CWE-835) |
-| `max_failures`          | `with_max_failures`   | 3                                                                      |
-| `on_heartbeat`          | `with_callback`       | `None`                                                                 |
+| `HeartbeatConfig` field | Builder method        | Default                                                             |
+| ----------------------- | --------------------- | ------------------------------------------------------------------- |
+| `interval`              | `with_interval`       | 5 s                                                                 |
+| `timeout`               | `with_timeout`        | 15 s                                                                |
+| `max_concurrent`        | `with_max_concurrent` | 10 dials in flight, a `NonZeroUsize`, so hives take turns (CWE-835) |
+| `max_failures`          | `with_max_failures`   | 3, and 0 acts as 1                                                  |
+| `on_heartbeat`          | `with_callback`       | `None`                                                              |
+
+A registered hive holds a `Lease`:
+
+- A registration grants the lease, and a live heartbeat renews it and clears its failure count.
+- Each heartbeat waits `timeout` for its answer, and fails as `DeadlineExceeded` past it.
+- A failed heartbeat ends the lease at `max_failures` in a row, or once the hive gave no live answer for longer than `timeout`.
+- Only a registration or the end of a heartbeat moves a lease, so a hive keeps its lease while it waits for a slot.
+- Each hive with no heartbeat in flight waits for one of `max_concurrent` slots, and keeps its place across cycles until it takes one.
+- A heartbeat frees its slot when it ends, so a hive that never answers holds its slot for `timeout` at most. Behind such hives, a hive waits up to `timeout` for each round of `max_concurrent` slots.
+- A heartbeat settles only a registration of its address under the signer it dialed.
+- The gateway refuses a clock whose sleep parks its thread, because a heartbeat on such a clock never ends at its timeout.
+
+The gateway also retries each pending delivery of a gossip rumor to its ingress once each `interval`.
 
 `HeartbeatCallback` is `Arc<dyn Fn(HeartbeatEvent) + Send + Sync>`, because concurrent tasks call it. A `HeartbeatEvent` carries three fields:
 
@@ -517,13 +530,12 @@ A spliced stream or duplex scores its route by how the route ends: an answer rei
 
 ### Gossip
 
-| `GossipConfig` field | Default                                                              | Role                                                                                                                            |
-| -------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `seen_ttl`           | 120 s                                                                | The freshness window of a rumor's issue time, to each side of the clock. Startup clamps it to the journal's retention (CWE-294) |
-| `ttl`                | 8                                                                    | The hop radius of an origin publish, clamped to `MAX_GOSSIP_TTL` (8)                                                            |
-| `ingress`            | `None`                                                               | The servlet type that receives admitted rumors. `None` only journals and refloods                                               |
-| `journal`            | `MemoryGossipJournal`, 120 s retention                               | Deduplicates and retains rumors                                                                                                 |
-| `admission`          | `TokenBucketAdmission`, a burst of 128 and one token back per 250 ms | The per-signer rate admission before record and reflood                                                                         |
+| `GossipConfig` field | Default                                                              | Role                                                                                                                                                                                                                                                                                                                                                         |
+| -------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `seen_ttl`           | 120 s                                                                | The freshness window of a rumor's issue time, to each side of the clock. Startup clamps it to the journal's retention (CWE-294)                                                                                                                                                                                                                              |
+| `ingress`            | `None`                                                               | The servlet type that receives admitted rumors. `None` only journals and refloods                                                                                                                                                                                                                                                                            |
+| `journal`            | `MemoryGossipJournal`, 120 s retention                               | Deduplicates and retains rumors. `MemoryGossipJournal` holds its digests in memory, so a gateway that restarts admits again a rumor that it applied before, while the rumor's issue time lies inside `seen_ttl`. So does a gateway whose clock steps back by more than the retention. A durable `GossipJournal` keeps the digests across a restart (CWE-294) |
+| `admission`          | `TokenBucketAdmission`, a burst of 128 and one token back per 250 ms | The per-signer rate admission before record and reflood                                                                                                                                                                                                                                                                                                      |
 
 ### Work submission
 

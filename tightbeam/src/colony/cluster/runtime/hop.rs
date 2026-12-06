@@ -276,8 +276,6 @@ impl<P: ColonyDialProtocol> Hop<'_, P> {
 
 #[cfg(test)]
 mod tests {
-	use core::num::NonZeroUsize;
-
 	use super::*;
 	use crate::colony::cluster::peer::ColonyCertificate;
 	use crate::colony::cluster::runtime::advertise::SignedAdvertisement;
@@ -286,15 +284,10 @@ mod tests {
 	};
 	use crate::colony::urn::ColonyNamespace;
 	use crate::crypto::x509::store::CertificateTrust;
-	use crate::crypto::x509::utils::CertificateExt;
-	#[cfg(feature = "testing")]
-	use crate::instrumentation::events::CLUSTER_DIAL_REFUSED;
 	use crate::policy::TransitStatus;
 	use crate::tb_cases;
 	use crate::testing::fixtures::TestStore;
 	use crate::testing::{TestCertificate, TestKey, TestResult};
-	use crate::transport::client::PoolConfig;
-	use crate::transport::error::TransportError;
 	use crate::transport::handshake::negotiation::TransportOffer;
 	use crate::transport::tcp::r#async::TokioListener;
 	use crate::urn::Urn;
@@ -324,12 +317,6 @@ mod tests {
 		DialTarget::of_claimed(AdmittedDial::fixture(socket))
 	}
 
-	/// The signer identifier a registration that names `certificate` carries.
-	fn signer_of(certificate: &Certificate) -> Arc<SignerIdentifier> {
-		let signer = certificate.signer_identifier();
-		Arc::new(signer.expect("the fixture certificate names its signer"))
-	}
-
 	/// A gateway with no peer plane, which dials its peers on its hive pool,
 	/// and the two gateways it can reach there.
 	///
@@ -340,25 +327,22 @@ mod tests {
 		pool: Arc<ClusterPool<TokioListener>>,
 		plane: HivePlane<TokioListener>,
 		member_certificate: Certificate,
-		stranger_certificate: Certificate,
 		member: Gateway,
 		stranger: Gateway,
 	}
 
 	impl Dialer {
-		/// Starts the member and the stranger, and builds the dialer's hive
-		/// pool from the `pool` configuration.
-		async fn start(pool: PoolConfig) -> Self {
+		/// Starts the member and the stranger, and builds the hive pool.
+		async fn start() -> Self {
 			let colony = ColonyNamespace::colony_fixture("main").to_string();
 			let (member_certificate, member) = identity(3, "Member Gateway", &[&colony]);
 			let (stranger_certificate, stranger) = identity(4, "Stranger Gateway", &[]);
 			let (_, dialing) = identity(5, "Dialing Gateway", &[&colony]);
 
-			let held = [member_certificate.clone(), stranger_certificate.clone()];
+			let held = [member_certificate.clone(), stranger_certificate];
 			let hive_trust: Arc<dyn CertificateTrust> = Arc::new(TestStore::holding(held));
 
-			let mut config = ClusterConfig::new(dialing.with_hive_trust(Some(hive_trust)));
-			config.pool_config = pool;
+			let config = ClusterConfig::new(dialing.with_hive_trust(Some(hive_trust)));
 
 			let trace = Arc::new(TraceCollector::default());
 			let pools = config.tls.pools::<TokioListener>(&config.pool_config, &config.clock, &trace);
@@ -369,41 +353,14 @@ mod tests {
 				pool: pools.hive,
 				plane,
 				member_certificate,
-				stranger_certificate,
 				member: serve(member).await,
 				stranger: serve(stranger).await,
 			}
 		}
 
-		/// The configuration of a hive pool that holds one connection, which it
-		/// offers for multiplexing when `multiplexed` holds.
-		fn one_connection(multiplexed: bool) -> PoolConfig {
-			let mux_offer = multiplexed.then(|| Arc::new(TransportOffer::mux(8)));
-			PoolConfig { idle_timeout: None, max_connections: NonZeroUsize::MIN, mux_offer }
-		}
-
 		/// The plane this gateway dials its peers on, which is its hive pool.
 		fn peers(&self) -> PeerPlane<TokioListener> {
 			self.plane.peers(None, self.config.clone())
-		}
-
-		/// A servlet hop to `gateway`, bound to the signer that a registration
-		/// of the member names.
-		fn member_hop_to<'d>(&'d self, gateway: &Gateway) -> Hop<'d, TokioListener> {
-			self.plane.servlet(target_of(gateway), signer_of(&self.member_certificate))
-		}
-
-		/// The dial of a servlet hop to the stranger, bound to the signer of
-		/// the member, which the stranger's answer refuses.
-		async fn refused_member_hop(&self) -> Result<PooledClient<TokioListener>, ClusterError> {
-			self.member_hop_to(&self.stranger).connect().await
-		}
-
-		/// A servlet hop to the stranger, bound to the signer that its own
-		/// certificate names, so the stranger's answer proves it.
-		fn stranger_hop(&self) -> Hop<'_, TokioListener> {
-			let signer = signer_of(&self.stranger_certificate);
-			self.plane.servlet(target_of(&self.stranger), signer)
 		}
 
 		/// The slate key a route of the member carries.
@@ -423,75 +380,10 @@ mod tests {
 		}
 	}
 
-	/// A refused answer leaves the pool, so a later dial of the address meets
-	/// whichever party answers it then.
-	#[tokio::test]
-	async fn a_refused_hop_leaves_the_pool() -> TestResult {
-		let dialer = Dialer::start(PoolConfig::default()).await;
-
-		let refused = dialer.refused_member_hop().await;
-		let pooled = dialer.pool.try_acquire(dialer.stranger.addr())?;
-		assert!(matches!(refused, Err(ClusterError::PeerMismatch)));
-		assert!(pooled.is_none());
-		Ok(())
-	}
-
-	/// A refused answer records the refusal on the trace of the hop's plane.
-	#[cfg(feature = "testing")]
-	#[tokio::test]
-	async fn a_refused_hop_records_its_refusal_on_its_plane() {
-		let dialer = Dialer::start(PoolConfig::default()).await;
-
-		let refused = dialer.refused_member_hop().await;
-		let recorded = dialer.plane.trace.recorded(CLUSTER_DIAL_REFUSED);
-		assert!(matches!(refused, Err(ClusterError::PeerMismatch)));
-		assert_eq!(recorded, 1);
-	}
-
-	// A refused answer gives back the slot of its connection, plain or
-	// multiplexed, so a pool of one connection reaches the party that the
-	// next dial names. A refused multiplexed answer also takes its entry out
-	// of the pool.
-	tb_cases! {
-		async fn a_refused_hop_gives_back_its_slot(multiplexed: bool) {
-			let dialer = Dialer::start(Dialer::one_connection(multiplexed)).await;
-
-			let refused = dialer.refused_member_hop().await;
-			let admitted = dialer.member_hop_to(&dialer.member).connect().await;
-			assert!(matches!([refused, admitted], [Err(ClusterError::PeerMismatch), Ok(_)]));
-		}
-		cases {
-			plain => false,
-			multiplexed => true,
-		}
-	}
-
-	/// A refused multiplexed answer drains and closes the connection that every
-	/// lease of it shares, so the next emit of a lease that holds it fails.
-	#[tokio::test]
-	async fn a_refused_multiplexed_answer_drains_its_connection() -> TestResult {
-		let dialer = Dialer::start(Dialer::one_connection(true)).await;
-		let mut held = dialer.stranger_hop().connect().await?;
-		let refused = dialer.refused_member_hop().await;
-
-		// The refusal drains the shared connection on a task of its own, and
-		// the transport signals no end of that drain, so one yield lets the
-		// task run before the emit reads the connection.
-		tokio::task::yield_now().await;
-
-		let emitted = held.emit(Frame::v0(b"after-refusal", Vec::new()), None).await;
-		assert!(matches!(refused, Err(ClusterError::PeerMismatch)));
-		assert!(matches!(
-			emitted,
-			Err(TransportError::Draining | TransportError::ConnectionClosed)
-		));
-		Ok(())
-	}
-
 	/// A gossip dial that a gateway outside the flood answers leaves the pool.
 	#[tokio::test]
 	async fn a_gossip_dial_answered_outside_the_flood_leaves_the_pool() -> TestResult {
-		let dialer = Dialer::start(PoolConfig::default()).await;
+		let dialer = Dialer::start().await;
 
 		let answered = dialer.peers().connect_member(*dialer.stranger.addr()).await?;
 		let pooled = dialer.pool.try_acquire(dialer.stranger.addr())?;
@@ -511,7 +403,7 @@ mod tests {
 		async fn an_advertisement_keeps_its_connection_for_a_member_alone((advertised, pooled): (Advertised, bool))
 			-> TestResult
 		{
-			let dialer = Dialer::start(PoolConfig::default()).await;
+			let dialer = Dialer::start().await;
 			let gateway = advertised(&dialer);
 
 			dialer.advertise_to(gateway).await?;
@@ -526,29 +418,11 @@ mod tests {
 		}
 	}
 
-	/// A gateway records on its connection trace the gate verdict of each
-	/// request its colony plane answers, and its own trace records none.
-	#[cfg(feature = "instrument")]
-	#[tokio::test]
-	async fn a_gateway_records_the_gate_verdicts_of_its_colony_plane_on_its_connection_trace() -> TestResult {
-		use crate::instrumentation::events;
-		use crate::testing::fixtures::TestTrace;
-
-		let dialer = Dialer::start(PoolConfig::default()).await;
-		dialer.advertise_to(&dialer.member).await?;
-
-		let kept = [events::GATE_ACCEPT, events::GATE_REJECT];
-		let own = TestTrace::trail(&dialer.member.trace(), &kept);
-		let connections = TestTrace::trail(&dialer.member.connection_trace(), &kept);
-		assert_eq!((own, connections), (vec![], vec![events::GATE_ACCEPT]));
-		Ok(())
-	}
-
 	/// A gateway with no peer plane names the peer it dials by its hive trust,
 	/// the store its hive pool verifies the handshake against.
 	#[tokio::test]
 	async fn a_peer_hop_without_a_peer_plane_admits_the_gateway_its_hive_trust_names() {
-		let dialer = Dialer::start(PoolConfig::default()).await;
+		let dialer = Dialer::start().await;
 		let peers = dialer.peers();
 		let member = dialer.member_name();
 
@@ -560,7 +434,7 @@ mod tests {
 	/// route names, though the hive trust admits its handshake (CWE-346).
 	#[tokio::test]
 	async fn a_peer_hop_without_a_peer_plane_refuses_a_stranger() {
-		let dialer = Dialer::start(PoolConfig::default()).await;
+		let dialer = Dialer::start().await;
 		let peers = dialer.peers();
 		let member = dialer.member_name();
 

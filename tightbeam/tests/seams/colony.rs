@@ -34,6 +34,7 @@ use tightbeam::colony::protocol::{
 use tightbeam::colony::servlet::ServletConfig;
 use tightbeam::colony::urn::ColonyNamespace;
 use tightbeam::colony::SubmitWork;
+use tightbeam::constants::GOSSIP_FLOOD_LIFETIME;
 use tightbeam::crypto::hash::{Digest, Sha3_512};
 use tightbeam::crypto::k256::ecdsa::SigningKey;
 use tightbeam::crypto::sign::SigningIdentity;
@@ -67,9 +68,6 @@ const OUTSIDE_CONTENT: &str = "forwarded under an outside provider";
 /// The advertise beat of each gateway, so a scenario sees its peer within a
 /// few beats.
 const BEAT: Duration = Duration::from_millis(100);
-
-/// The hop radius of a relay that a test builds.
-const RELAY_TTL: u64 = 2;
 
 /// The protocol every party of the outside colony runs: TCP under the outside
 /// provider.
@@ -169,17 +167,18 @@ impl Party {
 	async fn relay(&self, outer: RelaySigner, origin: RelaySigner) -> Frame {
 		let body = GossipRumor::application(b"relayed under an outside provider".to_vec());
 		let order = UnixMillis::now().get();
-		let builder = Version::V2.compose().with_id(b"outside-relay").with_order(order);
+		let builder = Version::V2
+			.compose()
+			.with_id(b"outside-relay")
+			.with_order(order)
+			.with_lifetime(u64::from(GOSSIP_FLOOD_LIFETIME));
+
 		let mut rumor = builder.with_message(body).build().expect("the rumor frame builds");
 		let signed = rumor.sign_with_provider(&origin(self)).await;
 		signed.expect("the origin identity signs the rumor");
 
 		let request = ClusterRequest::Gossip(Box::new(rumor));
-		let builder = Version::V2
-			.compose()
-			.with_id(b"outside-relay")
-			.with_order(order)
-			.with_lifetime(RELAY_TTL);
+		let builder = Version::V2.compose().with_id(b"outside-relay").with_order(order);
 
 		let mut frame = builder.with_message(request).build().expect("the relay frame builds");
 		let signed = frame.sign_with_provider(&outer(self)).await;
@@ -343,10 +342,11 @@ async fn await_advertisement(trace: &TraceCollector) {
 async fn held_rumor(journal: &MemoryGossipJournal) -> Option<(GossipDigest, Frame)> {
 	let held = || journal.held_digests(UnixMillis::now()).is_ok_and(|held| !held.is_empty());
 	poll_until(50, BEAT, held).await;
-
 	let now = UnixMillis::now();
-	let held = journal.held_digests(now).unwrap_or_default();
-	journal.fetch(&held, now).unwrap_or_default().into_iter().next()
+
+	let digest = journal.held_digests(now).unwrap_or_default().into_iter().next()?;
+	let rumor = journal.fetch(&[digest], now).unwrap_or_default().into_iter().next()?;
+	Some((digest, rumor))
 }
 
 /// The SHA3-512 digest of `rumor`, over its to-be-signed encoding and its

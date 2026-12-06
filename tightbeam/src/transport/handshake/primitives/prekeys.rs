@@ -8,8 +8,9 @@
 
 use crate::asn1::OctetString;
 use crate::cms::enveloped_data::EnvelopedData;
-use crate::der::Sequence;
+use crate::der::{Sequence, TagNumber};
 use crate::spki::SubjectPublicKeyInfoOwned;
+use crate::wire::wire_sequence;
 use crate::Beamable;
 
 /// Prekey bundle for PQXDH-style protocols.
@@ -57,20 +58,25 @@ pub struct PrekeyBundle {
 /// Used to reference specific prekeys when constructing initial messages,
 /// and for tracking/rotating prekeys on the server. Each optional identifier
 /// carries its own context tag, so a post-quantum identifier decodes into its
-/// own field when the one-time identifier is absent.
-#[derive(Sequence, Clone, Debug, PartialEq, Eq, Beamable)]
+/// own field when the one-time identifier is absent, and a repeated or
+/// out-of-order tag is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Beamable)]
 pub struct PrekeyIdentifiers {
 	/// Signed prekey ID
 	pub signed_prekey_id: u32,
 
 	/// One-time prekey ID (if used)
-	#[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
 	pub onetime_prekey_id: Option<u32>,
 
 	/// Post-quantum prekey ID (if used)
-	#[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
 	pub pq_prekey_id: Option<u32>,
 }
+
+wire_sequence!(PrekeyIdentifiers {
+	signed_prekey_id: plain,
+	onetime_prekey_id: implicit(TagNumber::N0),
+	pq_prekey_id: implicit(TagNumber::N1),
+});
 
 /// Initial message in a PQXDH-style handshake.
 ///
@@ -108,7 +114,9 @@ pub struct PrekeyInitialMessage {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::asn1::admission::fixtures::{der_refusal, tlv};
 	use crate::der::asn1::{BitString, ObjectIdentifier};
+	use crate::der::{Decode, ErrorKind, Tag, TagNumber};
 	use crate::spki::AlgorithmIdentifierOwned;
 	use crate::testing::fixtures::der_round_trip;
 	use crate::testing::TestResult;
@@ -144,6 +152,20 @@ mod tests {
 			/// post-quantum identifier is absent.
 			with_onetime_alone => (Some(999), None),
 		}
+	}
+
+	/// Identifiers that repeat the one-time tag ahead of the post-quantum tag
+	/// are refused, so each set of identifiers keeps its one encoding.
+	#[test]
+	fn a_repeated_onetime_identifier_is_refused() {
+		let onetime = Tag::ContextSpecific { constructed: false, number: TagNumber::N0 };
+		let pq = Tag::ContextSpecific { constructed: false, number: TagNumber::N1 };
+		let fields = [tlv(Tag::Integer, &[42]), tlv(onetime, &[1]), tlv(onetime, &[2]), tlv(pq, &[3])];
+		let unexpected = ErrorKind::TagUnexpected { expected: Some(pq), actual: onetime };
+
+		let repeated = tlv(Tag::Sequence, &fields.concat());
+		let refused = PrekeyIdentifiers::from_der(&repeated);
+		assert_eq!(der_refusal(refused), Some(unexpected));
 	}
 
 	/// A prekey bundle of its mandatory fields alone decodes from its DER into

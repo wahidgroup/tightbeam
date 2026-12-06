@@ -61,9 +61,6 @@ tb_assert_spec! {
 /// against [`EdfSchedulableProcess`].
 fn edf_config() -> Result<ScenarioConfig, Box<dyn Error>> {
 	let fdr = FdrConfig {
-		seeds: 2,
-		max_depth: 8,
-		max_internal_run: 4,
 		timeout_ms: 500,
 		specs: vec![EdfSchedulableProcess::process()?],
 		fail_fast: true,

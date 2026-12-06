@@ -1002,35 +1002,7 @@ impl_house_provider!(PreviewPqcProvider, PreviewPqcProfile, Hybrid<Secp256k1MlKe
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::constants::{
-		TIGHTBEAM_ACK_KEY_ID_DOMAIN, TIGHTBEAM_CLIENT_FINISHED_DOMAIN, TIGHTBEAM_CLIENT_FINISHED_KEY_INFO,
-		TIGHTBEAM_CLOSING_KDF_INFO, TIGHTBEAM_CLOSING_KEY_ID_DOMAIN, TIGHTBEAM_FRAME_UKM_LABEL,
-		TIGHTBEAM_HYBRID_EXCHANGE_LABEL, TIGHTBEAM_OPENING_UKM_LABEL, TIGHTBEAM_RECORD_KEY_ID_DOMAIN,
-		TIGHTBEAM_SERVER_FINISHED_DOMAIN, TIGHTBEAM_SERVER_FINISHED_KEY_INFO, TIGHTBEAM_SESSION_KDF_INFO,
-	};
 	use crate::testing::fixtures::der_round_trip;
-
-	// Each domain constant holds the value that its keys and signatures derive
-	// under.
-	crate::tb_cases! {
-		fn a_domain_constant_keeps_its_value((constant, expected): (&[u8], &[u8])) {
-			assert_eq!(constant, expected);
-		}
-		cases {
-			opening_ukm_label => (TIGHTBEAM_OPENING_UKM_LABEL, b"tb/handshake/opening/ukm/v1"),
-			session_kdf_info => (TIGHTBEAM_SESSION_KDF_INFO, b"tb/session/kdf/v1"),
-			server_finished_domain => (TIGHTBEAM_SERVER_FINISHED_DOMAIN, b"tb/handshake/finished/server/v1"),
-			client_finished_domain => (TIGHTBEAM_CLIENT_FINISHED_DOMAIN, b"tb/handshake/finished/client/v1"),
-			ack_key_id_domain => (TIGHTBEAM_ACK_KEY_ID_DOMAIN, b"tb/handshake/ack/kekid/v1"),
-			frame_ukm_label => (TIGHTBEAM_FRAME_UKM_LABEL, b"tb/frame/ukm/v1"),
-			record_key_id_domain => (TIGHTBEAM_RECORD_KEY_ID_DOMAIN, b"tb/session/record/kekid/v1"),
-			closing_kdf_info => (TIGHTBEAM_CLOSING_KDF_INFO, b"tb/session/kdf/closing/v1"),
-			closing_key_id_domain => (TIGHTBEAM_CLOSING_KEY_ID_DOMAIN, b"tb/handshake/closing/kekid/v1"),
-			client_finished_key_info => (TIGHTBEAM_CLIENT_FINISHED_KEY_INFO, b"tb/handshake/finished/client/mac/v1"),
-			server_finished_key_info => (TIGHTBEAM_SERVER_FINISHED_KEY_INFO, b"tb/handshake/finished/server/mac/v1"),
-			hybrid_exchange_label => (TIGHTBEAM_HYBRID_EXCHANGE_LABEL, b"tb/exchange/hybrid/v1"),
-		}
-	}
 
 	/// Each optional field carries its own tag, so every OID decodes into its
 	/// own field when an algorithm before it is absent.
@@ -1148,7 +1120,7 @@ mod tests {
 		mod preview {
 			use super::*;
 			use crate::oids::KEM_SECP256K1_ML_KEM_768;
-			use crate::transport::handshake::negotiation::{NegotiationError, RunnableProfile, SecurityOffer};
+			use crate::transport::handshake::negotiation::RunnableProfile;
 
 			/// The DER of the descriptor of [`PreviewPqcProfile`]: the house
 			/// descriptor, with the hybrid of ML-KEM-768 and ECDH over
@@ -1174,18 +1146,6 @@ mod tests {
 			fn the_preview_profile_meets_the_default_floor() {
 				let strength = RunnableProfile::<PreviewPqcProvider>::native().strength();
 				assert!(PreviewPqcProvider::strength_floor().meets_floor(&strength));
-			}
-
-			/// A server that supports the preview profile alone finds no
-			/// profile in an offer of the house profile alone, since the two
-			/// name other exchanges.
-			#[test]
-			fn a_house_offer_finds_no_profile_on_a_preview_server() {
-				let offer = SecurityOffer::new(Vec::from([SecurityProfileDesc::from(&TightbeamProfile)]));
-				let supported = [SecurityProfileDesc::from(&PreviewPqcProfile)];
-
-				let selected = offer.select_profile(supported);
-				assert!(matches!(selected, Err(NegotiationError::NoMutualProfile)));
 			}
 		}
 	}

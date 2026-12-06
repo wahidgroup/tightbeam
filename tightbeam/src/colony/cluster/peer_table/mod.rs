@@ -684,21 +684,6 @@ impl PeerTable {
 		})
 	}
 
-	/// Whether any dial target exists.
-	///
-	/// A reflood can skip frame construction when this is false.
-	///
-	/// # Errors
-	///
-	/// - [`ClusterError::LockPoisoned`] -- the table lock is poisoned.
-	pub fn has_targets(&self) -> Result<bool, ClusterError> {
-		if !self.anchors.is_empty() {
-			return Ok(true);
-		}
-
-		self.state.read(TableState::has_tried)
-	}
-
 	/// Applies `change` under the table guard, then writes the snapshot it
 	/// asked for.
 	///
@@ -787,6 +772,18 @@ mod tests {
 			flow_label => (v6_socket(Ipv6Addr::LOCALHOST, 7, 0), "[::1]:9000"),
 			flow_label_and_global_scope => (v6_socket(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 7, 7), "[2001:db8::1]:9000"),
 		}
+	}
+
+	/// One socket spelled two ways is one entry, so an address that passes the
+	/// hint gate also passes the advertisement gate. An ad that spells its
+	/// socket verbosely installs routes under the canonical key, so a later
+	/// score or eviction lookup by that address finds them.
+	#[test]
+	fn an_ad_spelling_its_socket_verbosely_routes_under_the_canonical_key() {
+		let verbose = PeerAddress::fixture("[0:0:0:0:0:0:0:1]:9000");
+		let canonical = PeerAddress::fixture("[::1]:9000");
+		assert_eq!(verbose.route_bytes(), canonical.route_bytes());
+		assert_eq!(verbose.route_bytes().as_ref(), b"[::1]:9000");
 	}
 
 	// The unspecified address is its own class, because a connect to it

@@ -146,7 +146,7 @@ impl RequestSink {
 	pub async fn close(mut self) -> TransportResult<()> {
 		// The empty trailer is still one credit-gated record.
 		if let SinkStream::Opened(stream_id) = self.stream {
-			self.link.shared().add_send_records(stream_id, 1);
+			self.link.shared().add_send_records(stream_id, 1).await?;
 		}
 
 		// The sink counts as closed only once the trailer reached
@@ -186,13 +186,18 @@ impl RequestSink {
 	async fn send_payload(&mut self, payload: impl AsRef<[u8]>, closes: bool) -> TransportResult<()> {
 		let payload = payload.as_ref();
 		let credits = self.link.shared().credits_for(payload.len());
-		let standing = self.link.shared().admit_debit(credits, false).await?;
+		// A push of an open stream meets the end of its stream before the
+		// debit, and a reserved stream has no ledger yet.
+		let standing = match self.stream {
+			SinkStream::Opened(stream_id) => self.link.shared().admit_stream_debit(stream_id, credits, false).await?,
+			SinkStream::Reserved(_) => self.link.shared().admit_debit(credits, false).await?,
+		};
 
 		// The open seeds the ledger with the payload's records. An
 		// already-open stream extends it push by push.
 		let records = self.link.shared().records_for(payload.len());
 		if let SinkStream::Opened(stream_id) = self.stream {
-			self.link.shared().add_send_records(stream_id, records);
+			self.link.shared().add_send_records(stream_id, records).await?;
 		}
 
 		let chunk_size = self.link.shared().send_chunk_size.get();
@@ -276,7 +281,7 @@ pub struct ReplySink {
 impl ReplySink {
 	pub(crate) fn new(stream_id: u32, link: MuxLink) -> Self {
 		// Streamed replies learn their length push by push.
-		link.shared().register_send_stream(stream_id, 0);
+		link.shared().register_send_stream(stream_id);
 
 		Self { stream_id, link }
 	}
@@ -303,13 +308,13 @@ impl ReplySink {
 		// Reply pushes draw on the reserve like reassembled
 		// responses, because owed traffic must flush through a drain.
 		let credits = self.link.shared().credits_for(payload.len());
-		let standing = self.link.shared().admit_debit(credits, true).await?;
+		let standing = self.link.shared().admit_stream_debit(self.stream_id, credits, true).await?;
 		if matches!(standing, BudgetStanding::Exhausting) {
 			self.link.drain_budget(credits).await?;
 		}
 
 		let records = self.link.shared().records_for(payload.len());
-		self.link.shared().add_send_records(self.stream_id, records);
+		self.link.shared().add_send_records(self.stream_id, records).await?;
 
 		for chunk in payload.chunks(chunk_size) {
 			let envelope = TransportEnvelope::from(MuxDataPackage::new(self.stream_id, false, chunk)?);

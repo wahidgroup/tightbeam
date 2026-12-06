@@ -19,7 +19,7 @@ It drills down from [README §12](../README.md#12-testing-framework) for enginee
 - [Fault injection](#fault-injection)
 - [Scenarios](#scenarios)
 - [Fuzz harness](#fuzz-harness)
-- [Protocol models](#protocol-models)
+- [Model harness](#model-harness)
 - [FMEA reports](#fmea-reports)
 - [Sources](#sources)
 
@@ -279,7 +279,7 @@ The macro emits a unit struct with `Default` and `CompositionSpec`:
 | Field              | Type                          | Default | Feature         | Meaning                                                              |
 | ------------------ | ----------------------------- | ------- | --------------- | -------------------------------------------------------------------- |
 | `seeds`            | `u32`                         | 64      | `testing-fdr`   | The number of exploration seeds, each of which runs another schedule |
-| `max_depth`        | `usize`                       | 128     | `testing-fdr`   | The longest trace, in observable events, that exploration follows    |
+| `max_depth`        | `usize`                       | 128     | `testing-fdr`   | The longest trace, in observable events, that a walk follows         |
 | `max_internal_run` | `usize`                       | 32      | `testing-fdr`   | The most hidden events in one run. A longer run is a divergence      |
 | `timeout_ms`       | `u64`                         | 5000    | `testing-fdr`   | The time budget of each search of the refinement checker             |
 | `specs`            | `Vec<Process>`                | empty   | `testing-fdr`   | The specs that the subject must refine                               |
@@ -288,7 +288,14 @@ The macro emits a unit struct with `Default` and `CompositionSpec`:
 | `fault_model`      | `Option<FaultModel>`          | `None`  | `testing-fault` | The faults that exploration injects                                  |
 | `fmea_config`      | `Option<FmeaConfig>`          | `None`  | `testing-fmea`  | The FMEA that a run with injected faults reports                     |
 
-The time budget covers the trace, failure, and divergence searches of a process, and the search of a spec for the traces of the subject. A search that spends it stops, and a check it cut short decides `Unknown`. A walk of one seed stops at 16,384 states, and a run with such a walk leaves each freedom that no seed refuted at `Unknown`. With `fail_fast` off, a pass checks every spec, and the verdict keeps the witness of the last violation.
+Each check and walk has its own bounds:
+
+- A refinement check searches the product of the subject and the normalized spec, so it reads no `max_depth` and decides finite processes.
+- `timeout_ms` is the time budget of each check. A check that spends it, or meets a limit of the search, decides `Unknown`.
+- A walk of one seed stops at 16,384 states.
+- A search of every reached state decides deadlock freedom and freedom from hidden cycles, so a cut walk leaves them decided. `max_internal_run` bounds walked runs alone. A subject with timing constraints keeps the decision of its walks, and a cut walk then leaves them `Unknown`.
+- A refinement check reads the untimed processes, so a timed transition is a step whatever the clocks read.
+- With `fail_fast` off, a pass checks every spec, and the verdict keeps the witness of the last violation.
 
 The specs and the fault model select the exploration:
 
@@ -356,25 +363,25 @@ A scenario with a CSP process and FDR specs runs both: the process answers diver
 
 `outcome()` folds the six decisions, and the firmest one wins. The rest of the verdict is evidence:
 
-| Field                           | Type                          | Content                                                                       |
-| ------------------------------- | ----------------------------- | ----------------------------------------------------------------------------- |
-| `is_deterministic`              | `bool`                        | Whether the structural proof of determinism holds                             |
-| `determinism_witness`           | `Option<(State, Event)>`      | The first pair with a hidden action or more than one target                   |
-| `trace_refinement_witness`      | `Option<Trace>`               | A trace of the subject that the spec lacks                                    |
-| `failures_refinement_witness`   | `Option<Failure>`             | A trace and a refusal set that the spec does not allow                        |
-| `divergence_refinement_witness` | `Option<Trace>`               | A divergent trace of the subject that the spec lacks                          |
-| `divergence_witness`            | `Option<(u64, Vec<Event>)>`   | The seed and the hidden events of a run that diverges                         |
-| `deadlock_witness`              | `Option<(u64, Trace, State)>` | The seed, the trace, and the state of a deadlock                              |
-| `unmodelled_events`             | `Vec<Event>`                  | The events of the subject that no spec models, which refinement projects away |
-| `traces_explored`               | `usize`                       | The traces that the seeds explored                                            |
-| `states_visited`                | `usize`                       | The distinct states of the runs that the verdict judges                       |
-| `seeds_completed`               | `u32`                         | The seeds that ended with neither a deadlock nor a divergence                 |
-| `failing_seed`                  | `Option<u64>`                 | The seed of the last deadlock or divergence                                   |
-| `timing_pruned`                 | `usize`                       | The branches that exploration pruned for a timing violation                   |
-| `faults_injected`               | `Vec<InjectedFaultRecord>`    | The faults that exploration injected (`testing-fault`)                        |
-| `error_recovery_successful`     | `usize`                       | The seeds that ran to their end after a fault (`testing-fault`)               |
-| `error_recovery_failed`         | `usize`                       | The seeds that deadlocked or diverged after a fault (`testing-fault`)         |
-| `fmea_report`                   | `Option<FmeaReport>`          | The FMEA report of a run that injected a fault (`testing-fmea`)               |
+| Field                           | Type                                  | Content                                                                                  |
+| ------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `is_deterministic`              | `bool`                                | Whether the structural proof of determinism holds                                        |
+| `determinism_witness`           | `Option<(State, Event)>`              | The first pair with a hidden action or more than one target                              |
+| `trace_refinement_witness`      | `Option<Trace>`                       | A trace of the subject that the spec lacks                                               |
+| `failures_refinement_witness`   | `Option<Failure>`                     | A trace and a refusal set that the spec does not allow, empty for a trace the spec lacks |
+| `divergence_refinement_witness` | `Option<Trace>`                       | A divergent trace of the subject that the spec lacks                                     |
+| `divergence_witness`            | `Option<(Option<u64>, Vec<Event>)>`   | The hidden events of a run that diverges, with its seed or none                          |
+| `deadlock_witness`              | `Option<(Option<u64>, Trace, State)>` | The trace and the state of a deadlock, with its seed or none                             |
+| `unmodelled_events`             | `Vec<Event>`                          | The events of the subject that no spec models, which trace refinement projects away      |
+| `traces_explored`               | `usize`                               | The traces that the seeds explored                                                       |
+| `states_visited`                | `usize`                               | The distinct states of the runs that the verdict judges                                  |
+| `seeds_completed`               | `u32`                                 | The seeds that ended with neither a deadlock nor a divergence                            |
+| `failing_seed`                  | `Option<u64>`                         | The seed of the last deadlock or divergence a seed found                                 |
+| `timing_pruned`                 | `usize`                               | The branches that exploration pruned for a timing violation                              |
+| `faults_injected`               | `Vec<InjectedFaultRecord>`            | The faults that exploration injected (`testing-fault`)                                   |
+| `error_recovery_successful`     | `usize`                               | The seeds that ran to their end after a fault (`testing-fault`)                          |
+| `error_recovery_failed`         | `usize`                               | The seeds that deadlocked or diverged after a fault (`testing-fault`)                    |
+| `fmea_report`                   | `Option<FmeaReport>`                  | The FMEA report of a run that injected a fault (`testing-fmea`)                          |
 
 `Trace` is `Vec<Event>`, `RefusalSet` and `AcceptanceSet` are `HashSet<Event>`, and `Failure` is `(Trace, RefusalSet)`.
 
@@ -690,48 +697,23 @@ With `testing-fuzz-ijon` under `--cfg fuzzing`, each step reports `afl::ijon_set
 
 ### Fuzz targets
 
-Each target is a `[[bin]]` of `tightbeam/Cargo.toml`, and `make fuzz-build` builds each one with its own features:
-
-| Target                  | Source                     | Required features                           |
-| ----------------------- | -------------------------- | ------------------------------------------- |
-| `fuzz_simple_workflow`  | `fuzz/simple_workflow.rs`  | `std`, `testing-fuzz`                       |
-| `fuzz_complex_workflow` | `fuzz/complex_workflow.rs` | `std`, `testing-fuzz`                       |
-| `fuzz_chess`            | `fuzz/chess/mod.rs`        | `full`, `testing-fuzz`                      |
-| `fuzz_frame_der`        | `fuzz/frame_der.rs`        | `std`, `testing-fuzz`                       |
-| `fuzz_envelope_der`     | `fuzz/envelope_der.rs`     | `std`, `testing-fuzz`, `transport`          |
-| `fuzz_handshake`        | `fuzz/handshake.rs`        | `full`, `testing-fuzz`                      |
-| `fuzz_colony`           | `fuzz/colony/mod.rs`       | `full`, `testing-fuzz`, `testing-fuzz-ijon` |
+Each target is a `fuzz_*` `[[bin]]` of `tightbeam/Cargo.toml`, and its `required-features` are the features it builds with. `make fuzz-build` builds every target that the manifest declares.
 
 CI builds each target and runs it for a short time on every pull request, which proves that AFL starts it. Nightly runs the campaign. A target with a corpus starts from `fuzz/<name>/seeds`.
 
 `fuzz_frame_der`, `fuzz_envelope_der`, and `fuzz_handshake` hold a decoder to `testing::fuzz::assert_one_encoding`: a value that decodes re-encodes to the octets it came from. `fuzz_handshake` plays a hostile message at both endpoints of both flows, and a client or a server that accepts a message with no valid signature or seal is a crash.
 
-## Protocol models
+## Model harness
 
-`tightbeam/tests/tamarin/` holds [Tamarin](https://tamarin-prover.com/) models of the handshake and the rekey exchange. Each model states a claim of [docs/handshake.md](handshake.md) as a lemma, and Tamarin checks that lemma against an attacker that holds the network and may leak keys:
+A model drives the code under test through every state it reaches. A test reads a property over the states and the edges of that graph, and the [refinement checker](#refinement-checking) proves each completion property. `tightbeam::testing::fdr` holds the harness that the models share, under `testing-fdr`:
 
-| Model         | Follows                                                                                    |
-| ------------- | ------------------------------------------------------------------------------------------ |
-| `hpke.spthy`  | The HPKE flow, and the negotiation of its profile                                          |
-| `cms.spthy`   | The CMS flow, with the signing key, the key-agreement key, and `R` each free to leak       |
-| `rekey.spthy` | One renewal from an epoch secret the attacker may hold, which each step of a chain repeats |
-
-`tightbeam/tests/tamarin/prove.sh all` runs every model in a container with no network. It holds two kinds of run, and Tamarin exits 0 on a failed lemma, so the script reads each summary:
-
-- A sound model must verify every lemma.
-- A control removes one protection, and it must give an attack. This proves that the lemma can fail. Each control is a `#ifdef` flag that the header of its model names.
-
-`tightbeam/tests/tamarin/prove.sh trace <model> --prove=<lemma>` prints the attack on a lemma.
-
-The `Tamarin` workflow runs when a model, `docs/handshake.md`, the handshake source, or `transport/rekey.rs` changes. It runs beside CI, and no CI job waits for it.
-
-A proof holds for the model, and the model is a reading of the code. A change to the handshake that leaves the model behind still passes, so a reviewer of that change compares the two. The models leave these parts out, and fuzzing and the tests hold them alone:
-
-- DER encoding, certificate paths, and the clock of a validity check.
-- Invalid points, and the check that a share collapses into a static key.
-- Receipts and settlement in the handshake.
-- A leak of a server ephemeral, and a rekey chain past one renewal.
-- The post-quantum preview.
+| Item                                    | What it does                                                                                                                            |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `Model`                                 | A value of the code under test, with its steps, its facts, and what the search keeps of a state. A step that keeps the facts is no edge |
+| `Graph::search(fresh, max_states)`      | Replays each path from the model that `fresh` builds, so each edge of the graph is one call into the code                               |
+| `Graph::states`, `Graph::edges`         | What the search kept of each state, and each edge as the indices of its two states and its step                                         |
+| `Graph::completion(holds, done, takes)` | Whether each state where `holds` is true reaches one where `done` is true over the steps that `takes` admits, with no stop or spin      |
+| `Completion::HOLDS`                     | The verdicts of a completion that holds in the failures and the divergences models                                                      |
 
 ## FMEA reports
 

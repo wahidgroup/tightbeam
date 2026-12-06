@@ -6,6 +6,7 @@ mod connection_pool;
 mod connection_reuse;
 mod key_purposes;
 mod loopback;
+mod macros;
 mod multiplex;
 mod mutual_auth;
 mod negotiation;
@@ -13,6 +14,7 @@ mod paywall;
 mod pool_mux;
 mod receipt;
 mod split;
+mod tcp_transport;
 
 #[cfg(all(
 	feature = "transport-hpke",

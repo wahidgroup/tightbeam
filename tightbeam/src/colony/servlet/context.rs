@@ -395,19 +395,20 @@ impl Frame {
 }
 
 /// The internal events that typed delivery records into the trace of its
-/// servlet.
+/// servlet, and the frames it refuses before the handler runs.
 #[cfg(all(test, feature = "instrument"))]
 mod tests {
 	use std::sync::Arc;
 
 	use super::ServletContext;
+	use crate::core::RequirementError;
 	use crate::crypto::aead::Decryptor;
 	use crate::instrumentation::events;
 	use crate::tb_cases;
-	use crate::testing::fixtures::TestTrace;
-	use crate::testing::{TestKey, TestMessage};
+	use crate::testing::fixtures::{RecentNote, TestTrace};
+	use crate::testing::{TestFrame, TestKey, TestMessage};
 	use crate::urn::Urn;
-	use crate::Frame;
+	use crate::{Frame, TightBeamError, Version};
 
 	#[cfg(feature = "zstd")]
 	use crate::compress::ZstdCompression;
@@ -489,5 +490,18 @@ mod tests {
 			#[cfg(feature = "zstd")]
 			without_detail => (false, Vec::new()),
 		}
+	}
+
+	/// A V0 frame is below the V2 minimum of its type, so the typed delivery
+	/// of a servlet refuses it before the handler runs.
+	#[tokio::test]
+	async fn a_typed_servlet_delivery_refuses_a_frame_below_the_minimum_of_its_type() {
+		let ctx = context_with_detail(false);
+		let frame = TestFrame::v0(None, Some("recent"));
+
+		let handler = |_: RecentNote, _: Frame, _: &ServletContext| async { Ok(None) };
+		let refused = frame.dispatch_typed_unary(&ctx, handler).await;
+		let below = RequirementError::Version((Version::V0, Version::V2).into());
+		assert!(matches!(refused, Err(TightBeamError::Requirement(error)) if error == below));
 	}
 }

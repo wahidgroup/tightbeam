@@ -19,6 +19,13 @@ use crate::transport::handshake::negotiation::MuxSettings;
 use crate::transport::multiplex::MuxRole;
 use crate::transport::TransportResult;
 
+#[cfg(feature = "instrument")]
+use super::reader::InboundEvent;
+#[cfg(feature = "instrument")]
+use super::responder::MuxResponder;
+#[cfg(feature = "instrument")]
+use crate::trace::TraceCollector;
+
 /// Poll context over a waker that does nothing when woken.
 pub fn noop_cx() -> Context<'static> {
 	Context::from_waker(futures::task::noop_waker_ref())
@@ -57,6 +64,27 @@ pub fn next_mux(wire: &mut mpsc::Receiver<Outbound>) -> Option<MuxEnvelope> {
 /// Every command that waits on `wire`, in queue order.
 pub fn drained(wire: &mut mpsc::Receiver<Outbound>) -> Vec<Outbound> {
 	core::iter::from_fn(|| wire.try_recv().ok()).collect()
+}
+
+#[cfg(feature = "instrument")]
+impl MuxResponder {
+	/// A server-role responder whose connection records into `trace`, the
+	/// link it answers on, and the receiver of its outbound queue. The events
+	/// of `inbound` wait on the inbound queue, which then closes.
+	pub(crate) fn traced(
+		trace: &TraceCollector,
+		inbound: Vec<InboundEvent>,
+	) -> (MuxResponder, MuxLink, mpsc::Receiver<Outbound>) {
+		let shared = MuxShared::traced(MuxRole::Server, &MuxSettings::symmetric(4), trace.share());
+
+		let (link, wire, _drained) = MuxLink::over(Arc::new(shared), 4);
+		let (mut sender, inbound_receiver) = mpsc::channel(inbound.len());
+		for event in inbound {
+			sender.try_send(event).expect("the inbound channel has room for every event");
+		}
+
+		(MuxResponder::new(inbound_receiver, link.clone(), 4), link, wire)
+	}
 }
 
 impl StreamBody {

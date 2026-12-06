@@ -160,9 +160,8 @@ async fn start_beacon_hive(
 /// `cluster`, exactly as a peer gateway would, and returns the admission
 /// status the gateway replied.
 ///
-/// - The rumor frame carries the origin's signature inside a `Gossip` relay
-///   envelope with `hop_ttl` reflood hops, so the same-origin bind holds at
-///   every hop.
+/// - The origin signs the rumor frame at `lifetime` and carries it inside a
+///   `Gossip` relay envelope, so the same-origin bind holds at every hop.
 /// - `PublishGossip` cannot serve here, because the publish plane re-creates
 ///   the rumor under the receiver's own key.
 /// - Each call creates a fresh rumor, so every call floods anew. The gateway
@@ -173,7 +172,7 @@ pub async fn flood_ad_rumor(
 	cluster: &ClusterGateway,
 	gateway_addr: impl AsRef<[u8]>,
 	advertised_types: impl IntoIterator<Item = Urn<'static>>,
-	hop_ttl: u64,
+	lifetime: u64,
 	id: impl AsRef<[u8]>,
 ) -> Result<TransitStatus, TightBeamError> {
 	let gateway_addr = gateway_addr.as_ref();
@@ -188,6 +187,7 @@ pub async fn flood_ad_rumor(
 		.compose()
 		.with_id(id)
 		.with_order(UnixMillis::now().get())
+		.with_lifetime(lifetime)
 		.with_message(GossipRumor::peer_advertisement(encode(&inner)?))
 		.build()?;
 	rumor.sign_with_provider(&identity).await?;
@@ -196,7 +196,6 @@ pub async fn flood_ad_rumor(
 		.compose()
 		.with_id(id)
 		.with_order(UnixMillis::now().get())
-		.with_lifetime(hop_ttl)
 		.with_message(ClusterRequest::Gossip(Box::new(rumor)))
 		.build()?;
 	frame.sign_with_provider(&identity).await?;
@@ -260,7 +259,7 @@ async fn flood_until_relay_trail(
 			relay,
 			claimed_addr,
 			vec![servlet_urn(type_name)],
-			2,
+			u64::from(GOSSIP_FLOOD_LIFETIME),
 			id.as_bytes(),
 		)
 		.await?;

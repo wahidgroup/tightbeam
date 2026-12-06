@@ -41,9 +41,25 @@ make bench                             # record, frame, and replay-guard benches
 make coverage                          # line coverage report in target/coverage/html
 make miri                              # decode and zeroize tests under Miri (nightly)
 make loom                              # loom models of the multiplexer atomics
+make proofs                            # Kani code proofs
 make check-semver baseline=master      # public API against a git ref
 make release version=v0.9.1            # see make help
 ```
+
+## Verification
+
+Beside its tests, the crate checks its own code three ways. [docs/testing.md](docs/testing.md) covers the framework for your own specs.
+
+| Check                                                                                                                                        | Where it lives                                                   | Run                                    |
+| -------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------- |
+| [Kani](https://model-checking.github.io/kani/) proofs of the deciders                                                                        | A `#[cfg(kani)] mod proofs` beside each decider                  | `make proofs`                          |
+| [Tamarin](https://tamarin-prover.com/) and [ProVerif](https://bblanche.gitlabpages.inria.fr/proverif/) models of the handshake and the rekey | `tightbeam/tests/tamarin/`                                       | `tightbeam/tests/tamarin/prove.sh all` |
+| State models of the colony and the multiplexer                                                                                               | A `model.rs` beside the code it drives, or the integration suite | `make test`                            |
+
+- The header of `prove.sh` lists its commands. The header of each protocol model, and the module doc of each state model, names its claims and what it leaves out.
+- A change to the handshake updates the header of each protocol model that maps its labels or message fields, or the `tamarin` suite fails. A reviewer compares the rules of the model with the code.
+- A decider that builds the crate error is too large for Kani, so a proved decider returns a refusal type of its own.
+- `make setup` installs the pinned `kani-verifier`, whose first run downloads its toolchain from GitHub with no checksum that this repository holds.
 
 ## Pull Requests
 

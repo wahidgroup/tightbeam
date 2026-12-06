@@ -16,6 +16,7 @@ use super::body::StreamBody;
 use super::flow::cap_as_usize;
 use super::link::{MuxLink, Pulse};
 use super::reader::InboundEvent;
+use super::shared::MuxShared;
 use super::sink::ReplySink;
 use crate::clock::MonotonicInstant;
 use crate::constants::DEFAULT_MUX_CANCEL_BUDGET;
@@ -302,6 +303,60 @@ impl InFlight {
 	}
 }
 
+/// The handlers in flight, by the stream each one answers.
+///
+/// A handler that the set aborts, or that the set still holds when the
+/// responder ends, never polls again, so the set drops the reply ledger of
+/// its stream. A handler that finishes drops its own.
+struct InFlightSet {
+	shared: Arc<MuxShared>,
+	handlers: HashMap<u32, InFlight>,
+}
+
+impl InFlightSet {
+	fn new(shared: Arc<MuxShared>) -> Self {
+		Self { shared, handlers: HashMap::new() }
+	}
+
+	/// The count of the handlers in flight.
+	fn len(&self) -> usize {
+		self.handlers.len()
+	}
+
+	/// Holds `handler`, which answers the stream `stream_id`.
+	fn insert(&mut self, stream_id: u32, handler: InFlight) {
+		self.handlers.insert(stream_id, handler);
+	}
+
+	/// Forgets the handler of `stream_id`, which finished.
+	fn finished(&mut self, stream_id: u32) {
+		self.handlers.remove(&stream_id);
+	}
+
+	/// Aborts the handler of `stream_id` and drops its reply ledger, and
+	/// answers whether the cancel spends the cancel budget, or [`None`] when
+	/// no handler of the stream is in flight.
+	///
+	/// The reader drops the reply ledger before it queues the cancel, and the
+	/// loop polls its handlers before its queue, so a reply can register a
+	/// fresh ledger between the two.
+	fn cancel(&mut self, stream_id: u32, pulse: &Pulse) -> Option<bool> {
+		let handler = self.handlers.remove(&stream_id)?;
+		let spends = handler.abort(pulse);
+		self.shared.finish_send_stream(stream_id);
+
+		Some(spends)
+	}
+}
+
+impl Drop for InFlightSet {
+	fn drop(&mut self) {
+		for stream_id in self.handlers.keys() {
+			self.shared.finish_send_stream(*stream_id);
+		}
+	}
+}
+
 impl MuxResponder {
 	/// Assembles the responder over the inbound event queue, at the
 	/// default cancel budget ([`DEFAULT_MUX_CANCEL_BUDGET`]).
@@ -455,7 +510,7 @@ impl MuxResponder {
 		D: Fn(u32, StreamWork) -> Fut,
 		Fut: Future<Output = TransportResult<()>> + MaybeSend,
 	{
-		let mut in_flight: HashMap<u32, InFlight> = HashMap::new();
+		let mut in_flight = InFlightSet::new(Arc::clone(self.link.shared()));
 		let mut tasks = FuturesUnordered::new();
 		let mut inbound_open = true;
 		let mut last_stream_id = 0;
@@ -469,8 +524,7 @@ impl MuxResponder {
 				ResponderEvent::Closed => inbound_open = false,
 				ResponderEvent::Aborted => {}
 				ResponderEvent::Cancelled(stream_id) => {
-					if let Some(handler) = in_flight.remove(&stream_id) {
-						let spends = handler.abort(self.link.pulse());
+					if let Some(spends) = in_flight.cancel(stream_id, self.link.pulse()) {
 						// The abort ends the handler span short of its exit,
 						// so the trail records the cancel in its place.
 						#[cfg(feature = "instrument")]
@@ -507,7 +561,7 @@ impl MuxResponder {
 					tasks.push(Abortable::new(task, registration));
 				}
 				ResponderEvent::Finished(stream_id, result) => {
-					in_flight.remove(&stream_id);
+					in_flight.finished(stream_id);
 					result?;
 				}
 			}
@@ -536,14 +590,14 @@ impl MuxResponder {
 
 #[cfg(test)]
 mod tests {
-	use core::future::pending;
+	use core::future::{pending, ready};
 	use core::time::Duration;
 
 	use super::super::fixtures::{noop_cx, poll_times};
 	use super::super::outbound::Outbound;
-	use super::super::shared::MuxShared;
 	use super::*;
 	use crate::clock::{Clock, ManualClock};
+	use crate::constants::MIN_MUX_CHUNK_SIZE;
 	use crate::testing::TestFrame;
 	use crate::transport::envelopes::MuxEnvelope;
 	use crate::transport::handshake::negotiation::MuxSettings;
@@ -592,10 +646,11 @@ mod tests {
 	#[cfg(all(pooled_mux, feature = "testing-fault", feature = "instrument"))]
 	mod gate_fault {
 		use super::super::super::fixtures::drained;
-		use super::internal_detail::{echo, gated, responder_with};
 		use super::*;
 		use crate::testing::fixtures::TestTrace;
 		use crate::trace::TraceCollector;
+		use crate::transport::multiplex::service::fixtures::{echo, gated};
+		use crate::transport::multiplex::MuxHandle;
 
 		/// The peer streams of a gate fault case, in the order the gate reads
 		/// them.
@@ -620,8 +675,8 @@ mod tests {
 				.iter()
 				.map(|stream_id| InboundEvent::Request(*stream_id, Arc::clone(&frame)));
 
-			let (responder, link, mut wire) = responder_with(trace, requests.collect());
-			let served = responder.serve_with(gated(echo(), link)).await;
+			let (responder, link, mut wire) = MuxResponder::traced(trace, requests.collect());
+			let served = responder.serve_with(gated(echo(), MuxHandle::new(link))).await;
 			served.expect("the responder serves until the inbound queue closes");
 			answered(&mut wire)
 		}
@@ -670,40 +725,20 @@ mod tests {
 		use crate::urn::Urn;
 
 		#[cfg(pooled_mux)]
-		use super::super::super::body::StreamBody;
+		use crate::policy::SessionContext;
 		#[cfg(pooled_mux)]
-		use crate::policy::{AcceptAllGate, SessionContext};
+		use crate::transport::multiplex::service::fixtures::{echo, gated};
 		#[cfg(pooled_mux)]
-		use crate::transport::multiplex::service::GatedService;
-		#[cfg(pooled_mux)]
-		use crate::transport::multiplex::{MuxDispatch, MuxHandle, MuxService};
+		use crate::transport::multiplex::MuxHandle;
 		#[cfg(pooled_mux)]
 		use crate::TightBeamError;
 
-		/// A server-role responder whose connection records into `trace`, the
-		/// link it answers on, and the receiver of its outbound queue. The
-		/// events of `inbound` wait on the inbound queue, which then closes.
-		pub(super) fn responder_with(
-			trace: &TraceCollector,
-			inbound: Vec<InboundEvent>,
-		) -> (MuxResponder, MuxLink, mpsc::Receiver<Outbound>) {
-			let shared = MuxShared::traced(MuxRole::Server, &MuxSettings::symmetric(4), trace.share());
-
-			let (link, wire, _drained) = MuxLink::over(Arc::new(shared), 4);
-			let (mut sender, inbound_receiver) = mpsc::channel(inbound.len());
-			for event in inbound {
-				sender.try_send(event).expect("the inbound channel has room for every event");
-			}
-
-			(MuxResponder::new(inbound_receiver, link.clone(), 4), link, wire)
-		}
-
-		/// Calls [`responder_with`] with one unary request on stream 1.
+		/// Calls [`MuxResponder::traced`] with one unary request on stream 1.
 		pub(super) fn responder_with_one_request(
 			trace: &TraceCollector,
 		) -> (MuxResponder, MuxLink, mpsc::Receiver<Outbound>) {
 			let request = InboundEvent::Request(1, Arc::new(TestFrame::v0(None, None)));
-			responder_with(trace, vec![request])
+			MuxResponder::traced(trace, vec![request])
 		}
 
 		/// The route steps that one served unary request records under the
@@ -745,33 +780,13 @@ mod tests {
 			events::HANDLER_EXIT,
 		];
 
-		/// The span of one handler that runs to its end.
-		#[cfg(pooled_mux)]
-		const HANDLER_SPAN: [Urn<'static>; 2] = [events::HANDLER_ENTER, events::HANDLER_EXIT];
-
-		/// Wraps `service` in an accept-all gate on the connection that `link`
-		/// serves.
-		#[cfg(pooled_mux)]
-		pub(super) fn gated(service: impl MuxService, link: MuxLink) -> GatedService<impl MuxService> {
-			let gate = Box::new(AcceptAllGate);
-			let handle = MuxHandle::new(link);
-			GatedService::new(service, gate, SessionContext::default(), handle)
-		}
-
-		/// An echo service, which serves unary calls and answers each
-		/// streaming kind with the refusal of its default method.
-		#[cfg(pooled_mux)]
-		pub(super) fn echo() -> impl MuxService {
-			|frame: Frame, _session: SessionContext| ready(Ok::<_, TightBeamError>(Some(frame)))
-		}
-
 		/// The [`GATED_STEPS`] that one gated unary request records, in order,
 		/// under the detail flag `detail`.
 		#[cfg(pooled_mux)]
 		async fn gated_trail(detail: bool) -> TransportResult<Vec<Urn<'static>>> {
 			let trace = TestTrace::with_detail(detail);
 			let (responder, link, _wire) = responder_with_one_request(&trace);
-			responder.serve_with(gated(echo(), link)).await?;
+			responder.serve_with(gated(echo(), MuxHandle::new(link))).await?;
 
 			Ok(TestTrace::trail(&trace, &GATED_STEPS))
 		}
@@ -795,37 +810,6 @@ mod tests {
 			}
 		}
 
-		/// A gated streaming call runs its handler inside the span of the
-		/// handler. The echo service refuses the streaming kind, and the
-		/// refusal runs inside the span too.
-		#[cfg(pooled_mux)]
-		#[tokio::test]
-		async fn a_streaming_call_records_its_handler_span() {
-			let trace = TestTrace::with_detail(true);
-			let (_responder, link, _wire) = responder_with(&trace, Vec::new());
-			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
-
-			let refused = MuxDispatch::streaming(&gated(echo(), link), body, StreamRoute::local()).await;
-			assert!(matches!(refused, Err(TransportError::NotServed)));
-			assert_eq!(TestTrace::trail(&trace, &HANDLER_SPAN), HANDLER_SPAN);
-		}
-
-		/// A gated duplex call runs its handler inside the span of the handler.
-		/// The echo service refuses the duplex kind, and the refusal runs
-		/// inside the span too.
-		#[cfg(pooled_mux)]
-		#[tokio::test]
-		async fn a_duplex_call_records_its_handler_span() {
-			let trace = TestTrace::with_detail(true);
-			let (_responder, link, _wire) = responder_with(&trace, Vec::new());
-			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
-
-			let reply = ReplySink::new(1, link.clone());
-			let refused = MuxDispatch::duplex(&gated(echo(), link), body, reply, StreamRoute::local()).await;
-			assert!(matches!(refused, Err(TransportError::NotServed)));
-			assert_eq!(TestTrace::trail(&trace, &HANDLER_SPAN), HANDLER_SPAN);
-		}
-
 		/// A peer cancel of a stream whose handler runs closes the span of that
 		/// handler with the record of the cancel.
 		#[cfg(pooled_mux)]
@@ -833,9 +817,9 @@ mod tests {
 		async fn a_peer_cancel_closes_the_handler_span_with_its_record() -> crate::testing::TestResult {
 			let trace = TestTrace::with_detail(true);
 			let request = InboundEvent::Request(1, Arc::new(TestFrame::v0(None, None)));
-			let (responder, link, _wire) = responder_with(&trace, vec![request, InboundEvent::Cancel(1)]);
+			let (responder, link, _wire) = MuxResponder::traced(&trace, vec![request, InboundEvent::Cancel(1)]);
 			let stalled = |_frame: Frame, _session: SessionContext| pending::<Result<Option<Frame>, TightBeamError>>();
-			responder.serve_with(gated(stalled, link)).await?;
+			responder.serve_with(gated(stalled, MuxHandle::new(link))).await?;
 
 			let kept = [events::HANDLER_ENTER, events::HANDLER_EXIT, events::MUX_STREAM_CANCELLED];
 			let cancelled = [events::HANDLER_ENTER, events::MUX_STREAM_CANCELLED];
@@ -850,7 +834,7 @@ mod tests {
 	mod outcomes {
 		use futures::future::ready;
 
-		use super::internal_detail::{responder_with, responder_with_one_request};
+		use super::internal_detail::responder_with_one_request;
 		use super::*;
 		use crate::testing::fixtures::TestTrace;
 		use crate::trace::TraceCollector;
@@ -858,9 +842,9 @@ mod tests {
 		#[cfg(pooled_mux)]
 		use super::super::super::body::StreamBody;
 		#[cfg(pooled_mux)]
-		use super::internal_detail::{echo, gated};
+		use crate::transport::multiplex::service::fixtures::{echo, gated, Denying};
 		#[cfg(pooled_mux)]
-		use crate::transport::multiplex::{CallContext, MuxDispatch, MuxService};
+		use crate::transport::multiplex::{CallContext, MuxHandle, MuxService};
 		#[cfg(pooled_mux)]
 		use crate::TightBeamError;
 
@@ -890,51 +874,13 @@ mod tests {
 			let trace = TraceCollector::new();
 			let frame = Arc::new(TestFrame::v0(None, None));
 			let requests = [1, 3, 5, 7, 9].map(|stream_id| InboundEvent::Request(stream_id, Arc::clone(&frame)));
-			let (responder, _link, _wire) = responder_with(&trace, requests.into());
+			let (responder, _link, _wire) = MuxResponder::traced(&trace, requests.into());
 
 			let mut serve = Box::pin(responder.serve(|_frame| pending::<ResponsePackage>()));
 			poll_times(&mut serve, 8);
 
 			let refused = label(TransitStatus::ResourceExhausted);
 			assert_eq!(TestTrace::labels(&trace, events::MUX_STREAM_REFUSED), [refused]);
-		}
-
-		/// The refusal of every handler of [`Denying`].
-		#[cfg(pooled_mux)]
-		fn denied() -> TightBeamError {
-			TransportError::from(TransitStatus::PermissionDenied).into()
-		}
-
-		/// A service whose every handler fails with `PermissionDenied`.
-		#[cfg(pooled_mux)]
-		struct Denying;
-
-		#[cfg(pooled_mux)]
-		impl MuxService for Denying {
-			fn unary(
-				&self,
-				_frame: Frame,
-				_cx: CallContext,
-			) -> impl Future<Output = Result<Option<Frame>, TightBeamError>> + Send {
-				ready(Err(denied()))
-			}
-
-			fn streaming(
-				&self,
-				_body: StreamBody,
-				_cx: CallContext,
-			) -> impl Future<Output = Result<Option<Frame>, TightBeamError>> + Send {
-				ready(Err(denied()))
-			}
-
-			fn duplex(
-				&self,
-				_body: StreamBody,
-				_reply: ReplySink,
-				_cx: CallContext,
-			) -> impl Future<Output = Result<(), TightBeamError>> + Send {
-				ready(Err(denied()))
-			}
 		}
 
 		/// A gated unary call whose handler fails records the failure, with
@@ -944,38 +890,7 @@ mod tests {
 		async fn a_unary_call_whose_handler_fails_records_the_failure() -> crate::testing::TestResult {
 			let trace = TraceCollector::new();
 			let (responder, link, _wire) = responder_with_one_request(&trace);
-			responder.serve_with(gated(Denying, link)).await?;
-
-			let failed = label(TransitStatus::PermissionDenied);
-			assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
-			Ok(())
-		}
-
-		/// A gated streaming call whose handler fails records the failure,
-		/// with the status that the call answers.
-		#[cfg(pooled_mux)]
-		#[tokio::test]
-		async fn a_streaming_call_whose_handler_fails_records_the_failure() -> crate::testing::TestResult {
-			let trace = TraceCollector::new();
-			let (_responder, link, _wire) = responder_with(&trace, Vec::new());
-			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
-			MuxDispatch::streaming(&gated(Denying, link), body, StreamRoute::local()).await?;
-
-			let failed = label(TransitStatus::PermissionDenied);
-			assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
-			Ok(())
-		}
-
-		/// A gated duplex call whose handler fails records the failure, with
-		/// the status that the call answers.
-		#[cfg(pooled_mux)]
-		#[tokio::test]
-		async fn a_duplex_call_whose_handler_fails_records_the_failure() -> crate::testing::TestResult {
-			let trace = TraceCollector::new();
-			let (_responder, link, _wire) = responder_with(&trace, Vec::new());
-			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
-			let reply = ReplySink::new(1, link.clone());
-			MuxDispatch::duplex(&gated(Denying, link), body, reply, StreamRoute::local()).await?;
+			responder.serve_with(gated(Denying, MuxHandle::new(link))).await?;
 
 			let failed = label(TransitStatus::PermissionDenied);
 			assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
@@ -990,8 +905,8 @@ mod tests {
 			let trace = TraceCollector::new();
 			let (body, _forwarder, _notes) = StreamBody::fixture(1, 4);
 			let open = InboundEvent::StreamOpen(1, MuxStreamKind::Streaming, Box::new(body), StreamRoute::local());
-			let (responder, link, _wire) = responder_with(&trace, vec![open]);
-			responder.serve_with(gated(echo(), link)).await?;
+			let (responder, link, _wire) = MuxResponder::traced(&trace, vec![open]);
+			responder.serve_with(gated(echo(), MuxHandle::new(link))).await?;
 
 			let refused = label(TransitStatus::Unimplemented);
 			assert_eq!(TestTrace::labels(&trace, events::MUX_STREAM_REFUSED), [refused]);
@@ -1022,7 +937,7 @@ mod tests {
 		async fn a_handler_that_answers_unimplemented_records_its_failure() -> crate::testing::TestResult {
 			let trace = TraceCollector::new();
 			let (responder, link, _wire) = responder_with_one_request(&trace);
-			responder.serve_with(gated(Unimplementing, link)).await?;
+			responder.serve_with(gated(Unimplementing, MuxHandle::new(link))).await?;
 
 			let failed = label(TransitStatus::Unimplemented);
 			assert_eq!(TestTrace::labels(&trace, events::HANDLER_FAILED), [failed]);
@@ -1123,5 +1038,78 @@ mod tests {
 			past_a_third_of_a_short_deadline => (Duration::from_millis(900), Duration::from_millis(500)),
 			past_the_cap_under_a_long_deadline => (Duration::from_secs(30), Duration::from_secs(2)),
 		}
+	}
+
+	/// A responder with `cancel_budget` cancels left, whose handler answers
+	/// each request with a reply of more chunks than the initial credit of its
+	/// stream carries, so each reply parks on credit. The fixture returns the
+	/// responder at its serve, the sender of its inbound queue, its shared
+	/// state, and the receiver of its outbound queue.
+	fn parking_responder(
+		cancel_budget: u32,
+	) -> (
+		impl Future<Output = TransportResult<()>>,
+		mpsc::Sender<InboundEvent>,
+		Arc<MuxShared>,
+		mpsc::Receiver<Outbound>,
+	) {
+		let settings = MuxSettings::symmetric(4)
+			.with_initial_credit(1)
+			.with_chunk_size(MIN_MUX_CHUNK_SIZE);
+
+		let (outbound, wire) = mpsc::channel(8);
+		let shared = MuxShared::fixture(MuxRole::Server, &settings);
+		let (link, _drained) = MuxLink::new(Arc::clone(&shared), outbound, Pulse::fixture());
+		let (inbound, inbound_receiver) = mpsc::channel(4);
+		let mut responder = MuxResponder::new(inbound_receiver, link, 4);
+		responder.set_cancel_budget(cancel_budget);
+
+		// The reply spans more chunks than its initial credit carries.
+		let content = "x".repeat(4096);
+		let reply = ResponsePackage::new(TransitStatus::Ok, Some(TestFrame::v0(Some(&content), None)));
+		let served = responder.serve(move |_frame| ready(reply.clone()));
+		(served, inbound, shared, wire)
+	}
+
+	/// A reply that parks on credit holds its ledger when the cancel of its
+	/// stream reaches the responder, as a reply that registered after the
+	/// reader dropped the ledger does. The abort of its handler drops that
+	/// ledger, so no owed record outlives the stream.
+	#[test]
+	fn the_abort_of_a_reply_drops_its_ledger() {
+		let (served, mut inbound, shared, _wire) = parking_responder(DEFAULT_MUX_CANCEL_BUDGET);
+		let mut served = Box::pin(served);
+		let request = InboundEvent::Request(1, Arc::new(TestFrame::v0(None, None)));
+		assert!(inbound.try_send(request).is_ok());
+		poll_times(&mut served, 4);
+
+		let owed_before_the_abort = shared.unsent_chunks();
+		assert!(inbound.try_send(InboundEvent::Cancel(1)).is_ok());
+		poll_times(&mut served, 2);
+		assert_eq!((owed_before_the_abort > 0, shared.unsent_chunks()), (true, 0));
+	}
+
+	/// A responder that the cancel budget ends drops the ledger of each reply
+	/// still in flight, so no owed record outlives the responder. The cancel
+	/// drops the ledger of its own stream, and the end drops the other.
+	#[test]
+	fn the_end_of_the_responder_drops_each_ledger_in_flight() {
+		let (served, mut inbound, shared, _wire) = parking_responder(0);
+		let mut served = Box::pin(served);
+		for stream_id in [1, 3] {
+			let request = InboundEvent::Request(stream_id, Arc::new(TestFrame::v0(None, None)));
+			assert!(inbound.try_send(request).is_ok());
+		}
+
+		poll_times(&mut served, 4);
+
+		let owed_before_the_end = shared.unsent_chunks();
+		assert!(inbound.try_send(InboundEvent::Cancel(1)).is_ok());
+
+		let ended = served.as_mut().poll(&mut noop_cx());
+		assert_eq!(
+			(owed_before_the_end > 0, ended.is_ready(), shared.unsent_chunks()),
+			(true, true, 0)
+		);
 	}
 }

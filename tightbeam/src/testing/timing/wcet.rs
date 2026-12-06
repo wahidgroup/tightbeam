@@ -166,14 +166,6 @@ impl TypeBuilder<WcetConfig> for WcetConfigBuilder {
 }
 
 #[cfg(test)]
-impl WcetConfig {
-	/// A bound of `millis` milliseconds on the longest measured duration.
-	pub(crate) fn of_millis(millis: u64) -> Self {
-		WcetConfig { duration: Duration::from_millis(millis), percentile: None }
-	}
-}
-
-#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::testing::TestResult;

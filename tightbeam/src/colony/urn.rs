@@ -596,6 +596,18 @@ mod tests {
 		}
 	}
 
+	// An advertisement names bare servlet types alone, so a list that holds
+	// an instance locator refuses as a whole.
+	crate::tb_cases! {
+		fn advertised_types_admit_bare_types_alone((types, admitted): (Vec<Urn<'static>>, bool)) {
+			assert_eq!(ColonyNamespace::default().all_bare_servlet_types(&types), admitted);
+		}
+		cases {
+			bare => (vec![ColonyNamespace::servlet_fixture("ping")], true),
+			instance => (vec![ColonyNamespace::instance_fixture("ping", "127.0.0.1:1")], false),
+		}
+	}
+
 	fn hive(namespace: &ColonyNamespace, addr: &(impl AsRef<str> + ?Sized)) -> Urn<'static> {
 		let addr = addr.as_ref();
 		namespace.hive(addr).expect("test locators satisfy the mint grammar")

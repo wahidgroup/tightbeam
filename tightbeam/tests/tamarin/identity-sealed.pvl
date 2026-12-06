@@ -1,0 +1,8 @@
+(* The key of the closing derives below hs, as the code derives it, and the
+   server answers each closing alike. *)
+
+const accepted: bitstring.
+
+letfun closing_key(k: bitstring) = k.
+letfun accepts_identified() = accepted.
+letfun accepts_settled() = accepted.

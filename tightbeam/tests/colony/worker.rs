@@ -1,5 +1,6 @@
 //! The integration tests of the Worker: its environment syntax in
-//! `tb_scenario!`, its resolution by type, and its drain.
+//! `tb_scenario!`, its queue, its configuration, and its receptor gate under
+//! `test_worker!`, its resolution by type, and its drain.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
@@ -11,8 +12,9 @@ use tokio::task::JoinHandle;
 use tightbeam::clock::{Clock, ManualClock};
 use tightbeam::colony::hive::{Hive, HiveConfig, HiveRuntime};
 use tightbeam::colony::servlet::ServletConfig;
-use tightbeam::colony::worker::Worker;
+use tightbeam::colony::worker::{Worker, WorkerRelayError};
 use tightbeam::der::Sequence;
+use tightbeam::policy::{ReceptorPolicy, TransitStatus};
 use tightbeam::testing::{ScenarioConfig, WorkerEnv};
 use tightbeam::trace::TraceCollector;
 use tightbeam::transport::tcp::r#async::TokioListener;
@@ -20,7 +22,7 @@ use tightbeam::transport::tcp::TightBeamSocketAddr;
 use tightbeam::transport::{ClientBuilder, ConnectionBuilder, TransportError, TransportFailure};
 use tightbeam::urn::Urn;
 use tightbeam::Beamable;
-use tightbeam::{compose, exactly, servlet, tb_assert_spec, tb_scenario, worker, Frame, TightBeamError};
+use tightbeam::{compose, exactly, servlet, tb_assert_spec, tb_scenario, test_worker, worker, Frame, TightBeamError};
 
 use crate::common::hive::servlet_urn;
 use crate::common::poll::joined;
@@ -139,6 +141,108 @@ tb_scenario! {
 	}
 }
 
+/// A receptor gate that admits a `PING` alone.
+///
+/// A receptor gate is an implementor's own, so the test names one.
+#[derive(Default)]
+struct PingGate;
+
+impl ReceptorPolicy<PingMessage> for PingGate {
+	fn evaluate(&self, maybe_ping: &PingMessage) -> TransitStatus {
+		if maybe_ping.content == "PING" {
+			TransitStatus::Ok
+		} else {
+			TransitStatus::PermissionDenied
+		}
+	}
+}
+
+worker! {
+	name: LuckyNumberDeterminer<PingMessage, bool>,
+	config: {
+		lotto_number: u32,
+	},
+	handle: |message, _trace, config| async move {
+		message.lucky_number == config.lotto_number
+	}
+}
+
+worker! {
+	name: PingPongWorker<PingMessage, PongMessage>,
+	policies: {
+		with_receptor_gate: [PingGate]
+	},
+	handle: |_message, _trace| async move {
+		PongMessage {
+			result: "PONG".to_string(),
+		}
+	}
+}
+
+/// A request of `content` that names `lucky_number`.
+fn request(content: &str, lucky_number: u32) -> Arc<PingMessage> {
+	Arc::new(PingMessage { content: content.to_string(), lucky_number })
+}
+
+/// A lotto worker whose winning number is 42.
+fn lotto() -> LuckyNumberDeterminer {
+	LuckyNumberDeterminer::new(LuckyNumberDeterminerConfig { lotto_number: 42 })
+}
+
+/// Relays `number` to the lotto `worker`, and asserts that the worker
+/// judges it a winner exactly when `wins` holds.
+async fn judges(worker: &LuckyNumberDeterminer, number: u32, wins: bool) -> TestResult {
+	let verdict = worker.relay(request("PING", number)).await?;
+	assert_eq!(verdict, wins);
+	Ok(())
+}
+
+// A worker that names no queue bound queues 64 requests.
+test_worker! {
+	name: a_lucky_number_worker_queues_the_default_64_requests,
+	setup: || lotto(),
+	assertions: |worker| async move {
+		assert_eq!(worker.queue_capacity(), 64);
+		Ok(())
+	}
+}
+
+// The lotto worker judges its winning number a winner.
+test_worker! {
+	name: a_lucky_number_worker_judges_the_winning_number_a_winner,
+	setup: || lotto(),
+	assertions: |worker| judges(worker, 42, true)
+}
+
+// The lotto worker judges another number a loser.
+test_worker! {
+	name: a_lucky_number_worker_judges_another_number_a_loser,
+	setup: || lotto(),
+	assertions: |worker| judges(worker, 7, false)
+}
+
+// The gate admits a PING, and the handler answers PONG.
+test_worker! {
+	name: a_ping_pong_worker_answers_a_ping,
+	setup: || PingPongWorker::new(()),
+	assertions: |worker| async move {
+		let response = worker.relay(request("PING", 42)).await?;
+		assert_eq!(response, PongMessage { result: "PONG".to_string() });
+		Ok(())
+	}
+}
+
+// The gate refuses other content, so the relay reads `Rejected`.
+test_worker! {
+	name: a_ping_pong_worker_refuses_other_content,
+	setup: || PingPongWorker::new(()),
+	assertions: |worker| async move {
+		let relayed = worker.relay(request("PONG", 42)).await;
+		assert!(matches!(relayed, Err(WorkerRelayError::Rejected(_))));
+		Ok(())
+	}
+}
+
 /// The `Shared` worker of one module, which answers the length of the
 /// content of each message.
 mod first {
@@ -186,10 +290,12 @@ async fn two_worker_types_under_one_name_both_resolve() -> TestResult {
 		.with_worker(second::Shared::new(()))
 		.allow_cleartext()
 		.build();
-	let servlet = SharedNameServlet::start(Arc::new(TraceCollector::new()), config).await?;
 
+	let servlet = SharedNameServlet::start(Arc::new(TraceCollector::new()), config).await?;
 	let reply = ping(*servlet.addr()).await?;
+
 	servlet.stop();
+
 	let answer = reply.map(|frame| frame.decode_message::<PongMessage>()).transpose()?;
 	assert_eq!(answer, Some(PongMessage { result: "4/5".into() }));
 	Ok(())

@@ -190,9 +190,12 @@ pub enum GossipRumorKind {
 /// - The rumor frame's `metadata.id` is the rumor identity, and its
 ///   `metadata.order` the issue time in Unix milliseconds (§5.7.1 permits a
 ///   time-based order). The origin gateway copies both from the publish frame.
-/// - Hop state, such as the remaining flood radius, MUST stay outside the
-///   rumor frame. It travels in the `metadata.lifetime` of the outer relay
-///   frame, which each relay rebuilds and re-signs.
+/// - The rumor frame's `metadata.lifetime`, a field of V2 and later, MUST
+///   carry the reach that the origin chose, by the rule of
+///   [`GOSSIP_FLOOD_LIFETIME`]. The origin signature binds it, so no relay can
+///   change it (CWE-345).
+///
+/// [`GOSSIP_FLOOD_LIFETIME`]: crate::constants::GOSSIP_FLOOD_LIFETIME
 #[derive(Debug, Beamable, Clone, PartialEq)]
 pub struct GossipRumor {
 	/// The opaque payload: an application payload for the ingress policy, or
@@ -1078,12 +1081,10 @@ mod tests {
 	use crate::builder::{FrameBuilder, TypeBuilder};
 	use crate::clock::ManualClock;
 	use crate::colony::urn::ColonyNamespace;
-	use crate::colony::work::ClusterWorkResponse;
 	use crate::crypto::hash::Sha3_256;
 	use crate::der::{DecodeOwned, Encode, ErrorKind, Tag, TagNumber};
 	use crate::tb_cases;
 	use crate::testing::fixtures::{der_round_trip, TestClock};
-	use crate::testing::TestResult;
 	use crate::utils::{decode, encode};
 
 	/// An issue clock over a manual clock, beside that clock.
@@ -1124,12 +1125,6 @@ mod tests {
 	/// The DER of [`work_request`], with no envelope tag around it.
 	fn work_request_der() -> Vec<u8> {
 		encode(&work_request()).expect("the fixture request encodes")
-	}
-
-	/// The `Ok` work response whose payload is the encoding of
-	/// [`work_frame`].
-	fn ok_response() -> ClusterWorkResponse {
-		ClusterWorkResponse::ok(encode(&work_frame()).expect("the fixture frame encodes"))
 	}
 
 	/// A V1 frame whose body is `body`, beside the frame integrity digest that
@@ -1255,57 +1250,6 @@ mod tests {
 			},
 			empty => GossipWant { want: vec![], pex: vec![] },
 		}
-	}
-
-	// The status and the payload of a work response are the ones its
-	// constructor names, from owned bytes or a byte slice.
-	tb_cases! {
-		fn a_work_response_carries((response, status, payload): (ClusterWorkResponse, TransitStatus, Option<Vec<u8>>)) {
-			assert_eq!((response.status, response.payload), (status, payload));
-		}
-		cases {
-			ok_of_owned_bytes => (ClusterWorkResponse::ok(b"test".to_vec()), TransitStatus::Ok, Some(b"test".to_vec())),
-			ok_of_a_byte_slice => (ClusterWorkResponse::ok(b"test"), TransitStatus::Ok, Some(b"test".to_vec())),
-			err => (ClusterWorkResponse::err(TransitStatus::PermissionDenied), TransitStatus::PermissionDenied, None),
-		}
-	}
-
-	// An `Ok` response yields the frame its payload encodes, and a refusal
-	// yields none.
-	tb_cases! {
-		fn a_work_response_into_frame_yields_its_payload((response, frame): (ClusterWorkResponse, Option<Frame>))
-			-> TestResult
-		{
-			let yielded = response.into_frame()?;
-			assert_eq!(yielded, frame);
-			Ok(())
-		}
-		cases {
-			ok => (ok_response(), Some(work_frame())),
-			err => (ClusterWorkResponse::err(TransitStatus::Unavailable), None),
-		}
-	}
-
-	/// An `Ok` work response serves the frame its payload encodes.
-	#[test]
-	fn work_response_served_yields_frame() -> TestResult {
-		let served = ok_response().served()?;
-		assert_eq!(served, work_frame());
-		Ok(())
-	}
-
-	/// A refusal serves as a work refusal that names its status.
-	#[test]
-	fn work_response_served_maps_refusal_to_work_refused() {
-		let served = ClusterWorkResponse::err(TransitStatus::Unavailable).served();
-		assert!(matches!(served, Err(TightBeamError::WorkRefused(TransitStatus::Unavailable))));
-	}
-
-	/// An `Ok` work response with no payload serves no frame.
-	#[test]
-	fn work_response_served_rejects_ok_without_payload() {
-		let response = ClusterWorkResponse { status: TransitStatus::Ok, payload: None };
-		assert!(matches!(response.served(), Err(TightBeamError::MissingResponse)));
 	}
 
 	/// The DER of `value`, beside what that DER decodes to.

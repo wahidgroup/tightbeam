@@ -54,7 +54,7 @@ impl AdmittedRegistration {
 	/// 1. The hive address MUST yield an exact hive identity URN.
 	/// 2. The protocol MUST parse the hive address to dial. The heartbeat dials
 	///    that address, so a hive whose address no dial reaches would register,
-	///    get no heartbeat, and leave by silent eviction.
+	///    fail every heartbeat, and hold its routes until its lease ends.
 	/// 3. Each servlet MUST name the address beside it as its locator, so no
 	///    servlet advertises one address under the identity of another.
 	///

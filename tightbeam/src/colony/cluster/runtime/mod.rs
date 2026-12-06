@@ -113,6 +113,23 @@ impl LoopFault {
 		let recorded = trace.emit_marker_with_evidence(CLUSTER_LOOP_POISONED, || Some(error.to_string()));
 		drop(recorded);
 	}
+
+	/// Records on `trace` a registry fault that clears, so the loop that met
+	/// it runs on, and answers every other fault, which ends the loop.
+	///
+	/// # Errors
+	///
+	/// - [`LoopFault`] -- a runtime fault, a registry fault that never clears
+	///   ([`ClusterError::clears`]), or a trace that refuses the record.
+	pub(crate) fn outlast(self, trace: &TraceCollector) -> Result<(), LoopFault> {
+		match self {
+			Self::Registry(error) if error.clears() => {
+				trace.emit_marker_with_evidence(CLUSTER_LOOP_POISONED, || Some(error.to_string()))?;
+				Ok(())
+			}
+			Self::Registry(_) | Self::Runtime(_) => Err(self),
+		}
+	}
 }
 
 impl From<TightBeamError> for LoopFault {
@@ -243,6 +260,67 @@ where
 	}
 }
 
+impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
+	/// The request context of a gateway under `config`, which records on
+	/// `trace` and files each record that no credential backs on the
+	/// connection trace of `trace`.
+	///
+	/// [`Cluster::start`] builds the context of its gateway here.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`ColonyConfig::new`] -- the clock parks its thread, or
+	///   the ingress is no bare servlet type of the namespace.
+	pub(crate) fn new(config: ClusterConfig, trace: Arc<TraceCollector>) -> Result<Self, ClusterError> {
+		// The freshness window clamps to journal retention before `Arc` wraps
+		// the config, which fixes the window for its lifetime.
+		let config = {
+			let mut config = config;
+			config.gossip.clamp_to_retention();
+
+			// The certificate and the namespace stay writable until here,
+			// so membership binds to the pair this gateway serves.
+			config.bind_colony_membership();
+			config
+		};
+
+		// The gossip section stays writable until here as well, so the context
+		// mints the ingress key once, under the namespace of this gateway, and
+		// refuses an ingress that the namespace does not route.
+		let config = ColonyConfig::<P>::new(config)?;
+
+		let control_window = config.control_freshness_window;
+		let heartbeat = &config.heartbeat;
+		let registry = HiveRegistry::new(heartbeat.timeout, heartbeat.max_failures, Arc::clone(&config.clock));
+		let registry = Arc::new(registry);
+		let routes = ServletRegistry::new(config.pheromone.clone(), Arc::clone(&config.clock))
+			.with_ad_tombstone_window(control_window);
+
+		let servlet_registry = Arc::new(routes);
+		let pools = config.tls.pools::<P>(&config.pool_config, &config.clock, &trace);
+		let hive_plane = HivePlane::new(pools.hive, Arc::clone(&trace));
+		let peer_plane = hive_plane.peers(pools.peer, config.clone());
+
+		let replay_guard = GatewayReplayGuard::new(control_window, Arc::clone(&config.clock));
+		// Records that no credential backs stay off the audit trace (CWE-778).
+		let connections = Arc::new(trace.connections());
+
+		Ok(Self {
+			registry,
+			servlet_registry,
+			admission: Arc::new(Mutex::new(())),
+			config,
+			hive_plane,
+			peer_plane,
+			trace,
+			connections,
+			replay_guard,
+			tasks: TaskGroup::default(),
+			ledgers: Arc::default(),
+		})
+	}
+}
+
 impl<P, E> Cluster for ClusterGateway<P, E>
 where
 	P: GatewayColonyProtocol,
@@ -252,26 +330,8 @@ where
 	type Address = P::Address;
 
 	async fn start(trace: Arc<TraceCollector>, config: ClusterConfig) -> Result<Self, TightBeamError> {
-		// The freshness window MUST stay within journal retention (CWE-294).
-		// The clamp runs before `Arc` wraps the config, which fixes the window
-		// for its lifetime.
-		let config = {
-			let mut config = config;
-			let retention = config.gossip.journal.retention();
-			if config.gossip.seen_ttl > retention {
-				config.gossip.seen_ttl = retention;
-			}
-
-			// The certificate and the namespace stay writable until here,
-			// so membership binds to the pair this gateway serves.
-			config.bind_colony_membership();
-			config
-		};
-
-		// The gossip section stays writable until here as well, so the start
-		// mints the ingress key once, under the namespace of this gateway, and
-		// refuses an ingress that the namespace does not route.
-		let config = ColonyConfig::<P>::new(config)?;
+		let ctx = GatewayRuntimeCtx::<P>::new(config, Arc::clone(&trace))?;
+		let (config, tasks) = (ctx.config.clone(), ctx.tasks.clone());
 
 		// The `colony` feature enables `x509`, so the gateway always serves
 		// TLS.
@@ -283,35 +343,6 @@ where
 		let (listener, addr) = P::bind_with(bind_addr, config.tls.accept_encryption())
 			.await
 			.map_err(TightBeamError::transport)?;
-
-		let control_window = config.control_freshness_window;
-		let registry = Arc::new(HiveRegistry::new(config.heartbeat.timeout, Arc::clone(&config.clock)));
-		let routes = ServletRegistry::new(config.pheromone.clone(), Arc::clone(&config.clock))
-			.with_ad_tombstone_window(control_window);
-
-		let servlet_registry = Arc::new(routes);
-		let pools = config.tls.pools::<P>(&config.pool_config, &config.clock, &trace);
-		let hive_plane = HivePlane::new(pools.hive, Arc::clone(&trace));
-		let peer_plane = hive_plane.peers(pools.peer, config.clone());
-
-		let replay_guard_for_server = GatewayReplayGuard::new(control_window, Arc::clone(&config.clock));
-		let tasks = TaskGroup::default();
-
-		// Records that no credential backs stay off the audit trace (CWE-778).
-		let connections = Arc::new(trace.connections());
-		let ctx = GatewayRuntimeCtx {
-			registry: Arc::clone(&registry),
-			servlet_registry: Arc::clone(&servlet_registry),
-			admission: Arc::new(Mutex::new(())),
-			config: config.clone(),
-			hive_plane: hive_plane.clone(),
-			peer_plane,
-			trace: Arc::clone(&trace),
-			connections: Arc::clone(&connections),
-			replay_guard: replay_guard_for_server,
-			tasks: tasks.clone(),
-			ledgers: Arc::default(),
-		};
 
 		// Bind every configured accept plane before any accept loop spawns.
 		// An edge parse or bind failure then returns `Err` before the colony
@@ -351,19 +382,20 @@ where
 
 		tasks.adopt(ctx.clone().spawn_evaporation(relay_trail_ttl));
 		tasks.adopt(ctx.clone().spawn_advertise(gateway_addr));
+		tasks.adopt(ctx.clone().spawn_delivery_retry());
 
 		Ok(Self {
-			registry,
-			servlet_registry,
+			registry: Arc::clone(&ctx.registry),
+			servlet_registry: Arc::clone(&ctx.servlet_registry),
 			config,
-			hive_plane,
+			hive_plane: ctx.hive_plane.clone(),
 			server_handle: Some(server_handle),
 			edge_handle,
 			tasks,
 			addr,
 			edge_addr,
 			trace,
-			connections,
+			connections: Arc::clone(&ctx.connections),
 		})
 	}
 
@@ -768,22 +800,8 @@ impl<P: GatewayColonyProtocol> GatewayRuntimeCtx<P> {
 mod tests {
 	use super::*;
 	use crate::colony::cluster::ClusterTlsConfig;
-	use crate::crypto::profiles::DefaultCryptoProvider;
-	use crate::crypto::x509::KeyPurposes;
-	use crate::testing::fixtures::TestIdentity;
+	use crate::tb_cases;
 	use crate::testing::TestResult;
-
-	/// The accept planes hold the gateway's identity to the purposes its TLS
-	/// config names, so the transport and the colony read one purpose set.
-	#[test]
-	fn the_accept_planes_take_the_configured_key_purposes() -> TestResult {
-		let configured = KeyPurposes { server: KeyPurposes::HOUSE.client, ..KeyPurposes::HOUSE };
-		let tls = ClusterTlsConfig::from_identity(TestIdentity::insecure_fixed(), configured)?;
-
-		let accept = tls.accept_encryption::<DefaultCryptoProvider>();
-		assert_eq!(accept.key_purposes, configured);
-		Ok(())
-	}
 
 	/// The cluster error of a gateway start that `started` refused.
 	fn cluster_error<T>(started: Result<T, TightBeamError>) -> ClusterError {
@@ -823,6 +841,25 @@ mod tests {
 			ClusterError::UnknownServletType(named) if named == b"urn:tightbeam::servlet:feed"
 		));
 		Ok(())
+	}
+
+	/// A step that builds one fault of a loop.
+	type Fault = fn() -> LoopFault;
+
+	// A loop outlasts a registry fault that clears, on the record, and ends at
+	// a poisoned lock or a runtime fault, which the end of the loop records.
+	tb_cases! {
+		fn a_loop_outlasts_a_fault_that_clears_alone((fault, outlasts): (Fault, bool)) {
+			let trace = TraceCollector::new();
+			let outlasted = fault().outlast(&trace);
+			let recorded = trace.recorded(&CLUSTER_LOOP_POISONED);
+			assert_eq!((outlasted.is_ok(), recorded), (outlasts, usize::from(outlasts)));
+		}
+		cases {
+			an_unavailable_journal_clears => (|| LoopFault::Registry(ClusterError::GossipJournalUnavailable), true),
+			a_poisoned_lock_stays => (|| LoopFault::Registry(ClusterError::LockPoisoned), false),
+			a_runtime_fault_stays => (|| LoopFault::Runtime(TightBeamError::ChannelClosed), false),
+		}
 	}
 
 	/// A runtime fault passes up to the caller of a request, so the request
@@ -870,9 +907,9 @@ mod tests {
 		assert_eq!(audited.counts(CLUSTER_GATE_BLOCKED), (0, 1));
 	}
 
-	/// The request context ages the tombstone of a withdrawn advertisement on
-	/// the control freshness window of its gateway, as the start does, so a
-	/// replay of the older advertisement stays refused for that window
+	/// The request context that the start builds ages the tombstone of a
+	/// withdrawn advertisement on the control freshness window of its gateway,
+	/// so a replay of the older advertisement stays refused for that window
 	/// (CWE-294). The advertisement is a minute old, past the default window.
 	#[test]
 	fn a_withdrawal_tombstone_lasts_the_control_freshness_window() -> TestResult {

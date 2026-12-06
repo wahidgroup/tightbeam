@@ -14,6 +14,7 @@ use crate::Message;
 ///
 /// [`UnsupportedField`]: crate::TightBeamError::UnsupportedField
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum GatedField {
 	/// Message Integrity (MI) in `Metadata.integrity`.
 	MessageIntegrity,
@@ -119,5 +120,33 @@ mod tests {
 			the_argument_is_later => (Version::V0, Version::V3, Version::V3),
 			both_are_one_version => (Version::V1, Version::V1, Version::V1),
 		}
+	}
+}
+
+/// Code proofs of the version gate, which `cargo kani` runs over every version
+/// and every gated field.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// A version allows a field from the field's first version on, so a later
+	/// version never forbids a field that an earlier one allows.
+	#[kani::proof]
+	fn a_later_version_allows_every_field_an_earlier_one_allows() {
+		let earlier: Version = kani::any();
+		let later: Version = kani::any();
+		let field: GatedField = kani::any();
+
+		kani::assume(earlier <= later);
+
+		assert!(!earlier.allows(field) || later.allows(field));
+	}
+
+	/// The base version carries no gated field, so every gated field names a
+	/// later first version.
+	#[kani::proof]
+	fn the_base_version_carries_no_gated_field() {
+		let field: GatedField = kani::any();
+		assert!(!Version::V0.allows(field));
 	}
 }

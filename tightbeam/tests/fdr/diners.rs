@@ -27,7 +27,7 @@ pub(crate) const THINKS: Urn<'static> = tightbeam::urn!("test", "event:diners/th
 /// The bound of an exploration, which covers two cycles and the start of a
 /// third. A walk keeps each target of the event it takes, so its work doubles
 /// at each nondeterministic edge, and the default bound of 128 spends the state
-/// budget of a walk and leaves the deadlock check undecided.
+/// budget of a walk, which then leaves its seed uncompleted.
 const WALK_DEPTH: usize = 18;
 
 /// The builder of a philosophers process.

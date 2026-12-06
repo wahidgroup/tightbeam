@@ -447,6 +447,15 @@ where
 			}
 		}
 
+		// The seeds sample the choices of the subject, so a search of every
+		// reached state decides each freedom that they left unrefuted, on any
+		// exploration engine.
+		if self.asserts_freedom() {
+			if let Some(reached) = subject.reached_freedom() {
+				self.verdict.decide_reached(reached);
+			}
+		}
+
 		self.check_determinism();
 
 		#[cfg(feature = "testing-fmea")]
@@ -602,9 +611,9 @@ where
 	/// What one refinement model decided across every spec.
 	///
 	/// A check that ran out of budget decides [`Decision::Unknown`], because it
-	/// holds neither a counterexample nor a finished search. A truncated
-	/// enumeration decides the same way, because refinement quantifies over
-	/// every trace of the subject.
+	/// holds neither a counterexample nor a finished search. A checker that
+	/// holds within its bounds alone decides the same way, because refinement
+	/// quantifies over every trace of the subject.
 	fn check_refinement_for_specs<W, F, G>(
 		&mut self,
 		specs: impl AsRef<[Process]>,
@@ -719,7 +728,7 @@ mod tests {
 	/// 5 ms, and `S1` is not terminal and offers no event.
 	#[cfg(feature = "testing-timing")]
 	fn guarded_deadlock() -> Process {
-		let guard = Some(TimingGuard::clk_within(5));
+		let guard = Some(TestProcess::clk_within(5));
 		Process::builder("GuardedDeadlock")
 			.initial_state(State("S0"))
 			.clock("clk")
@@ -733,7 +742,7 @@ mod tests {
 	/// `arm` takes `S1` to the terminal `S2` when `clk` reads at most 5 ms.
 	#[cfg(feature = "testing-timing")]
 	fn reset_then_guard() -> Process {
-		let guard = Some(TimingGuard::clk_within(5));
+		let guard = Some(TestProcess::clk_within(5));
 		Process::builder("ResetThenGuard")
 			.initial_state(State("S0"))
 			.clock("clk")
@@ -750,7 +759,7 @@ mod tests {
 	/// reads at most 5 ms, and no transition resets `clk`.
 	#[cfg(feature = "testing-timing")]
 	fn guarded_from_the_start() -> Process {
-		let guard = Some(TimingGuard::clk_within(5));
+		let guard = Some(TestProcess::clk_within(5));
 		Process::builder("GuardedFromTheStart")
 			.initial_state(State("S0"))
 			.clock("clk")
@@ -903,7 +912,7 @@ mod tests {
 	/// where the hidden `u` spins while `clk` reads at most 5 ms.
 	#[cfg(feature = "testing-timing")]
 	fn spinning_after_a_reset() -> Process {
-		let guard = Some(TimingGuard::clk_within(5));
+		let guard = Some(TestProcess::clk_within(5));
 		Process::builder("SpinningAfterAReset")
 			.initial_state(State("S0"))
 			.clock("clk")
@@ -915,20 +924,20 @@ mod tests {
 			.expect("a timed process with an initial state builds")
 	}
 
-	/// A refinement check projects away an event that no spec models, so the
-	/// event is coverage and not a counterexample.
+	/// A trace refinement projects away an event that no spec models, so the
+	/// event is coverage there, and failures refinement refutes it.
 	#[test]
 	fn refinement_reports_what_the_projection_discarded() {
-		let verdict = wider_subject().verdict_under(FdrConfig::refining(narrow_spec()));
-		let reported = (verdict.unmodelled_events, verdict.trace_refines);
-		assert_eq!(reported, (vec![Event("audit")], Decision::Holds));
+		let verdict = TestProcess::verdict_under(&wider_subject(), FdrConfig::refining(narrow_spec()));
+		let reported = (verdict.unmodelled_events, verdict.trace_refines, verdict.failures_refines);
+		assert_eq!(reported, (vec![Event("audit")], Decision::Holds, Decision::Refuted));
 	}
 
 	// An exploration decides deadlock freedom over each state it reaches,
 	// with each clock at zero at the start and at each reset.
 	crate::tb_cases! {
 		fn deadlock_freedom_of((subject, decided): (Fixture, Decision)) {
-			let verdict = subject().verdict_under(FdrConfig::default());
+			let verdict = TestProcess::verdict_under(&subject(), FdrConfig::default());
 			assert_eq!(verdict.deadlock_free, decided);
 		}
 
@@ -945,30 +954,61 @@ mod tests {
 	}
 
 	// A walk of a cycle that doubles its branches stops at its budget of
-	// states under a deep bound, so the run leaves each freedom open and
-	// counts no seed as completed.
+	// states under a deep bound and counts no seed as completed, while the
+	// search of every reached state decides each freedom.
 	crate::tb_cases! {
-		fn a_walk_decides_freedom_within_its_budget((max_depth, decided, completed): (usize, Decision, u32)) {
+		fn freedom_holds_past_a_spent_walk_budget((max_depth, completed): (usize, u32)) {
 			let config = FdrConfig { max_depth, ..FdrConfig::default() };
 
-			let verdict = doubling_cycle().verdict_under(config);
+			let verdict = TestProcess::verdict_under(&doubling_cycle(), config);
 			let freedom = (verdict.deadlock_free, verdict.divergence_free);
-			assert_eq!((freedom, verdict.seeds_completed), ((decided, decided), completed));
+			assert_eq!((freedom, verdict.seeds_completed), ((Decision::Holds, Decision::Holds), completed));
 		}
 
 		cases {
 			/// Six steps stay within the budget of each of the 64 walks.
-			a_shallow_bound => (6, Decision::Holds, 64),
+			a_shallow_bound => (6, 64),
 			/// The default bound spends the budget of each walk.
-			the_default_bound => (128, Decision::Unknown, 0),
+			the_default_bound => (128, 0),
 		}
+	}
+
+	/// With no seed, the search of every reached state alone decides each
+	/// freedom, and its witness names no seed.
+	#[test]
+	fn the_search_of_every_reached_state_decides_with_no_seed() {
+		let config = FdrConfig { seeds: 0, ..FdrConfig::default() };
+		let stuck = TestProcess::verdict_under(&stuck_after_b(), config.clone());
+		let spinning = TestProcess::verdict_under(&TestProcess::spinning(), config);
+
+		let deadlock = (stuck.deadlock_free, stuck.deadlock_witness, stuck.divergence_free);
+		assert!(matches!(deadlock, (Decision::Refuted, Some((None, _, _)), Decision::Holds)));
+
+		let divergence = (spinning.divergence_free, spinning.divergence_witness);
+		assert_eq!(divergence, (Decision::Refuted, Some((None, vec![Event("t"), Event("u")]))));
+	}
+
+	/// A witness that a seed found stays, with its seed, after the search of
+	/// every reached state.
+	#[test]
+	fn a_seed_witness_outlives_the_search() {
+		let verdict = TestProcess::verdict_under(&stuck_after_b(), FdrConfig::default());
+		assert!(matches!(verdict.deadlock_witness, Some((Some(_), _, _))));
+	}
+
+	/// A divergence witness that a seed found stays, with its seed, after the
+	/// search of every reached state.
+	#[test]
+	fn a_seed_divergence_witness_outlives_the_search() {
+		let verdict = TestProcess::verdict_under(&TestProcess::spinning(), FdrConfig::default());
+		assert!(matches!(verdict.divergence_witness, Some((Some(_), _))));
 	}
 
 	// An exploration decides divergence freedom over each hidden cycle it
 	// reaches and each hidden run past `max_internal_run`.
 	crate::tb_cases! {
 		fn divergence_freedom_of((subject, config, decided): (Fixture, FdrConfig, Decision)) {
-			let verdict = subject().verdict_under(config);
+			let verdict = TestProcess::verdict_under(&subject(), config);
 			assert_eq!(verdict.divergence_free, decided);
 		}
 
@@ -1017,7 +1057,7 @@ mod tests {
 	// The divergence witness of an exploration is the hidden run that diverged.
 	crate::tb_cases! {
 		fn the_divergence_witness_is_the_diverging_run((subject, config, run): (Fixture, FdrConfig, Vec<Event>)) {
-			let witnessed = subject().divergence_run_under(config);
+			let witnessed = TestProcess::divergence_run_under(&subject(), config);
 			assert_eq!(witnessed, Some(run));
 		}
 
@@ -1038,7 +1078,7 @@ mod tests {
 			/// `clk` reads 0 at `S1`, so `t` fires forever.
 			#[cfg(feature = "testing-timing")]
 			of_a_hidden_cycle_that_a_guard_admits => (
-				|| guarded_spin(TimingGuard::clk_within(5)),
+				|| guarded_spin(TestProcess::clk_within(5)),
 				FdrConfig::default(),
 				vec![Event("t")],
 			),
@@ -1056,7 +1096,7 @@ mod tests {
 	/// an event.
 	#[test]
 	fn a_spec_that_diverges_at_once_refutes_an_event_that_it_lacks() {
-		let verdict = spinning_after_b().verdict_under(FdrConfig::refining(spinning_at_once()));
+		let verdict = TestProcess::verdict_under(&spinning_after_b(), FdrConfig::refining(spinning_at_once()));
 		let decided = verdict.outcome();
 		assert_eq!(decided, Decision::Refuted);
 	}
@@ -1066,7 +1106,7 @@ mod tests {
 	#[cfg(feature = "testing-schedulability")]
 	#[test]
 	fn a_spec_with_no_schedulability_block_leaves_schedulability_unasserted() {
-		let verdict = wider_subject().verdict_under(FdrConfig::refining(narrow_spec()));
+		let verdict = TestProcess::verdict_under(&wider_subject(), FdrConfig::refining(narrow_spec()));
 		let decided = verdict.schedulable;
 		assert_eq!(decided, Decision::NotAsserted);
 	}
@@ -1090,7 +1130,7 @@ mod tests {
 	fn a_fault_run_describes_the_spec_runs_it_judged() {
 		let config = FdrConfig { seeds: 4, ..FdrConfig::under_faults([narrow_spec()]) };
 
-		let verdict = wider_subject().verdict_under(config);
+		let verdict = TestProcess::verdict_under(&wider_subject(), config);
 		let statistics = (verdict.states_visited, verdict.traces_explored, verdict.seeds_completed);
 		assert_eq!(statistics, (2, 4, 4));
 	}
@@ -1100,7 +1140,7 @@ mod tests {
 	#[test]
 	fn a_hidden_action_is_one_determinism_witness_for_the_explorer_and_the_composition_claim() {
 		let subject = hidden_chain();
-		let verdict = subject.verdict_under(FdrConfig::default());
+		let verdict = TestProcess::verdict_under(&subject, FdrConfig::default());
 		let refused = DeterminismChecker::check(&subject).err();
 
 		let claimed = refused.map(|refused| (refused.state, refused.event));

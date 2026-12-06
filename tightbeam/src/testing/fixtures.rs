@@ -16,6 +16,8 @@ use crate::{Message, TightBeamError, Version};
 use crate::clock::Clock;
 #[cfg(host_clock)]
 use crate::clock::{ManualClock, UnixMillis};
+#[cfg(test)]
+use crate::trace::ConsumedTrace;
 #[cfg(feature = "aead")]
 use aead::*;
 
@@ -30,6 +32,9 @@ mod aead {
 	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 	pub use crate::crypto::profiles::DefaultCryptoProvider;
 	pub use crate::runtime::rt;
+
+	#[cfg(all(test, feature = "transport"))]
+	pub use crate::crypto::aead::SessionKeys;
 }
 
 #[cfg(any(
@@ -241,6 +246,7 @@ mod rumor {
 	pub use crate::builder::{FrameBuilder, TypeBuilder};
 	pub use crate::colony::cluster::VerifiedRumor;
 	pub use crate::colony::protocol::GossipRumor;
+	pub use crate::constants::GOSSIP_FLOOD_LIFETIME;
 }
 
 #[cfg(feature = "colony")]
@@ -259,8 +265,11 @@ use instrumented::*;
 #[cfg(all(test, feature = "testing-csp"))]
 mod csp {
 	pub use crate::testing::specs::csp::{Event, Process, ProcessBuilder, State};
+
+	#[cfg(feature = "testing-fdr")]
+	pub use crate::testing::fdr::{DefaultFdrExplorer, FdrConfig, FdrVerdict};
 	#[cfg(feature = "testing-timing")]
-	pub use crate::testing::timing::{TimingConstraint, TimingConstraints, WcetConfig};
+	pub use crate::testing::timing::{Deadline, TimingConstraint, TimingConstraints, TimingGuard, WcetConfig};
 }
 
 #[cfg(all(test, feature = "testing-csp"))]
@@ -1137,6 +1146,22 @@ impl TestKey {
 		let client_to_server = key(0x00).expect("32 octets is the key of AES-256 key wrap");
 		let server_to_client = key(0x01).expect("32 octets is the key of AES-256 key wrap");
 		DirectionalCiphers { client_to_server, server_to_client, epoch: 0 }
+	}
+
+	/// The keys of a client session over [`Self::insecure_directional_keys`].
+	#[cfg(all(test, feature = "transport"))]
+	pub(crate) fn insecure_client_keys() -> SessionKeys {
+		SessionKeys::for_client(Self::insecure_directional_keys())
+	}
+
+	/// The keys of a server session over [`Self::insecure_directional_keys`].
+	#[cfg(all(
+		test,
+		feature = "tokio",
+		any(feature = "transport-cms", feature = "transport-hpke")
+	))]
+	pub(crate) fn insecure_server_keys() -> SessionKeys {
+		SessionKeys::for_server(Self::insecure_directional_keys())
 	}
 
 	/// Returns the key-encryption key made of thirty-two `0x33` bytes, with
@@ -2193,6 +2218,12 @@ impl TestIdentity {
 	#[cfg(test)]
 	pub(crate) const OWN_SIGNER: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.12");
 
+	/// The house purposes with [`Self::OWN_SIGNER`] in place of the house
+	/// signer.
+	#[cfg(all(test, feature = "colony"))]
+	pub(crate) const OWN_SIGNER_PURPOSES: crate::crypto::x509::KeyPurposes =
+		crate::crypto::x509::KeyPurposes { signer: Self::OWN_SIGNER, ..crate::crypto::x509::KeyPurposes::HOUSE };
+
 	/// The identity of [`TestKey::insecure_fixed_signing`] whose certificate
 	/// names `purpose` as its one key purpose, or carries no
 	/// `extendedKeyUsage` for `None`.
@@ -2220,16 +2251,31 @@ pub struct TestRumor;
 
 #[cfg(feature = "colony")]
 impl TestRumor {
-	/// The application rumor of `payload`, issued at `order` and signed by
+	/// The application rumor of `payload`, issued at `order` at the lifetime
+	/// of the flood, [`GOSSIP_FLOOD_LIFETIME`], and signed by
 	/// [`TestKey::insecure_fixed_signing`].
 	///
 	/// # Security
 	///
 	/// The key is public, so every signature it makes is forgeable.
 	pub fn application(order: u64, payload: impl Into<Vec<u8>>) -> Frame {
+		TestRumor::application_at(order, u64::from(GOSSIP_FLOOD_LIFETIME), payload)
+	}
+
+	/// The application rumor of [`Self::application`] at `lifetime`, or at no
+	/// lifetime for [`None`].
+	///
+	/// # Security
+	///
+	/// The key is public, so every signature it makes is forgeable.
+	pub(crate) fn application_at(order: u64, lifetime: impl Into<Option<u64>>, payload: impl Into<Vec<u8>>) -> Frame {
 		let body = GossipRumor::application(payload.into());
 		let signer = TestIdentity::certified(TestKey::insecure_fixed_signing());
-		let issued = FrameBuilder::from(Version::V1).with_id("rumor").with_order(order);
+		let issued = FrameBuilder::from(Version::V2).with_id("rumor").with_order(order);
+		let issued = match lifetime.into() {
+			Some(lifetime) => issued.with_lifetime(lifetime),
+			None => issued,
+		};
 
 		let built = issued.with_message(body).with_signer::<Secp256k1Signature, _>(signer).build();
 		built.expect("the fixed test key signs a rumor")
@@ -2263,7 +2309,7 @@ impl TestRumor {
 
 /// The traces of the tests of the internal events, and the trail a test
 /// reads back from one.
-#[cfg(feature = "instrument")]
+#[cfg(any(test, feature = "instrument"))]
 pub struct TestTrace;
 
 #[cfg(feature = "instrument")]
@@ -2384,6 +2430,57 @@ impl TestTrace {
 		let recorded = trace.drain_events();
 		let urns = recorded.into_iter().map(|event| event.urn);
 		urns.filter(|urn| kept.contains(urn)).collect()
+	}
+}
+
+/// The drained traces that unit tests grade.
+#[cfg(test)]
+impl TestTrace {
+	/// The trace that drains `collector`, as a scenario takes it once its run
+	/// completes ([`ConsumedTrace::populate_from_collector`]).
+	pub(crate) fn drained_from(collector: &TraceCollector) -> ConsumedTrace {
+		let mut trace = ConsumedTrace::new();
+		trace.populate_from_collector(collector);
+		trace
+	}
+
+	/// The trace of a run that records each of `urns` once, in order, drained
+	/// as [`Self::drained_from`] drains it.
+	pub(crate) fn recording(urns: impl IntoIterator<Item = impl IntoEventLabel>) -> ConsumedTrace {
+		let collector = TraceCollector::new();
+		for urn in urns {
+			collector.event(urn).expect("the run injects no fault").emit();
+		}
+
+		Self::drained_from(&collector)
+	}
+
+	/// The trace of `records` on a collector that keeps durations, each record
+	/// a kind, a label, and a measure in nanoseconds, or `None` for a record
+	/// that its sink files with no measure.
+	///
+	/// A deadline marker carries its measure as a timestamp, and every other
+	/// record carries it as a duration. A measure is a `u64` or an
+	/// `Option<u64>`, so a table of measured records names no `Some`.
+	#[cfg(feature = "testing-timing")]
+	pub(crate) fn timed<M: Into<Option<u64>> + Copy>(records: &[(Urn<'static>, &'static str, M)]) -> ConsumedTrace {
+		use core::time::Duration;
+
+		use crate::instrumentation::events;
+
+		let config = TbInstrumentationConfig { record_durations: true, ..TbInstrumentationConfig::default() };
+		let collector = Self::with_config(config);
+		for (urn, label, measure) in records {
+			let (urn, label) = (urn.clone(), *label);
+			let measure: Option<u64> = (*measure).into();
+			match measure.map(Duration::from_nanos) {
+				None => collector.emit(urn, label),
+				Some(at) if urn == events::TIMING_DEADLINE => collector.emit_with_timestamp(urn, label, at),
+				Some(span) => collector.emit_with_timing(urn, label, span),
+			}
+		}
+
+		Self::drained_from(&collector)
 	}
 }
 
@@ -2524,7 +2621,8 @@ impl TestLoopback {
 /// [`Self::build`] turns into a [`Process`].
 ///
 /// [`Self::of`] names a process with empty lists, and a struct update sets
-/// the lists a test needs.
+/// the lists a test needs. It also runs the FDR explorations of a
+/// [`Process`] and builds the timing bounds of the timed tests.
 #[cfg(all(test, feature = "testing-csp"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TestProcess {
@@ -2610,7 +2708,7 @@ impl TestProcess {
 		let mut constraints = TimingConstraints::default();
 		let mut builder = Process::builder(name).initial_state(State("s0")).add_terminal(State("s1"));
 		for &(event, millis) in wcets {
-			let wcet = TimingConstraint::Wcet(WcetConfig::of_millis(millis));
+			let wcet = TimingConstraint::Wcet(Self::wcet_of_millis(millis));
 			let added = constraints.add(Event(event), wcet);
 			added.expect("each event of a timed process takes one bound");
 
@@ -2727,6 +2825,48 @@ impl TestProcess {
 			..TestProcess::of("test", "s0")
 		}
 		.build()
+	}
+
+	/// The verdict of an exploration of `process` under `config`.
+	#[cfg(feature = "testing-fdr")]
+	pub(crate) fn verdict_under(process: &Process, config: FdrConfig) -> FdrVerdict {
+		let mut explorer = DefaultFdrExplorer::with_defaults(process, config);
+		explorer.explore().expect("a test exploration completes")
+	}
+
+	/// The hidden run that an exploration of `process` under `config` reports
+	/// as its divergence witness.
+	#[cfg(feature = "testing-fdr")]
+	pub(crate) fn divergence_run_under(process: &Process, config: FdrConfig) -> Option<Vec<Event>> {
+		let witness = Self::verdict_under(process, config).divergence_witness;
+		witness.map(|(_seed, run)| run)
+	}
+
+	/// A WCET bound of `millis` milliseconds on the longest measured duration.
+	#[cfg(feature = "testing-timing")]
+	pub(crate) fn wcet_of_millis(millis: u64) -> WcetConfig {
+		use core::time::Duration;
+
+		WcetConfig { duration: Duration::from_millis(millis), percentile: None }
+	}
+
+	/// A deadline of `millis` milliseconds from `start` to `end`, with no
+	/// minimum slack.
+	#[cfg(feature = "testing-timing")]
+	pub(crate) fn deadline_of_millis(millis: u64, start: &'static str, end: &'static str) -> Deadline {
+		use core::time::Duration;
+
+		let (start_event, end_event) = (Event(start), Event(end));
+		Deadline { duration: Duration::from_millis(millis), start_event, end_event, min_slack: None }
+	}
+
+	/// The guard that holds while the clock `clk` reads at most `millis`
+	/// milliseconds.
+	#[cfg(feature = "testing-timing")]
+	pub(crate) fn clk_within(millis: u64) -> TimingGuard {
+		use core::time::Duration;
+
+		TimingGuard::ClockLessEqual("clk".to_string(), Duration::from_millis(millis))
 	}
 }
 

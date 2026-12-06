@@ -42,15 +42,7 @@ tb_assert_spec! {
 /// The FDR configuration of the timing tests, with `specs` as its specs.
 fn build_timing_fdr_config(specs: impl IntoIterator<Item = Process>) -> FdrConfig {
 	let specs: Vec<Process> = specs.into_iter().collect();
-	FdrConfig {
-		seeds: 2,
-		max_depth: 8,
-		max_internal_run: 4,
-		timeout_ms: 500,
-		specs,
-		fail_fast: true,
-		..Default::default()
-	}
+	FdrConfig { timeout_ms: 500, specs, fail_fast: true, ..Default::default() }
 }
 
 /// The configuration of a WCET scenario, which records each duration, and

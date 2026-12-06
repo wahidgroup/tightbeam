@@ -8,13 +8,15 @@ use core::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use crate::builder::frame::{CheckDigestOid, FrameBuilder};
+use crate::clock::Timing;
+use crate::colony::cluster::gossip::RumorReach;
 use crate::colony::cluster::registry::ColonyMembership;
 use crate::colony::cluster::runtime::freshness::GatewayReplayGuard;
 use crate::colony::cluster::runtime::gossip_tasks::PeerLedgers;
 use crate::colony::cluster::runtime::hop::{HivePlane, PeerPlane};
 use crate::colony::cluster::runtime::verify::RequestAudit;
 use crate::colony::cluster::{ClusterConfig, ClusterError, HiveRegistry, HopBudget, ServletRegistry, WireHopBudget};
-use crate::colony::protocol::{IssueClock, IssuedOrder};
+use crate::colony::protocol::{GossipRumor, IssueClock, IssuedOrder};
 use crate::colony::urn::ServletTypeKey;
 use crate::crypto::profiles::DigestProvider;
 use crate::macros::server::AcceptedConnection;
@@ -145,8 +147,8 @@ pub(crate) struct GatewayRuntimeCtx<P: Protocol> {
 	pub(crate) replay_guard: GatewayReplayGuard,
 	/// The owner of the background work that a request handler starts.
 	pub(crate) tasks: TaskGroup,
-	/// What each gossip target acknowledged and refused, shared by the beat
-	/// and by every inbound reflood.
+	/// The origins that each gossip target refused, shared by the beat and by
+	/// every inbound reflood.
 	pub(crate) ledgers: Arc<PeerLedgers>,
 }
 
@@ -212,9 +214,15 @@ impl<P> ColonyConfig<P> {
 	///
 	/// # Errors
 	///
+	/// - [`ClusterError::ClockParks`] -- the clock parks its thread for each
+	///   sleep, so no bounded wait of the gateway ends at its bound.
 	/// - The errors of [`ClusterConfig::gossip_ingress_key`] -- the ingress is
 	///   no bare servlet type of the namespace.
 	pub(crate) fn new(config: ClusterConfig) -> Result<Self, ClusterError> {
+		if config.clock.timing() == Timing::Parks {
+			return Err(ClusterError::ClockParks);
+		}
+
 		let gossip_ingress = config.gossip_ingress_key()?.map(Arc::new);
 		let issue_clock = Arc::new(IssueClock::new(Arc::clone(&config.clock)));
 
@@ -313,6 +321,26 @@ impl<P: ColonyDialProtocol> ColonyConfig<P> {
 
 		self.witnessed(builder)
 	}
+
+	/// The builder of a rumor frame that this gateway signs as its origin:
+	/// `body` at V2 under `id`, issued at `order`, with `reach` on its
+	/// `metadata.lifetime` by the rule of [`GossipRumor`], and the frame
+	/// witness under the colony digest.
+	pub(crate) fn rumor_frame(
+		&self,
+		id: impl AsRef<[u8]>,
+		order: u64,
+		reach: RumorReach,
+		body: GossipRumor,
+	) -> FrameBuilder<GossipRumor> {
+		let builder = FrameBuilder::from(Version::V2)
+			.with_id(id)
+			.with_order(order)
+			.with_lifetime(reach.lifetime())
+			.with_message(body);
+
+		self.witnessed(builder)
+	}
 }
 
 /// The gateway request contexts that the runtime tests hand frames to.
@@ -323,10 +351,9 @@ pub(crate) mod fixtures {
 	use super::{ColonyConfig, ColonyDigest, GatewayRuntimeCtx};
 	use crate::builder::frame::{CheckDigestOid, FrameBuilder};
 	use crate::builder::TypeBuilder;
-	use crate::colony::cluster::runtime::freshness::GatewayReplayGuard;
-	use crate::colony::cluster::runtime::hop::HivePlane;
-	use crate::colony::cluster::{Cluster, ClusterConfig, ClusterGateway, HiveRegistry, ServletRegistry};
-	use crate::runtime::TaskGroup;
+	use crate::colony::cluster::gossip::RumorReach;
+	use crate::colony::cluster::{Cluster, ClusterConfig, ClusterGateway};
+	use crate::colony::protocol::GossipRumor;
 	use crate::testing::TestFrame;
 	use crate::trace::TraceCollector;
 	use crate::transport::TokioListener;
@@ -346,9 +373,15 @@ pub(crate) mod fixtures {
 
 	impl Audited {
 		/// A gateway under `config`, with two traces of its own.
+		///
+		/// Its connection trace replaces the one that
+		/// [`GatewayRuntimeCtx::new`] derives, which shares the assertions of
+		/// `trace`, so [`Self::counts`] reads each trace apart.
 		pub(crate) fn of(config: ClusterConfig) -> Self {
 			let (trace, connections) = (Arc::new(TraceCollector::new()), Arc::new(TraceCollector::new()));
-			let gateway = GatewayRuntimeCtx::for_test(config, &trace, &connections);
+			let gateway = GatewayRuntimeCtx::<TokioListener>::new(config, Arc::clone(&trace));
+			let gateway = gateway.expect("a test configuration mints its gossip ingress key");
+			let gateway = GatewayRuntimeCtx { connections: Arc::clone(&connections), ..gateway };
 			Self { gateway, trace, connections }
 		}
 
@@ -376,38 +409,13 @@ pub(crate) mod fixtures {
 			let built = self.witnessed(issued.with_message(message)).build();
 			TestFrame::signed_by(built.expect("a witnessed frame builds"), self.tls.identity())
 		}
-	}
 
-	impl GatewayRuntimeCtx<TokioListener> {
-		/// The request context of a gateway under `config` that binds no
-		/// listener, and files its records on `trace` and `connections`.
-		pub(crate) fn for_test(
-			config: ClusterConfig,
-			trace: &Arc<TraceCollector>,
-			connections: &Arc<TraceCollector>,
-		) -> Self {
-			let config = ColonyConfig::house(config);
-			let pools = config.tls.pools::<TokioListener>(&config.pool_config, &config.clock, trace);
-			let clock = Arc::clone(&config.clock);
-			let registry = HiveRegistry::new(config.heartbeat.timeout, Arc::clone(&clock));
-			let servlet_registry = ServletRegistry::new(config.pheromone.clone(), Arc::clone(&clock))
-				.with_ad_tombstone_window(config.control_freshness_window);
-			let hive_plane = HivePlane::new(pools.hive, Arc::clone(trace));
-			let peer_plane = hive_plane.peers(pools.peer, config.clone());
-
-			Self {
-				registry: Arc::new(registry),
-				servlet_registry: Arc::new(servlet_registry),
-				admission: Arc::default(),
-				hive_plane,
-				peer_plane,
-				trace: Arc::clone(trace),
-				connections: Arc::clone(connections),
-				replay_guard: GatewayReplayGuard::new(config.control_freshness_window, clock),
-				tasks: TaskGroup::default(),
-				ledgers: Arc::default(),
-				config,
-			}
+		/// The rumor of `body` at `reach` in the frame `id` of
+		/// [`ColonyConfig::rumor_frame`], issued at the reading of this
+		/// gateway's clock and signed by its own identity.
+		pub(crate) fn own_rumor(&self, id: impl AsRef<[u8]>, body: GossipRumor, reach: RumorReach) -> Frame {
+			let built = self.rumor_frame(id, self.clock.unix().get(), reach, body).build();
+			TestFrame::signed_by(built.expect("a witnessed frame builds"), self.tls.identity())
 		}
 	}
 
@@ -418,5 +426,26 @@ pub(crate) mod fixtures {
 			let started = ClusterGateway::start(trace, config).await;
 			started.expect("a gateway binds a loopback port")
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use super::ColonyConfig;
+	use crate::clock::BlockingClock;
+	use crate::colony::cluster::{ClusterConfig, ClusterError};
+	use crate::transport::TokioListener;
+
+	/// A clock that parks its thread for each sleep runs every bounded wait
+	/// unbounded, so the gateway refuses it.
+	#[test]
+	fn a_gateway_refuses_a_clock_that_parks() {
+		let mut config = ClusterConfig::fixture();
+		config.clock = Arc::new(BlockingClock::default());
+
+		let refused = ColonyConfig::<TokioListener>::new(config);
+		assert!(matches!(refused, Err(ClusterError::ClockParks)));
 	}
 }

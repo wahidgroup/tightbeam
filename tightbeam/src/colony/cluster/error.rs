@@ -27,6 +27,11 @@ pub enum ClusterError {
 	#[error("A wildcard bind needs an advertise address to federate")]
 	AdvertiseAddressRequired,
 
+	/// The gateway clock parks its thread for each sleep, so no heartbeat could
+	/// end at its timeout.
+	#[error("The gateway clock parks its thread, so no heartbeat can end at its timeout")]
+	ClockParks,
+
 	/// The URN names no servlet type that a route can answer.
 	#[error("Unknown servlet type: {:#?}")]
 	UnknownServletType(Vec<u8>),
@@ -211,6 +216,7 @@ impl ClusterError {
 			Self::LockPoisoned
 			| Self::InvalidPeerAddress
 			| Self::AdvertiseAddressRequired
+			| Self::ClockParks
 			| Self::UnknownServletType(_)
 			| Self::NoHivesAvailable(_)
 			| Self::ConnectFailed
@@ -229,6 +235,43 @@ impl ClusterError {
 			| Self::GossipJournalUnavailable
 			| Self::OversizedReconcileReply
 			| Self::InvalidUrn(_) => false,
+		}
+	}
+
+	/// Whether a later round of a loop can succeed where this one met this
+	/// fault.
+	///
+	/// - A poisoned std lock stays poisoned, so it never clears.
+	/// - Every other fault belongs to one call: a backend that failed, a peer
+	///   that did not answer, or one input.
+	#[must_use]
+	pub(crate) fn clears(&self) -> bool {
+		match self {
+			Self::LockPoisoned => false,
+			Self::InvalidPeerAddress
+			| Self::AdvertiseAddressRequired
+			| Self::ClockParks
+			| Self::UnknownServletType(_)
+			| Self::NoHivesAvailable(_)
+			| Self::ConnectFailed
+			| Self::PeerMismatch
+			| Self::NoResponse
+			| Self::Transport(_)
+			| Self::Frame(_)
+			| Self::OwnSignatureRefused(_)
+			| Self::MalformedResponse
+			| Self::RegistrationFailed
+			| Self::InvalidAddress(_)
+			| Self::ServletNotOwned
+			| Self::ServletNotFound
+			| Self::SignerMismatch
+			| Self::PeerSlateConflict
+			| Self::PeerCapExceeded
+			| Self::StalePeerAd
+			| Self::GossipJournalAtCapacity
+			| Self::GossipJournalUnavailable
+			| Self::OversizedReconcileReply
+			| Self::InvalidUrn(_) => true,
 		}
 	}
 
@@ -262,6 +305,7 @@ impl ClusterError {
 			Self::LockPoisoned => "lock-poisoned",
 			Self::InvalidPeerAddress => "invalid-peer-address",
 			Self::AdvertiseAddressRequired => "advertise-address-required",
+			Self::ClockParks => "clock-parks",
 			Self::UnknownServletType(_) => "unknown-servlet-type",
 			Self::NoHivesAvailable(_) => "no-hives-available",
 			Self::ConnectFailed => "connect-failed",

@@ -3,7 +3,7 @@
 //! It organizes the three-layer testing stack:
 //! - Layer 1 (L1), the AssertSpec, verifies deterministic assertions.
 //! - Layer 2 (L2), the ProcessSpec (CSP), checks a labeled transition system of external and internal events.
-//! - Layer 3 (L3), FDR refinement, runs a bounded refinement check.
+//! - Layer 3 (L3), FDR refinement, checks refinement and explores the process.
 //!
 //! Each layer builds on the previous one, and a feature flag enables it:
 //! - `testing` enables the base layer, L1.
@@ -27,7 +27,7 @@ pub enum Layer {
 	/// Layer 2, the CSP process that grades the trace as a labeled transition
 	/// system.
 	Csp,
-	/// Layer 3, the bounded refinement check over the FDR exploration.
+	/// Layer 3, the refinement checks and the FDR exploration.
 	Refinement,
 }
 

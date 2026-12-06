@@ -3,9 +3,11 @@
 //! It holds the exploration engine and the functions of the FDR exploration
 //! loop. They walk the state space of a process once per seed and check each
 //! state they visit for divergence and deadlock. The module also adds to
-//! [`Process`] the divergence of a state on a branch of the walk.
+//! [`Process`] the divergence of a state on a branch of the walk, and the
+//! search of every reached state that decides its freedoms.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "rayon")]
@@ -114,18 +116,7 @@ impl<'a> DefaultExplorationEngine<'a> {
 		let mut rng = SeededRng::new(seed);
 		let mut queue = VecDeque::new();
 
-		// A run starts each clock that the process names at zero.
-		#[cfg_attr(
-			not(feature = "testing-timing"),
-			expect(unused_mut, reason = "only a timed run starts clocks")
-		)]
-		let mut initial = ExplorationState::initial(process.initial);
-		#[cfg(feature = "testing-timing")]
-		{
-			let clocks: Vec<String> = process.initial_clocks().into_keys().collect();
-			initial.reset_clocks(clocks);
-		}
-		queue.push_back(initial);
+		queue.push_back(process.branch_at(process.initial));
 
 		// The seed reports the longest trace that it reaches.
 		let mut longest_trace = Vec::new();
@@ -188,12 +179,7 @@ impl<'a> DefaultExplorationEngine<'a> {
 				longest_trace = state.trace().to_vec();
 			}
 
-			// An action is enabled at these clocks when one of its edges has no
-			// guard or a guard that holds.
-			#[cfg(feature = "testing-timing")]
-			let mut actions = process.enabled_under(state.process_state(), state.clock_values());
-			#[cfg(not(feature = "testing-timing"))]
-			let mut actions = process.enabled(state.process_state());
+			let mut actions = process.actions_at(&state);
 			if actions.is_empty() && !accepting {
 				// A state that can neither terminate nor act is a deadlock.
 				#[cfg(feature = "testing-fault")]
@@ -395,22 +381,7 @@ impl<'a> DefaultExplorationEngine<'a> {
 		)]
 		timing_pruned: &mut usize,
 	) {
-		// Each edge that the clocks allow is a branch, which resets the clocks
-		// that the edge names.
-		#[cfg(feature = "testing-timing")]
-		let successors = process.successors(state.process_state(), &action.event, state.clock_values());
-		#[cfg(feature = "testing-timing")]
-		let branches = successors.map(|successor| {
-			let mut branch = state.branch();
-			branch.reset_clocks(successor.resets);
-			(branch, successor.to)
-		});
-		#[cfg(not(feature = "testing-timing"))]
-		let targets = process.step(state.process_state(), &action.event);
-		#[cfg(not(feature = "testing-timing"))]
-		let branches = targets.into_iter().map(|to| (state.branch(), to));
-
-		for (mut next_exploration, next_state) in branches {
+		for (mut next_exploration, next_state) in process.branches(state, &action.event) {
 			if action.is_hidden() {
 				// A hidden (τ) transition extends the run of hidden events.
 				next_exploration.record_hidden(action.event, next_state);
@@ -450,7 +421,118 @@ impl<'a> DefaultExplorationEngine<'a> {
 	}
 }
 
+/// What a search of every state that a process reaches finds against its
+/// freedoms.
+pub(crate) struct ReachedFreedom {
+	/// A trace to a state that can neither terminate nor act, with that state.
+	pub(crate) deadlock: Option<(Trace, State)>,
+	/// The hidden events of a run by which a reached state diverges.
+	pub(crate) divergence: Option<Vec<Event>>,
+}
+
 impl Process {
+	/// Searches every state that this process reaches for a deadlock and a
+	/// hidden cycle, or returns `None` when its timing constraints make the
+	/// reached states depend on the history of each run.
+	///
+	/// - Without timing constraints no event takes time, so every clock stays at zero, one visit of
+	///   each state covers every run, and the answer is exact.
+	/// - The search holds one parent per state and no trace, so its memory follows the states.
+	pub(crate) fn reached_freedom(&self) -> Option<ReachedFreedom> {
+		#[cfg(feature = "testing-timing")]
+		if self.timing_constraints.is_some() {
+			return None;
+		}
+
+		let divergent = self.divergent_states();
+		let mut parents: HashMap<State, Option<(State, Action)>> = HashMap::from([(self.initial, None)]);
+		let mut queue = VecDeque::from([self.initial]);
+		let mut found = ReachedFreedom { deadlock: None, divergence: None };
+
+		while let Some(state) = queue.pop_front() {
+			let branch = self.branch_at(state);
+			found.divergence = found.divergence.or_else(|| self.divergence_at(&divergent, &branch));
+
+			let actions = self.actions_at(&branch);
+			if actions.is_empty() && !self.is_terminal(state) {
+				found.deadlock = found.deadlock.or_else(|| Some((Self::trace_to(&parents, state), state)));
+			}
+
+			for action in actions {
+				for (_, to) in self.branches(&branch, &action.event) {
+					if let Entry::Vacant(unseen) = parents.entry(to) {
+						unseen.insert(Some((state, action.clone())));
+						queue.push_back(to);
+					}
+				}
+			}
+		}
+
+		Some(found)
+	}
+
+	/// The observable events of the path that `parents` records to `state`.
+	fn trace_to(parents: &HashMap<State, Option<(State, Action)>>, state: State) -> Trace {
+		let parent = |state: &State| parents.get(state).and_then(Option::as_ref);
+		let steps = core::iter::successors(parent(&state), |(before, _)| parent(before));
+		let observable = steps.filter(|(_, action)| action.is_observable());
+		let mut trace: Trace = observable.map(|(_, action)| action.event).collect();
+		trace.reverse();
+		trace
+	}
+
+	/// The branch at `state`, with each clock that this process names at
+	/// zero.
+	fn branch_at(&self, state: State) -> ExplorationState {
+		#[cfg_attr(
+			not(feature = "testing-timing"),
+			expect(unused_mut, reason = "only a timed run starts clocks")
+		)]
+		let mut branch = ExplorationState::initial(state);
+		#[cfg(feature = "testing-timing")]
+		{
+			let clocks: Vec<String> = self.initial_clocks().into_keys().collect();
+			branch.reset_clocks(clocks);
+		}
+
+		branch
+	}
+
+	/// The actions that `branch` enables. A timed action is enabled when one
+	/// of its edges has no guard or a guard that the clocks of the branch
+	/// satisfy.
+	fn actions_at(&self, branch: &ExplorationState) -> Vec<Action> {
+		#[cfg(feature = "testing-timing")]
+		{
+			self.enabled_under(branch.process_state(), branch.clock_values())
+		}
+		#[cfg(not(feature = "testing-timing"))]
+		{
+			self.enabled(branch.process_state())
+		}
+	}
+
+	/// The branches that `event` takes from `branch`, one per edge that its
+	/// clocks allow, each with the clocks that the edge resets, beside the
+	/// target state. The caller records the event.
+	fn branches(&self, branch: &ExplorationState, event: &Event) -> Vec<(ExplorationState, State)> {
+		#[cfg(feature = "testing-timing")]
+		{
+			let successors = self.successors(branch.process_state(), event, branch.clock_values());
+			let branches = successors.map(|successor| {
+				let mut next = branch.branch();
+				next.reset_clocks(successor.resets);
+				(next, successor.to)
+			});
+			branches.collect()
+		}
+		#[cfg(not(feature = "testing-timing"))]
+		{
+			let targets = self.step(branch.process_state(), event);
+			targets.into_iter().map(|to| (branch.branch(), to)).collect()
+		}
+	}
+
 	/// The hidden events of a run by which `branch` can diverge from its
 	/// state, or `None` when it cannot, where `divergent` holds the divergent
 	/// states of this process.
@@ -723,5 +805,14 @@ mod tests {
 			assert!(matches!(result, SeedResult::Success(trace, ..) if trace.is_empty()));
 			Ok(())
 		}
+	}
+
+	/// A subject with timing constraints takes no search of its reached
+	/// states, because they depend on the history of each run.
+	#[cfg(feature = "testing-timing")]
+	#[test]
+	fn a_subject_with_timing_constraints_takes_no_reached_state_search() {
+		let process = TestProcess::timed("Bounded", &[("a", 1)]);
+		assert!(process.reached_freedom().is_none());
 	}
 }

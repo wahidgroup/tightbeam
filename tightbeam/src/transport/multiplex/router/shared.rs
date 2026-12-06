@@ -49,7 +49,10 @@ fn wake_all(wakers: &mut Vec<Waker>) {
 
 /// Registers the waker of `cx`. The clone only raises a reference count.
 pub fn park_waker(waiters: &mut Vec<Waker>, cx: &Context<'_>) {
-	waiters.push(cx.waker().clone());
+	let waker = cx.waker();
+	if !waiters.iter().any(|parked| parked.will_wake(waker)) {
+		waiters.push(waker.clone());
+	}
 }
 
 /// The identity of a locally-initiated stream, whose ID the atomic open
@@ -91,10 +94,9 @@ impl OpenSlot {
 
 /// A cap slot held for a stream until it sends its Open record.
 ///
-/// [`MuxShared::poll_open_enqueue`] assigns the stream ID in the critical
-/// section that enqueues the Open, so Opens reach the peer in strictly
-/// increasing ID order ([RFC 9113 § 5.1.1][rfc9113-5.1.1]), however the
-/// initiations interleave. The pending table holds the stream from its
+/// [`Self::poll_open`] assigns the stream ID in the critical section that
+/// enqueues the Open, so Opens reach the peer in strictly increasing ID order
+/// ([RFC 9113 § 5.1.1][rfc9113-5.1.1]), however the initiations interleave. The pending table holds the stream from its
 /// reservation on.
 ///
 /// # Drop
@@ -155,7 +157,7 @@ impl Drop for StreamReservation {
 	}
 }
 
-/// One stream's Open record, handed to [`MuxShared::poll_open_enqueue`].
+/// One stream's Open record, handed to [`StreamReservation::poll_open`].
 pub struct OpenRequest<'a> {
 	/// Whether the Open carries a unary, streaming, or duplex request.
 	pub kind: MuxStreamKind,
@@ -220,6 +222,62 @@ pub enum RekeyPhase {
 	AwaitingDone,
 }
 
+/// What the passing of a renewal deadline finds.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+	/// The renewal concluded before its deadline, so the connection stays.
+	Concluded,
+	/// The renewal was in flight, so the shutdown began and the renewal was
+	/// abandoned. It holds the last peer stream ID of the GoAway to write, or
+	/// `None` when a GoAway went out before.
+	Expired { last_peer: Option<u32> },
+}
+
+/// What moves a client-side renewal to its next phase.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RekeyEvent {
+	/// The writer opened a `RekeyRequest`.
+	Request,
+	/// The reader admitted the server's `RekeyResponse`.
+	Response,
+	/// The writer wrote the `RekeyAck`.
+	Ack,
+	/// The reader admitted the server's `RekeyDone`.
+	Done,
+}
+
+impl RekeyPhase {
+	/// Whether a renewal is in flight, from its request to its `RekeyDone`.
+	pub fn in_flight(self) -> bool {
+		self != Self::Idle
+	}
+
+	/// Whether the writer holds the `RekeyAck` back while owed chunks flush.
+	fn holds_ack(self) -> bool {
+		self == Self::FlushingAck
+	}
+}
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl RekeyPhase {
+	/// The phase after `event`, or `None` when this phase refuses it.
+	///
+	/// It is the table of the renewal's steps, so each step moves on from the
+	/// phase before it alone. An abandoned renewal returns to `Idle` from any
+	/// phase, and that write reads no phase.
+	fn after(self, event: RekeyEvent) -> Option<Self> {
+		match (self, event) {
+			(Self::Idle, RekeyEvent::Request) => Some(Self::AwaitingResponse),
+			(Self::AwaitingResponse, RekeyEvent::Response) => Some(Self::FlushingAck),
+			(Self::FlushingAck, RekeyEvent::Ack) => Some(Self::AwaitingDone),
+			(Self::AwaitingDone, RekeyEvent::Done) => Some(Self::Idle),
+			_ => None,
+		}
+	}
+}
+
 /// The disposition of a stream that the peer initiates.
 pub enum PeerStream {
 	/// The endpoint accepts and processes the stream.
@@ -245,8 +303,61 @@ struct SendStream {
 	/// The count of registered chunks that wait for a permit, which the drain
 	/// accounting reads.
 	unsent: u64,
-	/// The wakers parked until the peer raises the limit.
-	credit_wakers: Vec<Waker>,
+	/// The wakers of the producers that wait on this stream, for credit or
+	/// for a renewal gate.
+	wakers: Vec<Waker>,
+}
+
+impl SendStream {
+	/// An empty ledger under the initial credit `limit`.
+	fn new(limit: u64) -> Self {
+		Self { sent: 0, limit, unsent: 0, wakers: Vec::new() }
+	}
+
+	/// Parks the producer of `cx` until the next change of this stream.
+	fn park(&mut self, cx: &Context<'_>) {
+		park_waker(&mut self.wakers, cx);
+	}
+
+	/// Wakes every producer parked on this stream.
+	fn wake(&mut self) {
+		wake_all(&mut self.wakers);
+	}
+}
+
+impl Drop for SendStream {
+	/// Each end of a stream drops its ledger, so every producer that waits on
+	/// the stream wakes and reads the end.
+	fn drop(&mut self) {
+		self.wake();
+	}
+}
+
+/// A step that the producer of one stream asks for. Each kind carries its
+/// own rule for the renewal gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendStep {
+	/// The stream owes this many more chunk records.
+	Owe(u64),
+	/// The stream enqueues one owed chunk against its credit.
+	Chunk,
+	/// A push of the open stream debits the session budget.
+	Debit,
+}
+
+impl SendStep {
+	/// Whether a renewal gate of `state` holds this step back.
+	///
+	/// - Owed records grow only while the hard floor is down, so the chunks that the floor counted are the chunks that the `RekeyAck` waits for.
+	/// - From the response on, each owed chunk passes the floor, because the ack waits for every one of them.
+	/// - A client debit waits out a renewal, so it belongs to one epoch. A draining connection skips the wait, because the renewal is dead and owed traffic must flush.
+	fn held(self, state: &MuxState) -> bool {
+		match self {
+			Self::Owe(_) => state.rekey_hard_floor,
+			Self::Chunk => state.rekey_hard_floor && !state.rekey.holds_ack(),
+			Self::Debit => state.opens_renewals && state.rekey.in_flight() && !state.pending.is_draining(),
+		}
+	}
 }
 
 /// The outcome of an outbound session-budget debit.
@@ -298,15 +409,18 @@ struct MuxState {
 	/// leaves `Idle`.
 	rekey: RekeyPhase,
 	/// `true` while a renewal is in flight with send records down to the
-	/// drain headroom, so data chunks park until the fresh cipher installs.
+	/// drain headroom. New streams and new owed records park until the
+	/// `RekeyAck` or the end of the renewal lifts it, and data chunks park
+	/// until the response arrives.
 	rekey_hard_floor: bool,
 	/// Whether this endpoint opens renewals: rekey materials are attached in
 	/// a role that opens them. [`MuxShared::mark_rekey_attached`] derives it
 	/// from the role, so the readers read one value.
 	opens_renewals: bool,
-	/// The wakers parked on renewal transitions: admissions that wait out a
-	/// renewal, chunks on the hard floor, and the writer that waits for owed
-	/// chunks to quiesce ahead of the `RekeyAck`.
+	/// The wakers parked on renewal transitions that hold no stream ledger:
+	/// admissions before an Open, Opens on the hard floor, and the writer that
+	/// waits for owed chunks to quiesce ahead of the `RekeyAck`. The producer
+	/// of a stream parks on its ledger.
 	rekey_wakers: Vec<Waker>,
 }
 
@@ -326,9 +440,77 @@ impl MuxState {
 		wake_all(&mut self.open_wakers);
 	}
 
-	/// Wakes every task parked on a renewal transition.
+	/// Wakes every task parked on a renewal transition: the waiters with no
+	/// stream ledger, and the producer of each stream, whose steps the
+	/// renewal gates.
 	pub fn wake_rekey_waiters(&mut self) {
 		wake_all(&mut self.rekey_wakers);
+		for stream in self.send_streams.values_mut() {
+			stream.wake();
+		}
+	}
+
+	/// Wakes the writer once owed chunks quiesce while it holds a `RekeyAck`
+	/// back, because the ack trails every old-epoch chunk.
+	fn wake_on_quiesce(&mut self) {
+		if self.unsent_chunks == 0 && self.rekey.holds_ack() {
+			self.wake_rekey_waiters();
+		}
+	}
+
+	/// Decides the `step` of the producer of `stream_id`, and does the work of
+	/// the step on the ledger of the stream.
+	///
+	/// It reads the end of the stream first, then the renewal gate of the
+	/// step, then the credit of a chunk. A held step parks `cx` on the ledger,
+	/// which each end of the stream and each renewal transition wakes. A debit
+	/// does no work on the ledger, so its caller debits under the same lock.
+	///
+	/// # Errors
+	///
+	/// - [`TransportError::OperationFailed`] with
+	///   [`TransportFailure::Cancelled`] -- the ledger is gone. The stream
+	///   resolved underneath the producer through a cancel, a response, a
+	///   GoAway, or a connection failure, and the outcome channel carries the
+	///   real outcome.
+	/// - [`TransportError::ConnectionClosed`] -- a chunk is at its credit limit
+	///   and the connection has failed. No grant can arrive, so a reply whose
+	///   ledger registered after the failure sweep would park for good.
+	fn poll_send_step(&mut self, stream_id: u32, step: SendStep, cx: &Context<'_>) -> Poll<TransportResult<()>> {
+		let held = step.held(self);
+		let closed = self.pending.is_closed();
+		let Some(stream) = self.send_streams.get_mut(&stream_id) else {
+			return Poll::Ready(Err(TransportError::OperationFailed(TransportFailure::Cancelled)));
+		};
+		if held {
+			stream.park(cx);
+			return Poll::Pending;
+		}
+
+		match step {
+			SendStep::Owe(chunks) => {
+				stream.unsent = stream.unsent.saturating_add(chunks);
+				self.unsent_chunks = self.unsent_chunks.saturating_add(chunks);
+			}
+			SendStep::Chunk => {
+				if stream.sent >= stream.limit {
+					if closed {
+						return Poll::Ready(Err(TransportError::ConnectionClosed));
+					}
+
+					stream.park(cx);
+					return Poll::Pending;
+				}
+
+				stream.sent = stream.sent.saturating_add(1);
+				stream.unsent = stream.unsent.saturating_sub(1);
+				self.unsent_chunks = self.unsent_chunks.saturating_sub(1);
+				self.wake_on_quiesce();
+			}
+			SendStep::Debit => {}
+		}
+
+		Poll::Ready(Ok(()))
 	}
 
 	/// The ID a new locally-initiated stream would take, while the connection
@@ -350,11 +532,11 @@ impl MuxState {
 		self.next_stream_id.ok_or(TransportError::Draining)
 	}
 
-	/// Whether a renewal may open in this state: the phase is
-	/// [`RekeyPhase::Idle`], and the connection admits work.
+	/// Whether a renewal may open in this state: the rekey table admits a
+	/// request, and the connection admits work.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	fn admits_renewal(&self) -> bool {
-		self.rekey == RekeyPhase::Idle && self.pending.refusal().is_none()
+		self.rekey.after(RekeyEvent::Request).is_some() && self.pending.refusal().is_none()
 	}
 }
 
@@ -593,56 +775,34 @@ impl MuxShared {
 	}
 
 	/// Drops a stream's sender ledger under the lock. Its unflushed chunks
-	/// return to the drain accounting, and any parked producer wakes to
-	/// observe the removal.
+	/// return to the drain accounting, and the drop of the ledger wakes each
+	/// producer parked on it to observe the removal.
 	fn drop_send_stream(state: &mut MuxState, stream_id: u32) {
-		if let Some(stream) = state.send_streams.remove(&stream_id) {
-			state.unsent_chunks = state.unsent_chunks.saturating_sub(stream.unsent);
-			for waker in stream.credit_wakers {
-				waker.wake();
-			}
+		if let Some(ended) = state.send_streams.remove(&stream_id) {
+			state.unsent_chunks = state.unsent_chunks.saturating_sub(ended.unsent);
+			drop(ended);
 
-			Self::wake_on_quiesce(state);
+			state.wake_on_quiesce();
 		}
 	}
 
-	/// Moves the rekey phase from `from` to `to`, and reports whether the move
-	/// happened.
-	///
-	/// The precondition and the write live together, so the phase moves only
-	/// from `from` and the rekey sequence stays ordered.
+	/// Moves the rekey phase on `event`, and reports whether the table of
+	/// [`RekeyPhase::after`] admitted it.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	fn advance_rekey(state: &mut MuxState, from: RekeyPhase, to: RekeyPhase) -> bool {
-		if state.rekey != from {
+	fn advance_rekey(state: &mut MuxState, event: RekeyEvent) -> bool {
+		let Some(next) = state.rekey.after(event) else {
 			return false;
-		}
+		};
 
-		state.rekey = to;
+		state.rekey = next;
 		true
 	}
 
-	/// Wakes the writer once owed chunks quiesce while it holds a `RekeyAck`
-	/// back, because the ack trails every old-epoch chunk.
-	fn wake_on_quiesce(state: &mut MuxState) {
-		if state.unsent_chunks == 0 && state.rekey == RekeyPhase::FlushingAck {
-			state.wake_rekey_waiters();
-		}
-	}
-
-	/// Registers the sender-side ledger for a stream about to carry
-	/// `chunks` outbound chunk records.
-	pub fn register_send_stream(&self, stream_id: u32, chunks: u64) {
+	/// Registers an empty sender-side ledger for a stream about to carry
+	/// outbound chunk records, which [`Self::add_send_records`] then owes.
+	pub fn register_send_stream(&self, stream_id: u32) {
 		let mut state = self.lock();
-		state.unsent_chunks = state.unsent_chunks.saturating_add(chunks);
-		state.send_streams.insert(
-			stream_id,
-			SendStream {
-				sent: 0,
-				limit: self.initial_send_credit,
-				unsent: chunks,
-				credit_wakers: Vec::new(),
-			},
-		);
+		state.send_streams.insert(stream_id, SendStream::new(self.initial_send_credit));
 	}
 
 	/// Drops a stream's sender ledger outside the pending-table paths, such as
@@ -652,58 +812,49 @@ impl MuxShared {
 		Self::drop_send_stream(&mut state, stream_id);
 	}
 
-	/// Extends a registered sender ledger by `chunks` outbound records.
+	/// Extends a registered sender ledger by `chunks` outbound records, or
+	/// parks `cx` on the ledger while the rekey hard floor holds.
 	///
-	/// Streamed replies learn their length one push at a time. When the
-	/// ledger is gone, the stream already resolved through a cancel or a
-	/// failure, and the send path reports that itself.
-	pub fn add_send_records(&self, stream_id: u32, chunks: u64) {
-		let mut state = self.lock();
-		let Some(stream) = state.send_streams.get_mut(&stream_id) else {
-			return;
-		};
-		stream.unsent = stream.unsent.saturating_add(chunks);
-		state.unsent_chunks = state.unsent_chunks.saturating_add(chunks);
-	}
-
-	/// Consumes one unit of stream credit under the lock, or parks.
+	/// Streamed replies learn their length one push at a time.
+	///
+	/// # Rekey floor
+	///
+	/// The writer parks the floor only while the records left carry the owed
+	/// chunks and the `RekeyAck`, and the ack waits for each owed chunk. Owed
+	/// records therefore grow only while the floor is down. A record that
+	/// waits here registers once the ack or the end of the renewal lifts the
+	/// floor, or it meets the end of its stream first.
 	///
 	/// # Errors
 	///
 	/// - [`TransportError::OperationFailed`] with
-	///   [`TransportFailure::Cancelled`] -- the ledger is gone. The stream
-	///   resolved underneath the sender through a cancel, a response, or a
-	///   connection failure, and the outcome channel carries the real outcome.
-	/// - [`TransportError::ConnectionClosed`] -- the ledger is at its limit and
-	///   the connection has failed. No grant can arrive, so a reply whose
-	///   ledger registered after the failure sweep would park for good.
-	fn take_chunk_credit(state: &mut MuxState, stream_id: u32, cx: &mut Context<'_>) -> Poll<TransportResult<()>> {
-		let Some(stream) = state.send_streams.get_mut(&stream_id) else {
-			return Poll::Ready(Err(TransportError::OperationFailed(TransportFailure::Cancelled)));
-		};
-		if stream.sent >= stream.limit {
-			if state.pending.is_closed() {
-				return Poll::Ready(Err(TransportError::ConnectionClosed));
-			}
+	///   [`TransportFailure::Cancelled`] -- the ledger is gone, because the
+	///   stream ended through a cancel, a response, a GoAway, or a connection
+	///   failure.
+	pub fn poll_add_send_records(
+		&self,
+		stream_id: u32,
+		chunks: u64,
+		cx: &mut Context<'_>,
+	) -> Poll<TransportResult<()>> {
+		self.lock().poll_send_step(stream_id, SendStep::Owe(chunks), cx)
+	}
 
-			park_waker(&mut stream.credit_wakers, cx);
-			return Poll::Pending;
-		}
-
-		stream.sent = stream.sent.saturating_add(1);
-		stream.unsent = stream.unsent.saturating_sub(1);
-		state.unsent_chunks = state.unsent_chunks.saturating_sub(1);
-		Self::wake_on_quiesce(state);
-
-		Poll::Ready(Ok(()))
+	/// Extends a registered sender ledger by `chunks` outbound records once
+	/// the rekey hard floor is down, through [`Self::poll_add_send_records`].
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::poll_add_send_records`].
+	pub async fn add_send_records(&self, stream_id: u32, chunks: u64) -> TransportResult<()> {
+		poll_fn(|cx| self.poll_add_send_records(stream_id, chunks, cx)).await
 	}
 
 	/// Resolves once the peer's grant admits the stream's next chunk, and
 	/// consumes one unit of credit.
 	#[cfg(test)]
 	pub fn poll_send_chunk(&self, stream_id: u32, cx: &mut Context<'_>) -> Poll<TransportResult<()>> {
-		let mut state = self.lock();
-		Self::take_chunk_credit(&mut state, stream_id, cx)
+		self.lock().poll_send_step(stream_id, SendStep::Chunk, cx)
 	}
 
 	/// Consumes one unit of stream credit and enqueues the chunk's envelope in
@@ -715,9 +866,11 @@ impl MuxShared {
 	///
 	/// # Rekey floor
 	///
-	/// Chunks also park on the rekey hard floor, because send records at the
-	/// drain headroom with a renewal in flight are reserved for control and the
-	/// exchange legs.
+	/// Chunks also park on the rekey hard floor while the renewal awaits its
+	/// response, because send records at the drain headroom are reserved for
+	/// control and the exchange legs. From the response on, each owed chunk
+	/// passes the floor, because the `RekeyAck` waits for every one of them.
+	/// The writer parks the floor only while the records left carry them.
 	///
 	/// # Errors
 	///
@@ -733,12 +886,7 @@ impl MuxShared {
 		cx: &mut Context<'_>,
 	) -> Poll<TransportResult<()>> {
 		let mut state = self.lock();
-		if state.rekey_hard_floor {
-			park_waker(&mut state.rekey_wakers, cx);
-			return Poll::Pending;
-		}
-
-		match Self::take_chunk_credit(&mut state, stream_id, cx) {
+		match state.poll_send_step(stream_id, SendStep::Chunk, cx) {
 			Poll::Ready(Ok(())) => {}
 			other => return other,
 		}
@@ -768,10 +916,7 @@ impl MuxShared {
 		}
 
 		stream.limit = limit;
-
-		for waker in stream.credit_wakers.drain(..) {
-			waker.wake();
-		}
+		stream.wake();
 	}
 
 	/// Debits `credits` from the budget in `state`.
@@ -816,7 +961,8 @@ impl MuxShared {
 		Self::debit_budget(&mut state, self.budget_drain_headroom, credits, reserved)
 	}
 
-	/// Debits the outbound session budget between renewals.
+	/// Debits the outbound session budget between renewals, for a send that
+	/// holds no stream ledger yet.
 	///
 	/// Client admissions park across a renewal so every debit belongs to one
 	/// epoch. Budgets reset at `RekeyDone`, and a debit issued mid-renewal
@@ -835,9 +981,7 @@ impl MuxShared {
 		cx: &mut Context<'_>,
 	) -> Poll<TransportResult<BudgetStanding>> {
 		let mut state = self.lock();
-		let draining = state.pending.is_draining();
-		let renewing = state.opens_renewals && state.rekey != RekeyPhase::Idle;
-		if renewing && !draining {
+		if SendStep::Debit.held(&state) {
 			park_waker(&mut state.rekey_wakers, cx);
 			return Poll::Pending;
 		}
@@ -845,11 +989,37 @@ impl MuxShared {
 		Poll::Ready(Self::debit_budget(&mut state, self.budget_drain_headroom, credits, reserved))
 	}
 
-	/// Debits the outbound budget, and waits out any renewal in flight.
+	/// Debits the outbound session budget for a push of the open stream
+	/// `stream_id`, as [`Self::poll_admit_debit`] does, and parks `cx` on the
+	/// ledger of the stream. A stream that ended refuses the push before the
+	/// debit.
 	///
-	/// This is the one admission of emits, pushes, and responses, so the
-	/// connection's trail records each debit that the budget refuses here, as
-	/// `MUX_BUDGET_REFUSED`.
+	/// # Errors
+	///
+	/// - The errors of [`Self::poll_admit_debit`].
+	/// - [`TransportError::OperationFailed`] with
+	///   [`TransportFailure::Cancelled`] -- the ledger is gone, because the
+	///   stream ended through a cancel, a response, a GoAway, or a connection
+	///   failure.
+	pub fn poll_admit_stream_debit(
+		&self,
+		stream_id: u32,
+		credits: u64,
+		reserved: bool,
+		cx: &mut Context<'_>,
+	) -> Poll<TransportResult<BudgetStanding>> {
+		let mut state = self.lock();
+		match state.poll_send_step(stream_id, SendStep::Debit, cx) {
+			Poll::Ready(Ok(())) => {}
+			Poll::Ready(Err(ended)) => return Poll::Ready(Err(ended)),
+			Poll::Pending => return Poll::Pending,
+		}
+
+		Poll::Ready(Self::debit_budget(&mut state, self.budget_drain_headroom, credits, reserved))
+	}
+
+	/// Debits the outbound budget, and waits out any renewal in flight, for an
+	/// emit or a response that holds no stream ledger yet.
 	///
 	/// # Errors
 	///
@@ -858,12 +1028,63 @@ impl MuxShared {
 	///   the record of a refusal, in place of the refusal.
 	pub async fn admit_debit(&self, credits: u64, reserved: bool) -> TransportResult<BudgetStanding> {
 		let admitted = poll_fn(|cx| self.poll_admit_debit(credits, reserved, cx)).await;
+		self.trace_admission(admitted, credits, reserved)
+	}
 
-		#[cfg(feature = "instrument")]
+	/// Debits the outbound budget for a push of the open stream `stream_id`,
+	/// and waits out any renewal in flight.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`poll_admit_stream_debit`](Self::poll_admit_stream_debit).
+	/// - The injected error, when the runtime fault model injects a fault at
+	///   the record of a refusal, in place of the refusal.
+	pub async fn admit_stream_debit(
+		&self,
+		stream_id: u32,
+		credits: u64,
+		reserved: bool,
+	) -> TransportResult<BudgetStanding> {
+		let admitted = poll_fn(|cx| self.poll_admit_stream_debit(stream_id, credits, reserved, cx)).await;
+		self.trace_admission(admitted, credits, reserved)
+	}
+
+	/// Returns `admitted`, and records a debit of `credits` that the budget
+	/// refused on the connection's trail, as `MUX_BUDGET_REFUSED`. Every
+	/// admission of emits, pushes, and responses returns through here.
+	///
+	/// # Errors
+	///
+	/// - The error in `admitted`.
+	/// - The injected error, when the runtime fault model injects a fault at
+	///   the record of a refusal, in place of the refusal.
+	#[cfg(feature = "instrument")]
+	fn trace_admission(
+		&self,
+		admitted: TransportResult<BudgetStanding>,
+		credits: u64,
+		reserved: bool,
+	) -> TransportResult<BudgetStanding> {
 		if let Err(TransportError::OperationFailed(TransportFailure::BudgetExhausted)) = admitted {
 			self.trace_budget_refusal(credits, reserved)?;
 		}
 
+		admitted
+	}
+
+	/// Returns `admitted`. A build without `instrument` keeps no trail.
+	///
+	/// # Errors
+	///
+	/// - The error in `admitted`.
+	#[cfg(not(feature = "instrument"))]
+	#[expect(unused_variables)]
+	fn trace_admission(
+		&self,
+		admitted: TransportResult<BudgetStanding>,
+		credits: u64,
+		reserved: bool,
+	) -> TransportResult<BudgetStanding> {
 		admitted
 	}
 
@@ -960,17 +1181,16 @@ impl MuxShared {
 		}
 
 		let request = open()?;
-		Self::advance_rekey(&mut state, RekeyPhase::Idle, RekeyPhase::AwaitingResponse);
-		Some(request)
+		Self::advance_rekey(&mut state, RekeyEvent::Request).then_some(request)
 	}
 
-	/// Whether owed c2s chunks have quiesced: the registered and flushed counts
-	/// agree. Otherwise it parks `cx` on the rekey waker set, so the caller
-	/// re-polls when the last owed chunk flushes.
+	/// Whether a held `RekeyAck` may be written: the renewal holds it, and
+	/// every owed c2s chunk enqueued. Otherwise it parks `cx` on the rekey
+	/// waker set, so the caller re-polls when the last owed chunk flushes.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	pub fn poll_chunks_quiesced(&self, cx: &Context<'_>) -> bool {
+	pub fn poll_ack_due(&self, cx: &Context<'_>) -> bool {
 		let mut state = self.lock();
-		if state.unsent_chunks == 0 {
+		if state.rekey.holds_ack() && state.unsent_chunks == 0 {
 			return true;
 		}
 
@@ -988,13 +1208,14 @@ impl MuxShared {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn admit_rekey_response(&self) -> bool {
 		let mut state = self.lock();
-		if !Self::advance_rekey(&mut state, RekeyPhase::AwaitingResponse, RekeyPhase::FlushingAck) {
+		if !Self::advance_rekey(&mut state, RekeyEvent::Response) {
 			return false;
 		}
 
-		// Owed chunks may already be quiescent, so give the writer its wake
-		// here, ahead of the next ledger transition.
-		Self::wake_on_quiesce(&mut state);
+		// The response releases the chunks parked on the hard floor, and owed
+		// chunks may already be quiescent for the writer, so every parked task
+		// wakes.
+		state.wake_rekey_waiters();
 		true
 	}
 
@@ -1003,7 +1224,7 @@ impl MuxShared {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn mark_ack_written(&self) {
 		let mut state = self.lock();
-		if !Self::advance_rekey(&mut state, RekeyPhase::FlushingAck, RekeyPhase::AwaitingDone) {
+		if !Self::advance_rekey(&mut state, RekeyEvent::Ack) {
 			return;
 		}
 
@@ -1021,7 +1242,7 @@ impl MuxShared {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn complete_renewal(&self, receipt: StoredReceipt) -> bool {
 		let mut state = self.lock();
-		if !Self::advance_rekey(&mut state, RekeyPhase::AwaitingDone, RekeyPhase::Idle) {
+		if !Self::advance_rekey(&mut state, RekeyEvent::Done) {
 			return false;
 		}
 
@@ -1055,9 +1276,10 @@ impl MuxShared {
 		state.wake_rekey_waiters();
 	}
 
-	/// Parks data chunks, because send records are down to the drain headroom
-	/// while a renewal is in flight, and what remains is reserved for control
-	/// and the exchange legs.
+	/// Parks new streams, new owed records, and data chunks, because send
+	/// records are down to the drain headroom while a renewal is in flight. The
+	/// response releases the owed chunks, and what else remains is reserved for
+	/// control and the exchange legs.
 	///
 	/// # Phase check
 	///
@@ -1066,10 +1288,19 @@ impl MuxShared {
 	/// closed the renewal would park data until the connection died. With the
 	/// phase `Idle` it leaves the floor down and returns `false`, and the
 	/// caller falls through to the drain decision.
+	///
+	/// # Fit check
+	///
+	/// The released chunks precede the `RekeyAck`, so the floor parks only
+	/// while the `remaining` send records carry each owed chunk and the ack.
+	/// The count and the park share the lock, and owed records stop growing
+	/// at the park, so the chunks that the park counts are the chunks that
+	/// the ack waits for. Otherwise it returns `false`.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	pub fn park_hard_floor(&self) -> bool {
+	pub fn park_hard_floor(&self, remaining: u64) -> bool {
 		let mut state = self.lock();
-		if state.rekey == RekeyPhase::Idle {
+		let owed_and_ack_fit = remaining > state.unsent_chunks;
+		if !state.rekey.in_flight() || !owed_and_ack_fit {
 			return false;
 		}
 
@@ -1290,7 +1521,9 @@ impl MuxShared {
 	///
 	/// # Preconditions
 	///
-	/// It checks every precondition, such as the rekey hard floor, before it
+	/// It reads admission first, so a reservation that a GoAway or a failure
+	/// ended refuses at once, and then the rekey hard floor, which holds an
+	/// Open as it holds any growth of owed records. Each check runs before it
 	/// consumes the ID, so a `Pending` leaves the ID and the queue slot free.
 	/// The fresh ledger's initial credit is at least one, so the Open's own
 	/// credit debit proceeds at once.
@@ -1309,15 +1542,17 @@ impl MuxShared {
 		cx: &mut Context<'_>,
 	) -> Poll<TransportResult<u32>> {
 		let mut state = self.lock();
-		if state.rekey_hard_floor {
-			park_waker(&mut state.rekey_wakers, cx);
-			return Poll::Pending;
-		}
-
 		let stream_id = match state.admissible_stream_id() {
 			Ok(stream_id) => stream_id,
 			Err(refusal) => return Poll::Ready(Err(refusal)),
 		};
+
+		let seed = SendStep::Owe(request.records);
+		if seed.held(&state) {
+			park_waker(&mut state.rekey_wakers, cx);
+			return Poll::Pending;
+		}
+
 		// This builds the record before anything registers, so an Open that
 		// does not encode leaves the reservation whole.
 		let package = match MuxOpenPackage::new(stream_id, request.last, request.kind, request.payload) {
@@ -1339,19 +1574,13 @@ impl MuxShared {
 
 		state.next_stream_id = stream_id.checked_add(2);
 		reservation.slot.assign(stream_id);
-		// Seed the ledger, then take the Open's own credit, which the initial
-		// grant floor of one admits at once.
-		state.unsent_chunks = state.unsent_chunks.saturating_add(request.records);
-		state.send_streams.insert(
-			stream_id,
-			SendStream {
-				sent: 0,
-				limit: self.initial_send_credit,
-				unsent: request.records,
-				credit_wakers: Vec::new(),
-			},
-		);
-		if let Poll::Ready(Err(err)) = Self::take_chunk_credit(&mut state, stream_id, cx) {
+		// Seed the ledger, then take the Open's own credit. The floor is down
+		// and the initial grant floor is one, so both steps apply at once.
+		state.send_streams.insert(stream_id, SendStream::new(self.initial_send_credit));
+
+		let seeded = state.poll_send_step(stream_id, seed, cx);
+		let credited = state.poll_send_step(stream_id, SendStep::Chunk, cx);
+		if let (Poll::Ready(Err(err)), _) | (_, Poll::Ready(Err(err))) = (seeded, credited) {
 			return Poll::Ready(Err(err));
 		}
 
@@ -1446,7 +1675,7 @@ impl MuxShared {
 	/// Drops every pending slot on connection failure.
 	///
 	/// - Receivers observe cancellation.
-	/// - Producers parked on credit observe the ledger removal.
+	/// - Producers parked on a stream observe the drop of its ledger.
 	/// - Any renewal in flight is dead, and the peer abandoned its `RekeyDone`,
 	///   so parked admissions resume and meet the failure.
 	/// - Admission ends for good under the lock that clears the tables, so a
@@ -1460,12 +1689,7 @@ impl MuxShared {
 		// forwarder the table admitted.
 		self.fail_all_duplex();
 
-		for (_, stream) in state.send_streams.drain() {
-			for waker in stream.credit_wakers {
-				waker.wake();
-			}
-		}
-
+		state.send_streams.clear();
 		state.unsent_chunks = 0;
 		Self::abandon_renewal(&mut state);
 		state.wake_drain_waiters();
@@ -1525,7 +1749,11 @@ impl MuxShared {
 	/// It returns the `last_stream_id` to advertise, or `None` when shutdown
 	/// already began.
 	pub fn begin_shutdown(&self) -> Option<u32> {
-		let mut state = self.lock();
+		Self::halt(&mut self.lock())
+	}
+
+	/// The [`Self::begin_shutdown`] of a state that the caller holds.
+	fn halt(state: &mut MuxState) -> Option<u32> {
 		if state.goaway_sent.is_some() {
 			return None;
 		}
@@ -1536,6 +1764,21 @@ impl MuxShared {
 		state.wake_rekey_waiters();
 
 		Some(state.last_peer_stream_id)
+	}
+
+	/// Ends a renewal whose deadline passed. The check, the shutdown, and the
+	/// abandonment share one lock, so a renewal that the reader concluded
+	/// first keeps the connection.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	pub fn expire_renewal(&self) -> Expiry {
+		let mut state = self.lock();
+		if !state.rekey.in_flight() {
+			return Expiry::Concluded;
+		}
+
+		let last_peer = Self::halt(&mut state);
+		Self::abandon_renewal(&mut state);
+		Expiry::Expired { last_peer }
 	}
 
 	/// Validates and records the ID of a stream that the peer initiates, per
@@ -1712,6 +1955,68 @@ impl MuxShared {
 	}
 }
 
+/// The facts of one connection that decide its next step, which the
+/// connection model of the suite reads as the name of a state.
+#[cfg(all(feature = "testing", mux_rekey))]
+impl MuxShared {
+	/// Each fact of the shared state that a later step reads, with the ledger
+	/// of each of `stream_ids`.
+	pub fn facts(&self, stream_ids: impl IntoIterator<Item = u32>) -> String {
+		let state = self.lock();
+		let MuxState {
+			next_stream_id,
+			last_peer_stream_id,
+			pending,
+			// Pings take no part in the model.
+			next_ping_opaque: _,
+			send_streams,
+			send_budget,
+			unsent_chunks,
+			goaway_sent,
+			goaway_received,
+			goaway_reason,
+			// The model reads each wake through the waker of the party.
+			drain_wakers: _,
+			slot_wakers: _,
+			open_wakers: _,
+			rekey,
+			rekey_hard_floor,
+			opens_renewals,
+			rekey_wakers,
+		} = &*state;
+
+		let ledgers: Vec<Option<(u64, u64, u64, usize)>> = stream_ids
+			.into_iter()
+			.map(|stream_id| send_streams.get(&stream_id))
+			.map(|ledger| ledger.map(|ledger| (ledger.unsent, ledger.sent, ledger.limit, ledger.wakers.len())))
+			.collect();
+		let admission = (pending.refusal(), pending.open_load(), next_stream_id, last_peer_stream_id);
+		let budget = (send_budget, unsent_chunks);
+		let goaway = (goaway_sent, goaway_received, goaway_reason);
+		let renewal = (rekey, rekey_hard_floor, opens_renewals, rekey_wakers.len());
+		format!("{admission:?} {budget:?} {goaway:?} {renewal:?} {ledgers:?}")
+	}
+
+	/// The chunks of `stream_id` that wait to enqueue.
+	pub fn owed(&self, stream_id: u32) -> u64 {
+		let state = self.lock();
+		state.send_streams.get(&stream_id).map_or(0, |ledger| ledger.unsent)
+	}
+
+	/// Whether the rekey hard floor holds.
+	pub fn hard_floor(&self) -> bool {
+		self.lock().rekey_hard_floor
+	}
+
+	/// Whether a producer of `stream_id` waits for a credit grant: it parked
+	/// on the ledger, and the ledger is at its credit limit.
+	pub fn awaits_credit(&self, stream_id: u32) -> bool {
+		let state = self.lock();
+		let ledger = state.send_streams.get(&stream_id);
+		ledger.is_some_and(|ledger| !ledger.wakers.is_empty() && ledger.sent >= ledger.limit)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::super::fixtures::{drained, noop_cx, FlagWake};
@@ -1734,6 +2039,47 @@ mod tests {
 
 	/// The stream cap of a [`link_in`] link.
 	const LINK_CAP: u32 = 2;
+
+	// The cases check every renewal event from every renewal phase, so the
+	// table admits each step from the phase before it alone.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	crate::tb_cases! {
+		fn the_rekey_table((phase, event, after): (RekeyPhase, RekeyEvent, Option<RekeyPhase>)) {
+			assert_eq!(phase.after(event), after);
+		}
+		cases {
+			idle_requests => (RekeyPhase::Idle, RekeyEvent::Request, Some(RekeyPhase::AwaitingResponse)),
+			idle_refuses_response => (RekeyPhase::Idle, RekeyEvent::Response, None),
+			idle_refuses_ack => (RekeyPhase::Idle, RekeyEvent::Ack, None),
+			idle_refuses_done => (RekeyPhase::Idle, RekeyEvent::Done, None),
+			awaiting_response_refuses_request => (RekeyPhase::AwaitingResponse, RekeyEvent::Request, None),
+			awaiting_response_admits_response => (RekeyPhase::AwaitingResponse, RekeyEvent::Response, Some(RekeyPhase::FlushingAck)),
+			awaiting_response_refuses_ack => (RekeyPhase::AwaitingResponse, RekeyEvent::Ack, None),
+			awaiting_response_refuses_done => (RekeyPhase::AwaitingResponse, RekeyEvent::Done, None),
+			flushing_ack_refuses_request => (RekeyPhase::FlushingAck, RekeyEvent::Request, None),
+			flushing_ack_refuses_response => (RekeyPhase::FlushingAck, RekeyEvent::Response, None),
+			flushing_ack_writes_ack => (RekeyPhase::FlushingAck, RekeyEvent::Ack, Some(RekeyPhase::AwaitingDone)),
+			flushing_ack_refuses_done => (RekeyPhase::FlushingAck, RekeyEvent::Done, None),
+			awaiting_done_refuses_request => (RekeyPhase::AwaitingDone, RekeyEvent::Request, None),
+			awaiting_done_refuses_response => (RekeyPhase::AwaitingDone, RekeyEvent::Response, None),
+			awaiting_done_refuses_ack => (RekeyPhase::AwaitingDone, RekeyEvent::Ack, None),
+			awaiting_done_completes => (RekeyPhase::AwaitingDone, RekeyEvent::Done, Some(RekeyPhase::Idle)),
+		}
+	}
+
+	// A renewal is in flight off `Idle`, and the writer holds the ack back in
+	// `FlushingAck` alone.
+	crate::tb_cases! {
+		fn a_rekey_phase_names_its_state((phase, in_flight, holds_ack): (RekeyPhase, bool, bool)) {
+			assert_eq!((phase.in_flight(), phase.holds_ack()), (in_flight, holds_ack));
+		}
+		cases {
+			idle => (RekeyPhase::Idle, false, false),
+			awaiting_response => (RekeyPhase::AwaitingResponse, true, false),
+			flushing_ack => (RekeyPhase::FlushingAck, true, true),
+			awaiting_done => (RekeyPhase::AwaitingDone, true, false),
+		}
+	}
 
 	/// Receives the peer's GoAway of `reason` above `last_stream_id` on
 	/// `shared`, whose trace injects no fault.
@@ -2349,12 +2695,19 @@ mod tests {
 		settings.with_send_budget(send_budget)
 	}
 
+	/// Registers a ledger for `stream_id` that owes `chunks` records.
+	fn owe(shared: &MuxShared, stream_id: u32, chunks: u64) {
+		shared.register_send_stream(stream_id);
+		// The setups leave the rekey floor down, so the records register at once.
+		let _ = shared.poll_add_send_records(stream_id, chunks, &mut noop_cx());
+	}
+
 	/// A chunk parks at the credit limit of its stream and resumes on a
 	/// grant.
 	#[test]
 	fn a_chunk_parks_at_its_credit_limit_and_resumes_on_a_grant() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(1, None));
-		shared.register_send_stream(1, 2);
+		owe(&shared, 1, 2);
 
 		let first = shared.poll_send_chunk(1, &mut noop_cx());
 		let parked = FlagWake::parked();
@@ -2374,7 +2727,7 @@ mod tests {
 	fn a_chunk_at_its_limit_fails_after_a_connection_failure() {
 		let shared = MuxShared::fixture(MuxRole::Server, &metered_settings(1, None));
 		shared.fail_all_pending();
-		shared.register_send_stream(2, 2);
+		owe(&shared, 2, 2);
 
 		let first = shared.poll_send_chunk(2, &mut noop_cx());
 		let at_limit = shared.poll_send_chunk(2, &mut noop_cx());
@@ -2433,7 +2786,7 @@ mod tests {
 	#[test]
 	fn a_chunk_fails_after_its_ledger_drops() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(1, None));
-		shared.register_send_stream(1, 1);
+		owe(&shared, 1, 1);
 		shared.finish_send_stream(1);
 		assert!(matches!(
 			shared.poll_send_chunk(1, &mut noop_cx()),
@@ -2446,7 +2799,7 @@ mod tests {
 	#[test]
 	fn a_grant_below_the_limit_leaves_the_limit() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
-		shared.register_send_stream(1, 4);
+		owe(&shared, 1, 4);
 		shared.apply_credit_grant(1, 1);
 
 		let mut cx = noop_cx();
@@ -2459,8 +2812,8 @@ mod tests {
 	#[test]
 	fn unsent_chunks_track_each_send_and_each_finished_stream() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(8, None));
-		shared.register_send_stream(1, 3);
-		shared.register_send_stream(3, 2);
+		owe(&shared, 1, 3);
+		owe(&shared, 3, 2);
 		assert_eq!(shared.unsent_chunks(), 5);
 
 		let mut cx = noop_cx();
@@ -2551,11 +2904,88 @@ mod tests {
 		assert!(matches!(shared.debit_send_budget(u64::MAX, false), Ok(BudgetStanding::Healthy)));
 	}
 
+	/// The send records left that carry one owed chunk and the `RekeyAck`.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	const ONE_CHUNK_AND_ACK: u64 = 2;
+
+	/// The outcome of one poll of a producer, in a form that compares.
+	#[derive(Debug, PartialEq, Eq)]
+	enum Polled {
+		Pending,
+		Ready,
+		Cancelled,
+		Draining,
+		Failed,
+	}
+
+	impl<T> From<Poll<TransportResult<T>>> for Polled {
+		fn from(poll: Poll<TransportResult<T>>) -> Self {
+			match poll {
+				Poll::Pending => Self::Pending,
+				Poll::Ready(Ok(_)) => Self::Ready,
+				Poll::Ready(Err(TransportError::OperationFailed(TransportFailure::Cancelled))) => Self::Cancelled,
+				Poll::Ready(Err(TransportError::Draining)) => Self::Draining,
+				Poll::Ready(Err(_)) => Self::Failed,
+			}
+		}
+	}
+
+	/// A producer of one stream that a renewal holds back.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[derive(Debug, Clone, Copy)]
+	enum Producer {
+		/// A trailer or a push that owes one more record, which the floor holds.
+		Owe,
+		/// An owed chunk, which the floor holds until the response.
+		Chunk,
+		/// A push that debits the budget, which the renewal holds.
+		Debit,
+	}
+
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	impl Producer {
+		/// Polls this producer of `stream_id` once under `cx`.
+		fn poll(self, shared: &MuxShared, stream_id: u32, cx: &mut Context<'_>) -> Polled {
+			match self {
+				Self::Owe => shared.poll_add_send_records(stream_id, 1, cx).into(),
+				Self::Chunk => {
+					let (mut outbound, _wire) = mpsc::channel(4);
+					let mut envelope = Some(TransportEnvelope::from(MuxPingPackage::new(false, 0)));
+					shared.poll_send_enqueue(stream_id, &mut outbound, &mut envelope, cx).into()
+				}
+				Self::Debit => shared.poll_admit_stream_debit(stream_id, 0, false, cx).into(),
+			}
+		}
+	}
+
+	/// An end of one stream while its producer waits.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[derive(Debug, Clone, Copy)]
+	enum End {
+		/// A cancel or an early answer removes the stream.
+		Cancel,
+		/// The peer's GoAway disowns every stream.
+		GoAway,
+	}
+
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	impl End {
+		/// Ends `stream_id` on `shared`.
+		fn of(self, shared: &MuxShared, stream_id: u32) {
+			match self {
+				Self::Cancel => drop(shared.remove_pending(stream_id)),
+				Self::GoAway => receive_goaway(shared, 0, GoAwayReason::Shutdown),
+			}
+		}
+	}
+
 	/// Puts a client-side shared state into an in-flight renewal.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	fn begin_client_renewal(shared: &MuxShared) {
 		shared.mark_rekey_attached();
+
 		let mut state = shared.lock();
+
 		state.rekey = RekeyPhase::AwaitingResponse;
 	}
 
@@ -2615,14 +3045,16 @@ mod tests {
 		assert!(witness.rotated.load(core::sync::atomic::Ordering::SeqCst));
 	}
 
-	/// The hard floor parks a chunk until the Ack of the renewal writes.
+	/// The hard floor parks a chunk while the renewal awaits its response. The
+	/// response releases it, also past a floor that the writer parks again,
+	/// because the writer holds the `RekeyAck` until each owed chunk enqueues.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	#[test]
-	fn the_hard_floor_parks_chunks_until_the_ack_writes() {
+	fn the_hard_floor_releases_owed_chunks_once_the_ack_waits_on_them() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
-		shared.register_send_stream(1, 1);
+		owe(&shared, 1, 1);
 		begin_client_renewal(&shared);
-		assert!(shared.park_hard_floor());
+		assert!(shared.park_hard_floor(ONE_CHUNK_AND_ACK));
 
 		let (mut outbound, _outbound_rx) = mpsc::channel(4);
 		let ping = MuxPingPackage::new(false, 0);
@@ -2631,14 +3063,150 @@ mod tests {
 		let pending = shared.poll_send_enqueue(1, &mut outbound, &mut slot, &mut parked.cx());
 		assert!(matches!(pending, Poll::Pending));
 
-		// The renewal reaches the Ack write through the flush phase, the same
-		// order the reader and writer drive it in.
 		assert!(shared.admit_rekey_response());
-		shared.mark_ack_written();
 		assert!(parked.woken());
+		assert!(shared.park_hard_floor(ONE_CHUNK_AND_ACK));
 
 		let enqueued = shared.poll_send_enqueue(1, &mut outbound, &mut slot, &mut noop_cx());
+		let ack_due = shared.poll_ack_due(&noop_cx());
 		assert!(matches!(enqueued, Poll::Ready(Ok(()))));
+		assert!(ack_due);
+	}
+
+	/// A record that a stream owes after the park, such as the trailer of a
+	/// closed request sink, waits until the `RekeyAck` lifts the floor. The ack
+	/// then trails the chunk that the park counted alone, and keeps the record
+	/// that the park counted for it.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[test]
+	fn a_record_owed_past_the_park_waits_for_the_ack() {
+		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(4, None));
+		owe(&shared, 1, 1);
+		begin_client_renewal(&shared);
+		assert!(shared.park_hard_floor(ONE_CHUNK_AND_ACK));
+
+		let before_response = shared.poll_add_send_records(1, 1, &mut noop_cx());
+		assert!(shared.admit_rekey_response());
+
+		let (mut outbound, _outbound_rx) = mpsc::channel(4);
+		let mut owed = Some(TransportEnvelope::from(MuxPingPackage::new(false, 0)));
+		let enqueued = shared.poll_send_enqueue(1, &mut outbound, &mut owed, &mut noop_cx());
+		let ack_due = shared.poll_ack_due(&noop_cx());
+		let trailer = FlagWake::parked();
+		let before_ack = shared.poll_add_send_records(1, 1, &mut trailer.cx());
+		shared.mark_ack_written();
+
+		let after_ack = shared.poll_add_send_records(1, 1, &mut trailer.cx());
+		assert_eq!(Polled::from(enqueued), Polled::Ready);
+		assert!(trailer.woken());
+		assert_eq!(
+			(
+				Polled::from(before_response),
+				ack_due,
+				Polled::from(before_ack),
+				Polled::from(after_ack)
+			),
+			(Polled::Pending, true, Polled::Pending, Polled::Ready)
+		);
+		assert_eq!(shared.unsent_chunks(), 1);
+	}
+
+	// A producer that waits on a stream during a renewal wakes at each end of
+	// the stream, and its next poll meets the end while the renewal holds.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	crate::tb_cases! {
+		fn a_parked_producer_meets_the_end_of_its_stream((producer, end): (Producer, End)) -> TestResult {
+			let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(4, None));
+			let mut reservation = shared.reserve_stream_slot(slot())?;
+			let mut request = OpenRequest { records: 2, last: false, ..unary_request() };
+			let (mut outbound, _wire) = mpsc::channel(4);
+			let Poll::Ready(opened) = reservation.poll_open(&mut request, &mut outbound, &mut noop_cx()) else {
+				return Err("a writer queue with room takes the Open at once".into());
+			};
+
+			let stream_id = opened?;
+			begin_client_renewal(&shared);
+			assert!(shared.park_hard_floor(ONE_CHUNK_AND_ACK));
+
+			let parked = FlagWake::parked();
+			let before = producer.poll(&shared, stream_id, &mut parked.cx());
+
+			end.of(&shared, stream_id);
+
+			let after = producer.poll(&shared, stream_id, &mut parked.cx());
+			assert_eq!((before, parked.woken(), after), (Polled::Pending, true, Polled::Cancelled));
+			Ok(())
+		}
+		cases {
+			an_owed_record_at_a_cancel => (Producer::Owe, End::Cancel),
+			an_owed_record_at_a_goaway => (Producer::Owe, End::GoAway),
+			a_chunk_at_a_cancel => (Producer::Chunk, End::Cancel),
+			a_chunk_at_a_goaway => (Producer::Chunk, End::GoAway),
+			a_debit_at_a_cancel => (Producer::Debit, End::Cancel),
+			a_debit_at_a_goaway => (Producer::Debit, End::GoAway),
+		}
+	}
+
+	/// An Open that waits on the floor meets the end of admission at its next
+	/// poll, while the floor still holds.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	fn an_open_on_the_floor_meets(end: fn(&MuxShared)) -> TestResult {
+		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(4, None));
+		let mut reservation = shared.reserve_stream_slot(slot())?;
+		begin_client_renewal(&shared);
+		assert!(shared.park_hard_floor(ONE_CHUNK_AND_ACK));
+
+		let parked = FlagWake::parked();
+		let (mut outbound, _wire) = mpsc::channel(4);
+		let mut request = unary_request();
+		let before = Polled::from(reservation.poll_open(&mut request, &mut outbound, &mut parked.cx()));
+
+		end(&shared);
+
+		let after = Polled::from(reservation.poll_open(&mut request, &mut outbound, &mut parked.cx()));
+		assert_eq!((before, parked.woken(), after), (Polled::Pending, true, Polled::Draining));
+		Ok(())
+	}
+
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[test]
+	fn an_open_on_the_floor_meets_a_goaway_of_the_peer() -> TestResult {
+		an_open_on_the_floor_meets(|shared| receive_goaway(shared, 0, GoAwayReason::Shutdown))
+	}
+
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[test]
+	fn an_open_on_the_floor_meets_a_local_shutdown() -> TestResult {
+		an_open_on_the_floor_meets(|shared| {
+			// The watermark that the shutdown returns goes to the writer, which
+			// this test leaves out.
+			let _ = shared.begin_shutdown();
+		})
+	}
+
+	/// A push of a stream that ended refuses before it debits the budget.
+	#[test]
+	fn a_push_of_an_ended_stream_refuses_before_its_debit() -> TestResult {
+		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(4, Some(100)));
+		let stream_id = open_one(&shared)?;
+		drop(shared.remove_pending(stream_id));
+
+		let pushed = Polled::from(shared.poll_admit_stream_debit(stream_id, 10, false, &mut noop_cx()));
+		assert_eq!((pushed, shared.send_budget()), (Polled::Cancelled, Some(100)));
+		Ok(())
+	}
+
+	/// The park counts the owed chunks under its lock, so records that cannot
+	/// carry each owed chunk and the `RekeyAck` leave the floor down.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[test]
+	fn the_hard_floor_stays_down_when_the_owed_chunks_and_ack_cannot_fit() {
+		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
+		owe(&shared, 1, 1);
+		begin_client_renewal(&shared);
+
+		let parked = shared.park_hard_floor(ONE_CHUNK_AND_ACK - 1);
+		assert_eq!((parked, shared.lock().rekey_hard_floor), (false, false));
 	}
 
 	/// The writer observes a renewal in flight, then parks the floor, and the
@@ -2649,13 +3217,13 @@ mod tests {
 	#[test]
 	fn the_hard_floor_stays_down_once_the_renewal_closed() {
 		let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(2, None));
-		shared.register_send_stream(1, 1);
+		owe(&shared, 1, 1);
 		begin_client_renewal(&shared);
 
 		// The reader abandons the renewal after the writer saw it in flight.
 		shared.finish_renewal();
 
-		assert!(!shared.park_hard_floor());
+		assert!(!shared.park_hard_floor(ONE_CHUNK_AND_ACK));
 
 		let (mut outbound, _outbound_rx) = mpsc::channel(4);
 		let ping = MuxPingPackage::new(false, 0);

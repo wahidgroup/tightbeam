@@ -1,10 +1,16 @@
-//! Teardown runs when the scenario body panics.
+//! The service arm of `tb_scenario!`: its teardown when the scenario body
+//! panics, and its grade of the answer of its server.
 //!
 //! A test fails by panicking, so the statement after the client closure is
 //! the one a failing run skips. These tests drive an internal `tb_scenario!`
 //! arm down that path and check the scenario still released what it started.
+//!
+//! [`outcome`] checks how the service arm grades the answer of its server and
+//! the end of its server task.
 
 #![cfg(feature = "tokio")]
+
+mod outcome;
 
 use core::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};

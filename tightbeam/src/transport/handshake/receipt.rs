@@ -35,11 +35,12 @@
 //!   it as public data and never put a secret in it.
 //! - The client's answer is a bearer secret, such as a payment preimage or a
 //!   signed instrument. It goes inside the client's `SignerInfo`, which travels
-//!   to the server only sealed under the session's handshake secret, inside
-//!   the HPKE key-exchange payload or as the `RECEIPT_ACK` attribute of the
-//!   sealed CMS client Finished (see
+//!   to the server only sealed under the session's handshake secret, as the
+//!   `RECEIPT_ACK` attribute of the sealed closing (see
 //!   [forward secrecy](crate::transport::handshake#forward-secrecy)). `Debug`
 //!   output redacts its bytes, so they cannot leak through logs.
+//! - The stored receipt carries the answer, so a party that shows its receipt
+//!   shows the answer with it.
 //!
 //! # Retention
 //!

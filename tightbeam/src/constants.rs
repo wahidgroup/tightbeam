@@ -288,7 +288,8 @@ const _: () = assert!(DEFAULT_REKEY_RECORD_LIMIT > DEFAULT_REKEY_MIN_SPEND_RECOR
 /// finish before the hard floor parks data.
 ///
 /// - If the exchange finishes in time, data resumes under the next epoch.
-/// - Otherwise data parks until the install completes, or the renewal deadline triggers the GoAway drain.
+/// - Past the floor, new streams park until the renewal ends, and data parks until the response arrives.
+/// - The renewal deadline triggers the GoAway drain.
 pub const DEFAULT_REKEY_RENEWAL_ALLOWANCE: u64 = 64;
 
 /// Minimum records a server must have received since the last epoch
@@ -852,16 +853,15 @@ pub const DEFAULT_MAX_HOPS: u8 = 1;
 ///   <https://cwe.mitre.org/data/definitions/770.html>
 pub const MAX_GOSSIP_PAYLOAD_BYTES: usize = 64 * 1024;
 
-/// Ceiling on the initial time-to-live an origin gossip may request.
-///
-/// The time-to-live is the hop radius of a flood, so the cap bounds the basic
-/// reproduction number of one rumor, whatever a publisher requests.
+/// The `metadata.lifetime` that marks a gossip rumor frame that floods. A
+/// rumor frame that keeps its rumor local carries 0, and a gateway refuses a
+/// rumor frame with any other lifetime.
 ///
 /// # Sources
 ///
-/// - CWE-770, allocation of resources without limits or throttling:
-///   <https://cwe.mitre.org/data/definitions/770.html>
-pub const MAX_GOSSIP_TTL: u8 = 8;
+/// - CWE-20, improper input validation:
+///   <https://cwe.mitre.org/data/definitions/20.html>
+pub const GOSSIP_FLOOD_LIFETIME: u8 = 8;
 
 /// Ceiling on distinct gossip rumors retained in one in-memory journal.
 ///
@@ -901,11 +901,6 @@ pub const DEFAULT_GOSSIP_SEEN_TTL_MS: u64 = 120_000;
 /// Retention must be at least as long as the deduplication window, so
 /// reconciliation can repair a node that returns within the window.
 pub const DEFAULT_GOSSIP_RETENTION_MS: u64 = 120_000;
-
-/// Default initial time-to-live an origin gossip requests.
-///
-/// [`MAX_GOSSIP_TTL`] bounds it from above.
-pub const DEFAULT_GOSSIP_TTL: u8 = 8;
 
 /// Default token-bucket burst one gossip signer may spend at once.
 ///
@@ -1029,5 +1024,27 @@ mod tests {
 		let labels: [&[u8]; 3] = [b"tb/a", b"tb/b", b"tb/a/v1"];
 		let free = pairwise_prefix_free(&labels);
 		assert!(!free);
+	}
+
+	// Each domain constant holds the value that its keys and signatures derive
+	// under.
+	crate::tb_cases! {
+		fn a_domain_constant_keeps_its_value((constant, expected): (&[u8], &[u8])) {
+			assert_eq!(constant, expected);
+		}
+		cases {
+			opening_ukm_label => (TIGHTBEAM_OPENING_UKM_LABEL, b"tb/handshake/opening/ukm/v1"),
+			session_kdf_info => (TIGHTBEAM_SESSION_KDF_INFO, b"tb/session/kdf/v1"),
+			server_finished_domain => (TIGHTBEAM_SERVER_FINISHED_DOMAIN, b"tb/handshake/finished/server/v1"),
+			client_finished_domain => (TIGHTBEAM_CLIENT_FINISHED_DOMAIN, b"tb/handshake/finished/client/v1"),
+			ack_key_id_domain => (TIGHTBEAM_ACK_KEY_ID_DOMAIN, b"tb/handshake/ack/kekid/v1"),
+			frame_ukm_label => (TIGHTBEAM_FRAME_UKM_LABEL, b"tb/frame/ukm/v1"),
+			record_key_id_domain => (TIGHTBEAM_RECORD_KEY_ID_DOMAIN, b"tb/session/record/kekid/v1"),
+			closing_kdf_info => (TIGHTBEAM_CLOSING_KDF_INFO, b"tb/session/kdf/closing/v1"),
+			closing_key_id_domain => (TIGHTBEAM_CLOSING_KEY_ID_DOMAIN, b"tb/handshake/closing/kekid/v1"),
+			client_finished_key_info => (TIGHTBEAM_CLIENT_FINISHED_KEY_INFO, b"tb/handshake/finished/client/mac/v1"),
+			server_finished_key_info => (TIGHTBEAM_SERVER_FINISHED_KEY_INFO, b"tb/handshake/finished/server/mac/v1"),
+			hybrid_exchange_label => (TIGHTBEAM_HYBRID_EXCHANGE_LABEL, b"tb/exchange/hybrid/v1"),
+		}
 	}
 }

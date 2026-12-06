@@ -2,8 +2,8 @@
 //!
 //! Gateways flood origin-signed rumors across the colonies of one namespace
 //! and deliver admitted rumors locally under the operator's ingress policy.
-//! A gateway forwards a rumor while its outer relay frame has hop
-//! time-to-live left.
+//! A gateway refloods a rumor once, when its journal records the rumor,
+//! unless the origin keeps the rumor local.
 //!
 //! # Flood scope
 //!
@@ -15,8 +15,8 @@
 //!
 //! A rumor is an origin-signed [`Frame`]. The origin gateway signs it once,
 //! and later hops and anti-entropy repair carry those same signed bytes.
-//! The hop radius is in the OUTER relay frame's `metadata.lifetime`, outside
-//! the content digest.
+//! Its reach is in its own `metadata.lifetime`, which the origin signature
+//! and the content digest cover.
 //!
 //! # Admission path
 //!
@@ -38,8 +38,8 @@ use crate::colony::protocol::IssuedAt;
 use crate::colony::protocol::{GossipRumor, GossipRumorKind};
 use crate::constants::{
 	DEFAULT_GOSSIP_RATE_BURST, DEFAULT_GOSSIP_RATE_REFILL_MS, DEFAULT_GOSSIP_RETENTION_MS, DEFAULT_GOSSIP_SEEN_TTL_MS,
-	DEFAULT_GOSSIP_TTL, MAX_GOSSIP_LOG, MAX_GOSSIP_LOG_PER_SIGNER, MAX_GOSSIP_PAYLOAD_BYTES, MAX_GOSSIP_RATE_SIGNERS,
-	MAX_GOSSIP_TTL,
+	GOSSIP_FLOOD_LIFETIME, MAX_GOSSIP_LOG, MAX_GOSSIP_LOG_PER_SIGNER, MAX_GOSSIP_PAYLOAD_BYTES,
+	MAX_GOSSIP_RATE_SIGNERS,
 };
 use crate::crypto::hash::{Digest, OutputSizeUser};
 use crate::crypto::sign::VerifiedSignature;
@@ -178,8 +178,7 @@ impl VerifiedRumor {
 	/// The digest over the rumor's to-be-signed encoding and its origin
 	/// signature in canonical form.
 	///
-	/// - The digest covers the identity, issue time, payload, and origin signature.
-	/// - The hop radius lives on the OUTER relay frame and MUST NOT enter the digest.
+	/// - The digest covers the identity, issue time, reach, payload, and origin signature.
 	/// - A rumor relayed with `s` flipped to `n - s` digests as its original.
 	///
 	/// # Algorithm
@@ -347,34 +346,134 @@ impl WantList {
 	}
 }
 
-/// A rumor that passed the payload, hop-radius, and freshness checks.
+/// Whether each gateway that takes a rumor in refloods it.
 ///
-/// Only [`AdmittedGossip::admit`] constructs one, and the gateway handler
-/// runs the signature and flood-membership checks before it.
+/// - The rumor frame's `metadata.lifetime` carries the reach by the rule of [`GossipRumor`].
+/// - Anti-entropy repair offers a retained rumor of either reach to each
+///   reconcile peer that lacks it, and the peer refloods a rumor that floods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RumorReach {
+	/// Each gateway that takes the rumor in consumes it and refloods none of
+	/// it.
+	Local,
+	/// Each gateway that takes the rumor in refloods it to its flood.
+	Flood,
+}
+
+impl RumorReach {
+	/// The reach of a rumor frame whose `metadata.lifetime` is `lifetime`, by
+	/// the rule of [`GOSSIP_FLOOD_LIFETIME`], or [`None`] for a lifetime that
+	/// encodes no reach, which admission refuses (CWE-20).
+	pub(crate) fn read(lifetime: u64) -> Option<Self> {
+		match lifetime {
+			0 => Some(Self::Local),
+			lifetime if lifetime == u64::from(GOSSIP_FLOOD_LIFETIME) => Some(Self::Flood),
+			_ => None,
+		}
+	}
+
+	/// The reach of a rumor that this gateway publishes: local when the
+	/// publish asks for a lifetime of 0, and the flood otherwise.
+	pub(crate) fn requested(lifetime: Option<u64>) -> Self {
+		match lifetime {
+			Some(0) => Self::Local,
+			_ => Self::Flood,
+		}
+	}
+
+	/// The `metadata.lifetime` that stamps this reach on a rumor frame.
+	pub(crate) fn lifetime(self) -> u64 {
+		match self {
+			Self::Local => 0,
+			Self::Flood => u64::from(GOSSIP_FLOOD_LIFETIME),
+		}
+	}
+
+	/// The flood that a new rumor at this reach refloods through: `flood` at
+	/// the reach of the flood, and none for a local rumor.
+	pub(crate) fn reflood<F>(self, flood: Option<F>) -> Option<F> {
+		match self {
+			Self::Local => None,
+			Self::Flood => flood,
+		}
+	}
+}
+
+/// A rumor that passed the payload, lifetime, and freshness checks.
+///
+/// Only [`AdmittedGossip::admit`] constructs one, and it parses the reach
+/// from the rumor frame. The gateway handler runs the signature and
+/// flood-membership checks before it.
 pub struct AdmittedGossip {
 	digest: GossipDigest,
 	payload: Vec<u8>,
 	kind: GossipRumorKind,
+	reach: RumorReach,
+}
+
+/// What a gateway does with one admitted rumor, once its journal answered for
+/// the rumor's digest.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Intake<F> {
+	/// The journal already held the digest, so the gateway drops this copy.
+	Drop,
+	/// The journal recorded the digest, so the gateway consumes the rumor. When
+	/// `reflood` holds a flood, the gateway also refloods the rumor through it.
+	Consume { reflood: Option<F> },
+}
+
+/// Why [`AdmittedGossip::admit`] refuses a rumor. A gateway answers each one
+/// with [`TransitStatus::PermissionDenied`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RumorRefusal {
+	/// The rumor breaks a rule that holds at any clock, so an honest relay
+	/// refuses it too and sends none.
+	Invalid,
+	/// The issue time of the rumor lies outside the freshness window at the
+	/// clock of the admission. A rumor that a relay admitted fresh reaches a
+	/// gateway stale after the delay of the hop, or under a clock or a window
+	/// of the gateway's own (CWE-367).
+	Stale,
+}
+
+impl RumorRefusal {
+	/// Whether the refusal blames the relay that sent the rumor: an invalid
+	/// rumor does, and a stale one does not.
+	pub(crate) fn blames_the_relay(self) -> bool {
+		match self {
+			Self::Invalid => true,
+			Self::Stale => false,
+		}
+	}
+}
+
+impl From<RumorRefusal> for TransitStatus {
+	fn from(refusal: RumorRefusal) -> Self {
+		match refusal {
+			RumorRefusal::Invalid | RumorRefusal::Stale => TransitStatus::PermissionDenied,
+		}
+	}
 }
 
 impl AdmittedGossip {
-	/// Admits one verified rumor, or fails closed with
-	/// [`TransitStatus::PermissionDenied`].
+	/// Admits one verified rumor, or refuses it with an [`RumorRefusal`].
 	///
-	/// `ttl` is the hop radius left in the OUTER `metadata.lifetime`. The
-	/// `seen` window judges the rumor's `metadata.order`, its signed issue
-	/// time, at `now`. A gateway passes its gossip configuration's window,
-	/// which its anti-entropy repair also judges by.
+	/// - The rumor's `metadata.lifetime` carries its reach by the rule of [`GossipRumor`].
+	/// - The `seen` window judges the rumor's `metadata.order`, its signed issue time, at `now`.
+	/// - A gateway passes the window of its gossip configuration, which its
+	///   anti-entropy repair also judges by.
 	///
 	/// # Refusal
 	///
-	/// Each of these refuses the rumor:
+	/// Each of these refuses the rumor as [`RumorRefusal::Invalid`]:
 	///
 	/// - The frame is no carrier of a [`GossipRumor`] ([`Frame::decode_message`]).
 	/// - The payload exceeds [`MAX_GOSSIP_PAYLOAD_BYTES`].
-	/// - `ttl` exceeds [`MAX_GOSSIP_TTL`], which caps the hop radius here at the trust boundary (CWE-770).
-	/// - The issue time lies outside the `seen` window of `now`, on either side.
+	/// - The frame carries no lifetime, or one other than 0 and [`GOSSIP_FLOOD_LIFETIME`] (CWE-20).
 	/// - The to-be-signed encoding of the rumor fails, so it has no digest.
+	///
+	/// An issue time outside the `seen` window of `now`, on either side,
+	/// refuses the rumor as [`RumorRefusal::Stale`].
 	///
 	/// # Examples
 	///
@@ -382,40 +481,88 @@ impl AdmittedGossip {
 	/// use core::time::Duration;
 	///
 	/// use tightbeam::clock::UnixMillis;
-	/// use tightbeam::colony::cluster::{AdmittedGossip, FreshnessWindow};
+	/// use tightbeam::colony::cluster::{RumorRefusal, AdmittedGossip, FreshnessWindow};
 	/// use tightbeam::crypto::hash::Sha3_256;
-	/// use tightbeam::policy::TransitStatus;
 	/// use tightbeam::testing::fixtures::TestRumor;
 	///
 	/// let rumor = TestRumor::verified(TestRumor::application(1_000, [1, 2, 3]));
 	/// let seen = FreshnessWindow::new(Duration::from_secs(30));
 	///
-	/// let admitted = AdmittedGossip::admit::<Sha3_256>(&rumor, 0, seen, UnixMillis::new(1_000));
+	/// let admitted = AdmittedGossip::admit::<Sha3_256>(&rumor, seen, UnixMillis::new(1_000));
 	/// assert!(admitted.is_ok_and(|admitted| admitted.payload() == [1, 2, 3]));
 	///
 	/// // 31 s later the issue time is stale.
-	/// let stale = AdmittedGossip::admit::<Sha3_256>(&rumor, 0, seen, UnixMillis::new(32_000));
-	/// assert_eq!(stale.err(), Some(TransitStatus::PermissionDenied));
+	/// let stale = AdmittedGossip::admit::<Sha3_256>(&rumor, seen, UnixMillis::new(32_000));
+	/// assert_eq!(stale.err(), Some(RumorRefusal::Stale));
 	/// ```
 	pub fn admit<D: Digest>(
 		rumor: &VerifiedRumor,
-		ttl: u64,
 		seen: impl Into<FreshnessWindow>,
 		now: UnixMillis,
-	) -> Result<Self, TransitStatus> {
+	) -> Result<Self, RumorRefusal> {
 		let frame = rumor.frame();
-		let body: GossipRumor = frame.decode_message().map_err(|_| TransitStatus::PermissionDenied)?;
-
+		let body: GossipRumor = frame.decode_message().map_err(|_| RumorRefusal::Invalid)?;
+		let reach = frame.metadata().lifetime().and_then(RumorReach::read);
+		let reach = reach.ok_or(RumorRefusal::Invalid)?;
 		let within_payload = body.payload.len() <= MAX_GOSSIP_PAYLOAD_BYTES;
-		let within_ttl = ttl <= u64::from(MAX_GOSSIP_TTL);
 		let fresh = seen.into().admits(frame.issued_at(), now);
-		if within_payload && within_ttl && fresh {
-			let digest = rumor.gossip_digest::<D>().map_err(|_| TransitStatus::PermissionDenied)?;
-			let admitted = Self { digest, payload: body.payload, kind: body.kind };
-			Ok(admitted)
-		} else {
-			Err(TransitStatus::PermissionDenied)
+		if !within_payload {
+			return Err(RumorRefusal::Invalid);
 		}
+		if !fresh {
+			return Err(RumorRefusal::Stale);
+		}
+
+		let digest = rumor.gossip_digest::<D>().map_err(|_| RumorRefusal::Invalid)?;
+		let admitted = Self { digest, payload: body.payload, kind: body.kind, reach };
+		Ok(admitted)
+	}
+
+	/// What this gateway does with the rumor once its journal answered
+	/// `journaled`.
+	///
+	/// - A duplicate drops.
+	/// - A new rumor is consumed, and it refloods through `flood` by the rule of [`RumorReach::reflood`].
+	pub(crate) fn intake<F>(&self, journaled: Admission, flood: Option<F>) -> Intake<F> {
+		match journaled {
+			Admission::Duplicate => Intake::Drop,
+			Admission::New => {
+				let reflood = self.reach.reflood(flood);
+				Intake::Consume { reflood }
+			}
+		}
+	}
+
+	/// The intake of this copy once a probe of the journal found its digest
+	/// `held` or not. It names no flood, because no reflood leaves before the
+	/// journal records the rumor.
+	pub(crate) fn probe(&self, held: bool) -> Intake<()> {
+		let probed = match held {
+			true => Admission::Duplicate,
+			false => Admission::New,
+		};
+		self.intake(probed, None)
+	}
+
+	/// Journal this copy in `journal` under its digest, against the budget of
+	/// `signer`, by the rule of its kind.
+	///
+	/// # Errors
+	///
+	/// - [`ClusterError`] -- the errors of [`GossipJournal::record`] and [`GossipJournal::witness`].
+	pub(crate) fn journal(
+		&self,
+		journal: &dyn GossipJournal,
+		signer: &[u8],
+		rumor: &Frame,
+		now: UnixMillis,
+	) -> Result<Admission, ClusterError> {
+		self.kind.journal(journal, signer, self.digest, rumor, now)
+	}
+
+	/// The reach that the origin signed into the rumor.
+	pub(crate) fn reach(&self) -> RumorReach {
+		self.reach
 	}
 
 	/// The content digest for deduplication and reconciliation.
@@ -446,6 +593,10 @@ pub(crate) trait RumorConsumer {
 	/// Deliver `rumor`, journaled under `digest`, to the local ingress
 	/// servlet.
 	async fn deliver(self, rumor: Frame, digest: GossipDigest) -> Result<(), LoopFault>;
+
+	/// Deliver `rumor` again to the local ingress servlet, while the journal
+	/// retains it as pending under `digest`.
+	async fn redeliver(self, rumor: Frame, digest: GossipDigest) -> Result<(), LoopFault>;
 
 	/// Apply the advertisement frame that `payload` carries to the routing
 	/// state.
@@ -525,7 +676,7 @@ impl GossipRumorKind {
 	///
 	/// # Errors
 	///
-	/// - [`LoopFault`] -- the errors of [`RumorConsumer::deliver`].
+	/// - [`LoopFault`] -- the errors of [`RumorConsumer::redeliver`].
 	pub(crate) async fn retry(
 		self,
 		consumer: impl RumorConsumer,
@@ -533,7 +684,7 @@ impl GossipRumorKind {
 		digest: GossipDigest,
 	) -> Result<(), LoopFault> {
 		match self {
-			Self::Application => consumer.deliver(rumor, digest).await,
+			Self::Application => consumer.redeliver(rumor, digest).await,
 			Self::PeerAdvertisement => Ok(()),
 		}
 	}
@@ -697,8 +848,13 @@ impl GossipAdmission for TokenBucketAdmission {
 ///
 /// A journal keeps each entry while its rumor's issue time lies inside
 /// [`GossipJournal::retention`] of the clock, by the rule of
-/// [`FreshnessWindow::admits`]. Admission judges the same instant, so every
-/// fresh rumor has its digest and its replay reads as a duplicate (CWE-294).
+/// [`FreshnessWindow::admits`].
+///
+/// - Admission judges the same instant, so every fresh rumor has its digest
+///   and its replay reads as a duplicate (CWE-294).
+/// - A journal MAY answer [`Admission::Duplicate`] for an absent digest whose
+///   issue time lies outside retention of a later instant that it pruned at,
+///   because it may have dropped that digest.
 pub trait GossipJournal: Send + Sync {
 	/// Deduplicate and retain one origin-signed rumor in a single step.
 	///
@@ -772,13 +928,12 @@ pub trait GossipJournal: Send + Sync {
 	/// - [`ClusterError`] -- a backend fault, such as a poisoned lock.
 	fn held_digests(&self, now: UnixMillis) -> Result<Vec<GossipDigest>, ClusterError>;
 
-	/// The retained rumor frames for the digests a peer wants, each beside the
-	/// digest the journal recorded it under.
+	/// The retained rumor frames for the digests a peer wants.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError`] -- a backend fault, such as a poisoned lock.
-	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError>;
+	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError>;
 
 	/// The retained rumors that wait for local delivery, each beside the digest
 	/// the journal recorded it under, apart from those a task already claimed
@@ -850,8 +1005,8 @@ pub enum LocalClaim {
 	Taken,
 	/// Another task holds the delivery, or the delivery is complete.
 	Held,
-	/// The journal retains no rumor for this digest, so nothing retries it
-	/// and the caller delivers without a claim.
+	/// The journal retains no rumor for this digest, so nothing retries it,
+	/// and an admission delivers it without a claim.
 	Untracked,
 }
 
@@ -898,13 +1053,35 @@ impl<'a> LocalClaimGuard<'a> {
 		Ok(claim)
 	}
 
+	/// Claim `digest` for a retry of its delivery, or [`None`] when another
+	/// task holds it, its delivery is complete, or the journal retains no
+	/// rumor under it. A retry reads its list of pending rumors before it
+	/// claims each one, so a rumor that a prune dropped since then is out of
+	/// the retry set.
+	///
+	/// # Errors
+	///
+	/// - [`ClusterError`] -- the journal's own fault, as for [`Self::take`].
+	pub(crate) fn retake(
+		journal: &'a dyn GossipJournal,
+		digest: &'a GossipDigest,
+		now: UnixMillis,
+	) -> Result<Option<Self>, ClusterError> {
+		let claim = match journal.claim_local(digest, now)? {
+			LocalClaim::Taken => Some(Self { journal, digest, retries: true }),
+			LocalClaim::Held | LocalClaim::Untracked => None,
+		};
+
+		Ok(claim)
+	}
+
 	/// Record the rumor as delivered, so it leaves the retry set.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError`] -- the journal's own fault. The guard then releases
-	///   the claim to the retry set, so the retry beat offers the unrecorded
-	///   delivery again.
+	///   the claim to the retry set, so the delivery retry offers the
+	///   unrecorded delivery again.
 	pub fn ack(mut self) -> Result<(), ClusterError> {
 		self.journal.ack_local(self.digest)?;
 		self.retries = false;
@@ -938,6 +1115,47 @@ enum LocalDelivery {
 	Delivered,
 }
 
+/// What moves the local delivery of one retained rumor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryEvent {
+	/// A task asks to deliver the rumor.
+	Claim,
+	/// The task that claimed the rumor gives it back after a failed delivery.
+	Release,
+	/// A delivery completed.
+	Ack,
+}
+
+impl LocalDelivery {
+	/// The state after `event`, or [`None`] when this state refuses it and
+	/// stays.
+	///
+	/// - A claim takes a pending rumor alone.
+	/// - A release returns a claimed rumor to the retry set.
+	/// - An ack completes a pending or a claimed rumor. A gateway with no
+	///   ingress acks a pending rumor that no task claimed.
+	fn after(self, event: DeliveryEvent) -> Option<Self> {
+		match (self, event) {
+			(Self::Pending, DeliveryEvent::Claim) => Some(Self::Claimed),
+			(Self::Claimed, DeliveryEvent::Release) => Some(Self::Pending),
+			(Self::Pending | Self::Claimed, DeliveryEvent::Ack) => Some(Self::Delivered),
+			(Self::Pending, DeliveryEvent::Release) | (Self::Claimed, DeliveryEvent::Claim) => None,
+			(Self::Delivered, DeliveryEvent::Claim | DeliveryEvent::Release | DeliveryEvent::Ack) => None,
+		}
+	}
+}
+
+/// What one move of a local delivery did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalMove {
+	/// The table admitted the event, so the delivery moved.
+	Moved,
+	/// The state of the delivery refuses the event, so it stays.
+	Refused,
+	/// The journal retains no rumor under the digest.
+	Untracked,
+}
+
 /// An in-memory [`GossipJournal`] with per-signer partitions.
 ///
 /// Deduplication is global on the content digest. Each relay rebuilds only
@@ -953,15 +1171,82 @@ enum LocalDelivery {
 ///
 /// # Retention
 ///
-/// Each entry keeps its rumor's issue time. Retention prunes on every record,
-/// witness, and read, and drops an entry once that instant lies outside the
-/// window in either clock direction, so a read returns only rumors inside the
-/// window.
+/// - Each entry keeps its rumor's issue time.
+/// - Retention prunes on every record, witness, and read. It drops an entry
+///   once that instant lies outside the window of the latest clock that any
+///   call read, in either direction, so a read returns only rumors inside the
+///   window.
+/// - Two calls can read the clock apart, so a call can find a digest gone that
+///   a prune at a later clock dropped. A record or a witness of a digest whose
+///   issue time lies outside the window of that clock answers
+///   [`Admission::Duplicate`], and so never admits that replay (CWE-294).
+/// - A clock more than the window behind that latest clock stepped back, so
+///   the journal prunes at it from then on. A replay across that step reads
+///   as new once, as across a restart (CWE-294).
 pub struct MemoryGossipJournal {
-	entries: Mutex<HashMap<GossipDigest, JournalEntry>>,
+	ledger: Mutex<Ledger>,
 	retention: Duration,
 	capacity: usize,
 	per_signer_capacity: usize,
+}
+
+/// The entries of a journal, beside the clock that it prunes at. One lock
+/// holds both, so each prune and each guard reads one clock.
+#[derive(Default)]
+struct Ledger {
+	entries: HashMap<GossipDigest, JournalEntry>,
+	/// The latest clock that a call of the journal read, or the clock that
+	/// stepped back behind it.
+	pruned_at: UnixMillis,
+}
+
+impl Ledger {
+	/// Moves the clock of the prune to `now`, and drops each entry whose
+	/// stated issue time lies outside `retention` of that clock.
+	///
+	/// - A call that read an earlier clock prunes at the later one, so it drops
+	///   no entry that a later call holds fresh.
+	/// - Two calls read the clock far less than `retention` apart, so a clock
+	///   more than `retention` behind stepped back, and the prune moves back to
+	///   it, as a restart starts it there.
+	fn prune(&mut self, retention: Duration, now: UnixMillis) {
+		let window = FreshnessWindow::new(retention);
+		let stepped_back = now < self.pruned_at && !window.admits(now, self.pruned_at);
+		self.pruned_at = match stepped_back {
+			true => now,
+			false => self.pruned_at.max(now),
+		};
+
+		let pruned_at = self.pruned_at;
+		self.entries.retain(|_, entry| window.admits(entry.issued_at, pruned_at));
+	}
+
+	/// Whether a prune may have dropped the entry of a rumor issued at
+	/// `issued_at`: that instant lies outside `retention` of the clock of the
+	/// prune.
+	fn may_have_pruned(&self, retention: Duration, issued_at: UnixMillis) -> bool {
+		let window = FreshnessWindow::new(retention);
+		!window.admits(issued_at, self.pruned_at)
+	}
+
+	/// Moves the local delivery of the rumor retained under `digest` by
+	/// `event`, by the table of [`LocalDelivery::after`]. It is the one move
+	/// of a local delivery.
+	fn move_local(&mut self, digest: &GossipDigest, event: DeliveryEvent) -> LocalMove {
+		let Some(entry) = self.entries.get_mut(digest) else {
+			return LocalMove::Untracked;
+		};
+		let JournalBody::Retained { local, .. } = &mut entry.body else {
+			return LocalMove::Untracked;
+		};
+
+		let Some(next) = local.after(event) else {
+			return LocalMove::Refused;
+		};
+
+		*local = next;
+		LocalMove::Moved
+	}
 }
 
 /// The two capacity bounds a journal holds.
@@ -998,7 +1283,7 @@ impl MemoryGossipJournal {
 		let JournalLimits { total, per_signer } = limits;
 
 		Self {
-			entries: Mutex::new(HashMap::new()),
+			ledger: Mutex::default(),
 			retention,
 			capacity: total,
 			per_signer_capacity: per_signer,
@@ -1009,19 +1294,20 @@ impl MemoryGossipJournal {
 	///
 	/// Zero means every retained rumor's delivery is complete.
 	/// [`GossipJournal::pending_local`] leaves out a claimed rumor, in flight
-	/// and off the retry set before its delivery ends, so a convergence
-	/// assertion reads this count instead.
+	/// and off the retry set before its delivery ends, so a test of a retired
+	/// rumor reads this count beside it.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the journal lock is poisoned.
-	#[cfg(any(test, feature = "testing"))]
-	pub fn undelivered_local(&self, now: UnixMillis) -> Result<usize, ClusterError> {
-		let mut entries = self.entries.lock()?;
+	#[cfg(test)]
+	fn undelivered_local(&self, now: UnixMillis) -> Result<usize, ClusterError> {
+		let mut ledger = self.ledger.lock()?;
 
-		Self::prune(&mut entries, self.retention, now);
+		ledger.prune(self.retention, now);
 
-		let undelivered = entries
+		let undelivered = ledger
+			.entries
 			.values()
 			.filter(|entry| {
 				matches!(
@@ -1033,14 +1319,6 @@ impl MemoryGossipJournal {
 
 		Ok(undelivered)
 	}
-
-	/// Drop entries whose stated issue time lies outside the retention window
-	/// in either clock direction. One prune rule serves reads and writes, so
-	/// the two stay consistent.
-	fn prune(entries: &mut HashMap<GossipDigest, JournalEntry>, retention: Duration, now: UnixMillis) {
-		let window = FreshnessWindow::new(retention);
-		entries.retain(|_, entry| window.admits(entry.issued_at, now));
-	}
 }
 
 impl Default for MemoryGossipJournal {
@@ -1049,14 +1327,11 @@ impl Default for MemoryGossipJournal {
 	}
 }
 
-/// The gossip settings: freshness, origin TTL, ingress, journal, and
-/// admission.
+/// The gossip settings: freshness, ingress, journal, and admission.
 pub struct GossipConfig {
 	/// The freshness window for a rumor's issue time (`metadata.order`), to
 	/// each side of the clock.
 	pub seen_ttl: Duration,
-	/// The hop radius of an origin publish, clamped to [`MAX_GOSSIP_TTL`].
-	pub ttl: u8,
 	/// The servlet type that this gateway delivers admitted rumors to.
 	///
 	/// - [`Cluster::start`] mints its route key once, through
@@ -1067,6 +1342,9 @@ pub struct GossipConfig {
 	/// - Local delivery is a policy of the receiving gateway, not part of the rumor.
 	/// - The servlet receives the origin-signed rumor frame. Its message decodes
 	///   as a [`GossipRumor`], and its signature names the publishing gateway.
+	/// - A delivery is at least once while the journal retains the rumor. A
+	///   failed delivery stays pending, and the gateway retries it each
+	///   heartbeat interval.
 	/// - `None` only journals and refloods, and marks the record delivered, out of the pending retry set.
 	///
 	/// [`ClusterConfig::gossip_ingress_key`]: crate::colony::cluster::ClusterConfig::gossip_ingress_key
@@ -1091,7 +1369,6 @@ impl Default for GossipConfig {
 	fn default() -> Self {
 		Self {
 			seen_ttl: Duration::from_millis(DEFAULT_GOSSIP_SEEN_TTL_MS),
-			ttl: DEFAULT_GOSSIP_TTL,
 			ingress: None,
 			journal: Arc::new(MemoryGossipJournal::default()),
 			admission: Arc::new(TokenBucketAdmission::default()),
@@ -1109,13 +1386,22 @@ impl GossipConfig {
 	pub(crate) fn seen_window(&self) -> FreshnessWindow {
 		FreshnessWindow::new(self.seen_ttl)
 	}
+
+	/// Clamps [`Self::seen_ttl`] to the retention of [`Self::journal`].
+	///
+	/// The freshness window MUST stay within journal retention (CWE-294).
+	pub(crate) fn clamp_to_retention(&mut self) {
+		let retention = self.journal.retention();
+		if self.seen_ttl > retention {
+			self.seen_ttl = retention;
+		}
+	}
 }
 
 impl core::fmt::Debug for GossipConfig {
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 		f.debug_struct("GossipConfig")
 			.field("seen_ttl", &self.seen_ttl)
-			.field("ttl", &self.ttl)
 			.field("ingress", &self.ingress)
 			.field("journal", &"<dyn GossipJournal>")
 			.field("admission", &"<dyn GossipAdmission>")
@@ -1141,25 +1427,27 @@ impl MemoryGossipJournal {
 		now: UnixMillis,
 	) -> Result<Admission, ClusterError> {
 		let signer = signer.as_ref();
-		let mut entries = self.entries.lock()?;
-		Self::prune(&mut entries, self.retention, now);
+		let mut ledger = self.ledger.lock()?;
+		ledger.prune(self.retention, now);
 
-		if entries.contains_key(&digest) {
+		let held = ledger.entries.contains_key(&digest);
+		if held || ledger.may_have_pruned(self.retention, issued_at) {
 			return Ok(Admission::Duplicate);
 		}
 
 		let body_kind = discriminant(&body);
-		let signer_held = entries
+		let signer_held = ledger
+			.entries
 			.values()
 			.filter(|entry| entry.signer == signer)
 			.filter(|entry| discriminant(&entry.body) == body_kind)
 			.count();
 
-		let within_global = entries.len() < self.capacity;
+		let within_global = ledger.entries.len() < self.capacity;
 		let within_signer = signer_held < self.per_signer_capacity;
 		if within_global && within_signer {
 			let entry = JournalEntry { signer: signer.to_vec(), issued_at, body };
-			entries.insert(digest, entry);
+			ledger.entries.insert(digest, entry);
 
 			Ok(Admission::New)
 		} else {
@@ -1192,11 +1480,9 @@ impl GossipJournal for MemoryGossipJournal {
 	}
 
 	fn seen(&self, digest: &GossipDigest, now: UnixMillis) -> Result<bool, ClusterError> {
-		let mut entries = self.entries.lock()?;
-
-		Self::prune(&mut entries, self.retention, now);
-
-		Ok(entries.contains_key(digest))
+		let mut ledger = self.ledger.lock()?;
+		ledger.prune(self.retention, now);
+		Ok(ledger.entries.contains_key(digest))
 	}
 
 	fn retention(&self) -> Duration {
@@ -1204,11 +1490,11 @@ impl GossipJournal for MemoryGossipJournal {
 	}
 
 	fn held_digests(&self, now: UnixMillis) -> Result<Vec<GossipDigest>, ClusterError> {
-		let mut entries = self.entries.lock()?;
+		let mut ledger = self.ledger.lock()?;
+		ledger.prune(self.retention, now);
 
-		Self::prune(&mut entries, self.retention, now);
-
-		let digests = entries
+		let digests = ledger
+			.entries
 			.iter()
 			.filter(|(_, entry)| matches!(entry.body, JournalBody::Retained { .. }))
 			.map(|(digest, _)| *digest)
@@ -1217,16 +1503,15 @@ impl GossipJournal for MemoryGossipJournal {
 		Ok(digests)
 	}
 
-	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
-		let mut entries = self.entries.lock()?;
-
-		Self::prune(&mut entries, self.retention, now);
+	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError> {
+		let mut ledger = self.ledger.lock()?;
+		ledger.prune(self.retention, now);
 
 		let found = wanted
 			.iter()
-			.filter_map(|digest| entries.get(digest).map(|entry| (digest, entry)))
-			.filter_map(|(digest, entry)| match &entry.body {
-				JournalBody::Retained { rumor, .. } => Some((*digest, rumor.as_ref().clone())),
+			.filter_map(|digest| ledger.entries.get(digest))
+			.filter_map(|entry| match &entry.body {
+				JournalBody::Retained { rumor, .. } => Some(rumor.as_ref().clone()),
 				JournalBody::Witnessed => None,
 			})
 			.collect();
@@ -1235,11 +1520,11 @@ impl GossipJournal for MemoryGossipJournal {
 	}
 
 	fn pending_local(&self, now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
-		let mut entries = self.entries.lock()?;
+		let mut ledger = self.ledger.lock()?;
+		ledger.prune(self.retention, now);
 
-		Self::prune(&mut entries, self.retention, now);
-
-		let pending = entries
+		let pending = ledger
+			.entries
 			.iter()
 			.filter_map(|(digest, entry)| match &entry.body {
 				JournalBody::Retained { rumor, local: LocalDelivery::Pending } => {
@@ -1253,47 +1538,41 @@ impl GossipJournal for MemoryGossipJournal {
 	}
 
 	fn claim_local(&self, digest: &GossipDigest, now: UnixMillis) -> Result<LocalClaim, ClusterError> {
-		let mut entries = self.entries.lock()?;
+		let mut ledger = self.ledger.lock()?;
+		ledger.prune(self.retention, now);
 
-		Self::prune(&mut entries, self.retention, now);
-
-		let Some(entry) = entries.get_mut(digest) else {
-			return Ok(LocalClaim::Untracked);
-		};
-		let JournalBody::Retained { local, .. } = &mut entry.body else {
-			return Ok(LocalClaim::Untracked);
+		let claim = match ledger.move_local(digest, DeliveryEvent::Claim) {
+			LocalMove::Moved => LocalClaim::Taken,
+			LocalMove::Refused => LocalClaim::Held,
+			LocalMove::Untracked => LocalClaim::Untracked,
 		};
 
-		if *local != LocalDelivery::Pending {
-			return Ok(LocalClaim::Held);
-		}
-
-		*local = LocalDelivery::Claimed;
-		Ok(LocalClaim::Taken)
+		Ok(claim)
 	}
 
 	fn release_local(&self, digest: &GossipDigest) -> Result<(), ClusterError> {
-		let mut entries = self.entries.lock()?;
-		if let Some(entry) = entries.get_mut(digest) {
-			if let JournalBody::Retained { local: local @ LocalDelivery::Claimed, .. } = &mut entry.body {
-				*local = LocalDelivery::Pending;
-			}
-		}
+		let mut ledger = self.ledger.lock()?;
+
+		// A release that finds no claim, or no retained rumor, changes
+		// nothing, so the release reads no answer.
+		let _moved = ledger.move_local(digest, DeliveryEvent::Release);
 
 		Ok(())
 	}
 
 	fn ack_local(&self, digest: &GossipDigest) -> Result<(), ClusterError> {
-		let mut entries = self.entries.lock()?;
-		if let Some(entry) = entries.get_mut(digest) {
-			if let JournalBody::Retained { local, .. } = &mut entry.body {
-				*local = LocalDelivery::Delivered;
-			}
-		}
+		let mut ledger = self.ledger.lock()?;
+
+		// An ack that finds the delivery complete, or no retained rumor,
+		// changes nothing, so the ack reads no answer.
+		let _moved = ledger.move_local(digest, DeliveryEvent::Ack);
 
 		Ok(())
 	}
 }
+
+#[cfg(all(test, feature = "testing-fdr"))]
+mod model;
 
 #[cfg(test)]
 mod tests {
@@ -1302,7 +1581,9 @@ mod tests {
 	use crate::builder::{FrameBuilder, TypeBuilder};
 	use crate::crypto::hash::{Sha3_256, Sha3_512};
 	use crate::crypto::sign::ecdsa::Secp256k1Signature;
+	use crate::crypto::sign::SignerError;
 	use crate::decode;
+	use crate::der::Encode;
 	use crate::encode;
 	use crate::tb_cases;
 	use crate::testing::{TestFrame, TestIdentity, TestKey, TestMessage, TestResult, TestRumor};
@@ -1312,6 +1593,9 @@ mod tests {
 
 	/// The freshness and retention window the fixtures run under.
 	const WINDOW: Duration = Duration::from_millis(30_000);
+
+	/// The lifetime of a rumor that floods.
+	const FLOOD: u64 = GOSSIP_FLOOD_LIFETIME as u64;
 
 	/// The fixed rumor, beside its digest.
 	fn rumor() -> (Frame, GossipDigest) {
@@ -1364,7 +1648,7 @@ mod tests {
 		assert_eq!(TestRumor::digest(&frame), TestRumor::digest(&frame));
 	}
 
-	// A digest tracks the payload and the order of its rumor.
+	// A digest tracks the payload, the order, and the reach of its rumor.
 	tb_cases! {
 		fn the_digest_tracks(other: Frame) {
 			let (_rumor, digest) = rumor();
@@ -1373,7 +1657,22 @@ mod tests {
 		cases {
 			payload => TestRumor::application(1_000, [9, 9, 9]),
 			order => TestRumor::application(2_000, [1, 2, 3]),
+			reach => rumor_at(0),
 		}
+	}
+
+	/// A relay that restamps the lifetime of a rumor breaks its origin
+	/// signature, whose signed attributes digest the frame as the origin built
+	/// it, so no relay can change the reach (CWE-345).
+	#[test]
+	fn a_restamped_reach_breaks_the_origin_signature() -> TestResult {
+		let (flood, local) = (rumor_at(FLOOD), rumor_at(0));
+		let restamped = TestFrame::tamper(&flood, flood.metadata().to_der()?, local.metadata().to_der()?);
+
+		let identity = TestIdentity::insecure_fixed();
+		let verified = restamped.verify_under(identity.signing_certificate(), identity.policy());
+		assert!(matches!(verified, Err(TightBeamError::Signer(SignerError::SignedAttributes))));
+		Ok(())
 	}
 
 	/// A rumor relayed through a decode and a re-encode keeps its digest.
@@ -1385,10 +1684,14 @@ mod tests {
 		Ok(())
 	}
 
-	/// The admission of `rumor` at [`T0`], with a hop budget of four, inside
-	/// the fixture window.
+	/// The fixed rumor at the lifetime `lifetime`.
+	fn rumor_at(lifetime: impl Into<Option<u64>>) -> Frame {
+		TestRumor::application_at(1_000, lifetime, [1, 2, 3])
+	}
+
+	/// The admission of `rumor` at [`T0`], inside the fixture window.
 	fn admitted(rumor: Frame) -> AdmittedGossip {
-		let admission = AdmittedGossip::admit::<Sha3_256>(&TestRumor::verified(rumor), 4, WINDOW, T0);
+		let admission = AdmittedGossip::admit::<Sha3_256>(&TestRumor::verified(rumor), WINDOW, T0);
 		admission.expect("admission takes a fresh rumor inside its caps")
 	}
 
@@ -1401,13 +1704,14 @@ mod tests {
 		assert_eq!((admitted.digest(), admitted.payload()), (&digest, [1, 2, 3].as_slice()));
 	}
 
-	/// A rumor whose own signature verifies but whose body is no
-	/// `GossipRumor`.
+	/// A rumor whose own signature verifies and whose lifetime floods, but
+	/// whose body is no `GossipRumor`.
 	fn undecodable_rumor() -> Frame {
 		let signer = TestIdentity::certified(TestKey::insecure_fixed_signing());
-		let built = FrameBuilder::from(Version::V1)
+		let built = FrameBuilder::from(Version::V2)
 			.with_id("rumor")
 			.with_order(1_000)
+			.with_lifetime(FLOOD)
 			.with_message(TestMessage::sample(None))
 			.with_signer::<Secp256k1Signature, _>(signer)
 			.build();
@@ -1415,20 +1719,185 @@ mod tests {
 		built.expect("the fixed test key signs a frame")
 	}
 
-	// Admission refuses a payload past its cap, a hop budget past its cap, a
-	// rumor outside the freshness window, and a body that is no
-	// `GossipRumor`, each as a denial.
+	// Admission refuses a payload past its cap, a missing lifetime, a lifetime
+	// that encodes no reach, and a body that is no `GossipRumor` as invalid,
+	// and a rumor outside the freshness window as stale.
 	tb_cases! {
-		fn admit_refuses((rumor, ttl, now): (Frame, u64, u64)) {
+		fn admit_refuses((rumor, now, refusal): (Frame, u64, RumorRefusal)) {
 			let verified = TestRumor::verified(rumor);
-			let admission = AdmittedGossip::admit::<Sha3_256>(&verified, ttl, WINDOW, UnixMillis::new(now));
-			assert!(matches!(admission, Err(TransitStatus::PermissionDenied)));
+			let admission = AdmittedGossip::admit::<Sha3_256>(&verified, WINDOW, UnixMillis::new(now));
+			assert_eq!(admission.err(), Some(refusal));
 		}
 		cases {
-			oversized_payload => (TestRumor::application(1_000, vec![0u8; MAX_GOSSIP_PAYLOAD_BYTES + 1]), 4, 1_000),
-			excessive_ttl => (TestRumor::fixed(), u64::from(MAX_GOSSIP_TTL) + 1, 1_000),
-			stale_rumor => (TestRumor::fixed(), 4, 100_000),
-			undecodable_body => (undecodable_rumor(), 4, 1_000),
+			oversized_payload => {
+				(TestRumor::application(1_000, vec![0u8; MAX_GOSSIP_PAYLOAD_BYTES + 1]), 1_000, RumorRefusal::Invalid)
+			},
+			no_lifetime => (rumor_at(None), 1_000, RumorRefusal::Invalid),
+			unencoded_lifetime => (rumor_at(FLOOD - 1), 1_000, RumorRefusal::Invalid),
+			stale_rumor => (TestRumor::fixed(), 100_000, RumorRefusal::Stale),
+			undecodable_body => (undecodable_rumor(), 1_000, RumorRefusal::Invalid),
+		}
+	}
+
+	// An invalid rumor blames the relay that sent it, and a stale one does
+	// not.
+	tb_cases! {
+		fn a_refusal_blames_the_relay((refusal, blames): (RumorRefusal, bool)) {
+			assert_eq!(refusal.blames_the_relay(), blames);
+		}
+		cases {
+			invalid_blames => (RumorRefusal::Invalid, true),
+			stale_does_not => (RumorRefusal::Stale, false),
+		}
+	}
+
+	// Every cell of a read reach: a lifetime of 0, one below the flood
+	// lifetime, the flood lifetime, one past it, and one past the width of a
+	// byte, which no cast may wrap back to the flood lifetime.
+	tb_cases! {
+		fn a_read_reach_is((lifetime, reach): (u64, Option<RumorReach>)) {
+			assert_eq!(RumorReach::read(lifetime), reach);
+		}
+		cases {
+			zero_stays_local => (0, Some(RumorReach::Local)),
+			below_the_flood_lifetime_is_refused => (FLOOD - 1, None),
+			the_flood_lifetime_floods => (FLOOD, Some(RumorReach::Flood)),
+			past_the_flood_lifetime_is_refused => (FLOOD + 1, None),
+			past_the_width_is_refused => (256 + FLOOD, None),
+		}
+	}
+
+	// A publish that asks for a lifetime of 0 stays local, and one that asks
+	// for none or for any other lifetime floods.
+	tb_cases! {
+		fn a_requested_reach_is((requested, reach): (Option<u64>, RumorReach)) {
+			assert_eq!(RumorReach::requested(requested), reach);
+		}
+		cases {
+			zero_stays_local => (Some(0), RumorReach::Local),
+			none_floods => (None, RumorReach::Flood),
+			two_floods => (Some(2), RumorReach::Flood),
+			the_widest_floods => (Some(u64::MAX), RumorReach::Flood),
+		}
+	}
+
+	// A local reach stamps a lifetime of 0, and the flood stamps the flood
+	// lifetime.
+	tb_cases! {
+		fn a_reach_stamps((reach, lifetime): (RumorReach, u64)) {
+			assert_eq!(reach.lifetime(), lifetime);
+		}
+		cases {
+			local_as_zero => (RumorReach::Local, 0),
+			the_flood_as_its_lifetime => (RumorReach::Flood, FLOOD),
+		}
+	}
+
+	/// One cell of the intake table: the journal's answer, the flood, the
+	/// lifetime of the rumor, and the intake.
+	type IntakeCell = (Admission, Option<()>, u64, Intake<()>);
+
+	/// The intake that consumes the rumor and refloods it.
+	const REFLOODS: Intake<()> = Intake::Consume { reflood: Some(()) };
+
+	/// The intake that consumes the rumor and refloods none of it.
+	const CONSUMES: Intake<()> = Intake::Consume { reflood: None };
+
+	// Every cell of the intake: a duplicate drops whatever else holds, and a
+	// new rumor refloods only with a flood and a reach of the flood.
+	tb_cases! {
+		fn the_intake_table((journaled, flood, lifetime, intake): IntakeCell) {
+			let admitted = admitted(rumor_at(lifetime));
+			assert_eq!(admitted.intake(journaled, flood), intake);
+		}
+		cases {
+			duplicate_in_a_flood_drops => (Admission::Duplicate, Some(()), FLOOD, Intake::Drop),
+			duplicate_kept_local_in_a_flood_drops => (Admission::Duplicate, Some(()), 0, Intake::Drop),
+			duplicate_in_no_flood_drops => (Admission::Duplicate, None, FLOOD, Intake::Drop),
+			duplicate_kept_local_in_no_flood_drops => (Admission::Duplicate, None, 0, Intake::Drop),
+			new_in_a_flood_refloods => (Admission::New, Some(()), FLOOD, REFLOODS),
+			new_kept_local_in_a_flood_consumes => (Admission::New, Some(()), 0, CONSUMES),
+			new_in_no_flood_consumes => (Admission::New, None, FLOOD, CONSUMES),
+			new_kept_local_in_no_flood_consumes => (Admission::New, None, 0, CONSUMES),
+		}
+	}
+
+	// A probe that finds the digest drops the copy, and one that does not
+	// reads as a new rumor.
+	tb_cases! {
+		fn a_probe_reads_as((held, intake): (bool, Intake<()>)) {
+			let admitted = admitted(TestRumor::fixed());
+			assert_eq!(admitted.probe(held), intake);
+		}
+		cases {
+			held_a_duplicate => (true, Intake::Drop),
+			unheld_a_new_rumor => (false, CONSUMES),
+		}
+	}
+
+	// A read at a later clock prunes a digest that a call at an earlier clock
+	// still finds fresh, so the journal reads that copy as a duplicate rather
+	// than admit its replay, by record and by witness (CWE-294).
+	tb_cases! {
+		fn a_digest_that_a_later_prune_dropped_reads_as_a_duplicate(kind: GossipRumorKind) -> TestResult {
+			let journal = MemoryGossipJournal::new(WINDOW);
+			let (rumor, digest) = rumor();
+			let (earlier, later) = (UnixMillis::new(T0.get() + 29_000), UnixMillis::new(T0.get() + 31_000));
+			kind.journal(&journal, b"signer-a", digest, &rumor, T0)?;
+
+			let pruned = journal.seen(&digest, later)?;
+			let replayed = kind.journal(&journal, b"signer-a", digest, &rumor, earlier)?;
+
+			assert_eq!((pruned, replayed), (false, Admission::Duplicate));
+			Ok(())
+		}
+		cases {
+			application => GossipRumorKind::Application,
+			peer_advertisement => GossipRumorKind::PeerAdvertisement,
+		}
+	}
+
+	// A read at an earlier clock prunes at the latest clock that a call read,
+	// so it keeps a future-dated digest that the later clock holds fresh, and
+	// a replay of that rumor reads as a duplicate (CWE-294).
+	tb_cases! {
+		fn a_prune_at_an_earlier_clock_keeps_a_digest_fresh_at_a_later_one(kind: GossipRumorKind) -> TestResult {
+			let journal = MemoryGossipJournal::new(WINDOW);
+			let rumor = TestRumor::application(T0.get() + 30_000, [1]);
+			let digest = TestRumor::digest(&rumor);
+			kind.journal(&journal, b"signer-a", digest, &rumor, T0)?;
+
+			let held = journal.seen(&digest, UnixMillis::new(T0.get() - 1))?;
+			let replayed = kind.journal(&journal, b"signer-a", digest, &rumor, T0)?;
+			assert_eq!((held, replayed), (true, Admission::Duplicate));
+			Ok(())
+		}
+		cases {
+			application => GossipRumorKind::Application,
+			peer_advertisement => GossipRumorKind::PeerAdvertisement,
+		}
+	}
+
+	// A clock that steps back by more than the retention moves the prune back
+	// to it, so the journal records a rumor fresh at that clock as new, and a
+	// second record of it as a duplicate, by record and by witness.
+	tb_cases! {
+		fn a_clock_that_steps_back_past_the_retention_moves_the_prune_back(kind: GossipRumorKind) -> TestResult {
+			let journal = MemoryGossipJournal::new(WINDOW);
+			let (rumor, digest) = rumor();
+
+			// The read an hour ahead moves the clock of the prune there. The
+			// journal holds nothing yet, so its answer is not under test.
+			let _ahead = journal.seen(&digest, UnixMillis::new(T0.get() + 3_600_000))?;
+
+			let first = kind.journal(&journal, b"signer-a", digest, &rumor, T0)?;
+			let second = kind.journal(&journal, b"signer-a", digest, &rumor, T0)?;
+			assert_eq!((first, second), (Admission::New, Admission::Duplicate));
+			Ok(())
+		}
+		cases {
+			application => GossipRumorKind::Application,
+			peer_advertisement => GossipRumorKind::PeerAdvertisement,
 		}
 	}
 
@@ -1454,7 +1923,6 @@ mod tests {
 
 			let first = kind.journal(&journal, b"signer-a", digest, &rumor, T0)?;
 			let second = kind.journal(&journal, b"signer-a", digest, &rumor, T0)?;
-
 			assert_eq!((first, second), (Admission::New, Admission::Duplicate));
 			Ok(())
 		}
@@ -1568,8 +2036,9 @@ mod tests {
 		Ok(())
 	}
 
-	/// The journal holds back a rumor whose delivery is in flight, so the beat
-	/// and the admission path deliver it once between them (CWE-362).
+	/// The journal holds back a rumor whose delivery is in flight, so the
+	/// delivery retry and the admission path deliver it once between them
+	/// (CWE-362).
 	#[test]
 	fn a_claimed_rumor_is_not_offered_again() -> TestResult {
 		let (journal, _rumor, digest) = holding_the_rumor(MemoryGossipJournal::default());
@@ -1597,6 +2066,39 @@ mod tests {
 		LocalClaimGuard::take(journal, digest, T0)
 			.expect("the journal lock is live")
 			.expect("an unclaimed rumor is claimable")
+	}
+
+	/// A step that holds a claim of `digest` in `journal`, or none, ahead of a
+	/// retry.
+	type ClaimFirst = for<'a> fn(&'a MemoryGossipJournal, &'a GossipDigest) -> Option<LocalClaimGuard<'a>>;
+
+	/// Holds no claim.
+	fn no_claim<'a>(_journal: &'a MemoryGossipJournal, _digest: &'a GossipDigest) -> Option<LocalClaimGuard<'a>> {
+		None
+	}
+
+	/// Holds the claim of another task.
+	fn a_claim<'a>(journal: &'a MemoryGossipJournal, digest: &'a GossipDigest) -> Option<LocalClaimGuard<'a>> {
+		Some(claim(journal, digest))
+	}
+
+	// A retry claims a pending rumor alone: it takes no claim on a rumor that
+	// another task holds, nor on one that the journal pruned since the retry
+	// listed it.
+	tb_cases! {
+		fn a_retry_claims_a_pending_rumor_alone((first, now, claims): (ClaimFirst, u64, bool)) -> TestResult {
+			let (journal, _rumor, digest) = holding_the_rumor(MemoryGossipJournal::new(WINDOW));
+			let _first = first(&journal, &digest);
+
+			let retaken = LocalClaimGuard::retake(&journal, &digest, UnixMillis::new(now))?;
+			assert_eq!(retaken.is_some(), claims);
+			Ok(())
+		}
+		cases {
+			pending_takes => (no_claim, 1_000, true),
+			held_takes_none => (a_claim, 1_000, false),
+			pruned_takes_none => (no_claim, 90_000, false),
+		}
 	}
 
 	/// A dropped delivery task, cancelled or left by its caller, returns its
@@ -1639,6 +2141,30 @@ mod tests {
 		Ok(())
 	}
 
+	/// One cell of the local delivery table: the state, the event, and the
+	/// state after it, or [`None`] when the state refuses the event.
+	type DeliveryCell = (LocalDelivery, DeliveryEvent, Option<LocalDelivery>);
+
+	// Every cell of the local delivery table: a claim takes a pending rumor
+	// alone, a release returns a claimed rumor, and an ack completes a rumor
+	// that is pending or claimed.
+	tb_cases! {
+		fn the_local_delivery_table((state, event, after): DeliveryCell) {
+			assert_eq!(state.after(event), after);
+		}
+		cases {
+			pending_claim_takes => (LocalDelivery::Pending, DeliveryEvent::Claim, Some(LocalDelivery::Claimed)),
+			pending_release_stays => (LocalDelivery::Pending, DeliveryEvent::Release, None),
+			pending_ack_completes => (LocalDelivery::Pending, DeliveryEvent::Ack, Some(LocalDelivery::Delivered)),
+			claimed_claim_stays => (LocalDelivery::Claimed, DeliveryEvent::Claim, None),
+			claimed_release_returns => (LocalDelivery::Claimed, DeliveryEvent::Release, Some(LocalDelivery::Pending)),
+			claimed_ack_completes => (LocalDelivery::Claimed, DeliveryEvent::Ack, Some(LocalDelivery::Delivered)),
+			delivered_claim_stays => (LocalDelivery::Delivered, DeliveryEvent::Claim, None),
+			delivered_release_stays => (LocalDelivery::Delivered, DeliveryEvent::Release, None),
+			delivered_ack_stays => (LocalDelivery::Delivered, DeliveryEvent::Ack, None),
+		}
+	}
+
 	/// A fetch returns the rumors of the wanted digests alone.
 	#[test]
 	fn fetch_returns_only_wanted() -> TestResult {
@@ -1647,7 +2173,7 @@ mod tests {
 		journal.record(b"signer-a", digest_carrying(2), &rumor_carrying(2), T0, T0)?;
 
 		let fetched = journal.fetch(&[digest_carrying(1)], T0)?;
-		assert_eq!(fetched, vec![(digest_carrying(1), rumor_carrying(1))]);
+		assert_eq!(fetched, vec![rumor_carrying(1)]);
 		Ok(())
 	}
 
@@ -1825,5 +2351,36 @@ mod tests {
 			application => (GossipRumorKind::Application, None),
 			peer_advertisement => (GossipRumorKind::PeerAdvertisement, Some(7)),
 		}
+	}
+}
+
+/// Code proofs of the rumor reach, which `cargo kani` runs.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The lifetime of a rumor that floods.
+	const FLOOD: u64 = GOSSIP_FLOOD_LIFETIME as u64;
+
+	/// For every lifetime, a rumor frame reads as local at 0, as the flood at
+	/// the flood lifetime, and as none at any other, so no cast wraps a
+	/// lifetime back to an encoding.
+	#[kani::proof]
+	fn a_lifetime_reads_as_a_reach_at_zero_and_the_flood_lifetime_alone() {
+		let lifetime: u64 = kani::any();
+		match RumorReach::read(lifetime) {
+			Some(RumorReach::Local) => assert!(lifetime == 0),
+			Some(RumorReach::Flood) => assert!(lifetime == FLOOD),
+			None => assert!(lifetime != 0 && lifetime != FLOOD),
+		}
+	}
+
+	/// For every request, a publish stays local exactly when it asks for a
+	/// lifetime of 0.
+	#[kani::proof]
+	fn a_publish_stays_local_at_a_lifetime_of_zero_alone() {
+		let requested: Option<u64> = kani::any();
+		let local = RumorReach::requested(requested) == RumorReach::Local;
+		assert!(local == (requested == Some(0)));
 	}
 }

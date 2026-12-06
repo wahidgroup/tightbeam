@@ -1465,6 +1465,25 @@ mod tests {
 		Ok(())
 	}
 
+	/// A handshake receipt and an epoch receipt share one signing domain, so
+	/// the pin alone refuses a handshake receipt, which pins the chain root,
+	/// in place of an epoch receipt.
+	#[tokio::test]
+	async fn a_handshake_receipt_in_place_of_an_epoch_receipt_fails_the_pin() -> TestResult {
+		let Parties { mut client, mut server, server_identity, .. } = rekey_parties();
+		let request = client.start_renewal()?;
+		let response = issued(&mut server, &request).await;
+
+		let signer = &server_identity.signing;
+		let issue = SessionReceipt::issue(sample_chain_root(), SAMPLE_BUDGETS, SAMPLE_CREDIT_UNIT, None, signer);
+		let (_, handshake_receipt) = issue.await?;
+		let swapped = MuxRekeyResponsePackage { epoch_receipt: Some(Box::new(handshake_receipt)), ..response };
+
+		let refused = client.process_response(swapped).await;
+		assert!(matches!(refused, Err(HandshakeError::ReceiptMismatch)));
+		Ok(())
+	}
+
 	/// An ack with no countersignature is refused.
 	#[tokio::test]
 	async fn missing_countersignature_fails_closed() {
@@ -1766,7 +1785,7 @@ mod tests {
 		let client = TestIdentity::of(&TestKey::fixed(0x27));
 		let stored = dual_signed_receipt(&server.signing_identity(), &client);
 
-		let keys = SessionKeys::for_client(TestKey::insecure_directional_keys());
+		let keys = TestKey::insecure_client_keys();
 		let signing = Arc::new(server.signing.to_owned());
 		let key_agreement = Arc::new(server.key_agreement.to_owned());
 		let peer = SessionPeer::paired(signing, key_agreement).expect("the pair records its peer");
@@ -1863,7 +1882,7 @@ mod tests {
 	// materials where it is built.
 	crate::tb_cases! {
 		fn a_session_releases_its_epoch((receipt, peer): (Option<StoredReceipt>, Option<SessionPeer>)) {
-			let keys = SessionKeys::for_client(TestKey::insecure_directional_keys());
+			let keys = TestKey::insecure_client_keys();
 
 			let session = EstablishedSession::forged(keys, receipt.map(Arc::new), peer);
 			let session = session.with_forged_epoch(sample_epoch());

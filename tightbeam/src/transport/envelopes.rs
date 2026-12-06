@@ -26,6 +26,8 @@ use crate::error::UnknownName;
 use crate::policy::TransitStatus;
 use crate::transport::error::{ArrivalCause, TransportError, TransportFailure};
 use crate::transport::TransportResult;
+#[cfg(feature = "transport-multiplex")]
+use crate::wire::wire_sequence;
 use crate::Beamable;
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
@@ -421,7 +423,7 @@ pub enum MuxStreamKind {
 ///
 /// [rfc9113-8.1]: https://datatracker.ietf.org/doc/html/rfc9113#section-8.1
 #[cfg(feature = "transport-multiplex")]
-#[derive(Sequence, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuxOpenPackage {
 	pub(crate) stream_id: u32,
 	pub(crate) last: bool,
@@ -439,17 +441,20 @@ pub struct MuxOpenPackage {
 	/// - The origin stamps the [`DEFAULT_HOP_BUDGET`] sentinel, and every
 	///   gateway clamps to its own `max_hops`.
 	/// - A gateway serves a `0` open locally and never re-forwards it.
-	/// - DER omits the field on the common origin open.
-	#[asn1(default = "default_hop_budget")]
+	/// - DER omits the field on the common origin open, and the decoder refuses
+	///   a present field that holds the default.
 	pub(crate) hops_remaining: u8,
 }
 
-/// The DER DEFAULT for [`MuxOpenPackage::hops_remaining`], which is the
-/// origin sentinel, so unrouted and origin-routed opens omit the field.
 #[cfg(feature = "transport-multiplex")]
-fn default_hop_budget() -> u8 {
-	DEFAULT_HOP_BUDGET
-}
+wire_sequence!(MuxOpenPackage {
+	stream_id: plain,
+	last: plain,
+	kind: plain,
+	payload: plain,
+	target: plain,
+	hops_remaining: default(DEFAULT_HOP_BUDGET),
+});
 
 #[cfg(feature = "transport-multiplex")]
 impl MuxOpenPackage {
@@ -1393,6 +1398,7 @@ mod tests {
 			chunked => MuxOpenPackage::new(3, false, MuxStreamKind::Streaming, frame_payload("open-chunked"))?,
 			duplex => MuxOpenPackage::new(5, false, MuxStreamKind::Duplex, frame_payload("open-duplex"))?,
 			last_stream_id => MuxOpenPackage::new(u32::MAX, false, MuxStreamKind::Unary, Vec::new())?,
+			unrouted_budget => MuxOpenPackage::new(7, false, MuxStreamKind::Unary, Vec::new())?.with_route(None, 3),
 		}
 	}
 
@@ -1438,6 +1444,54 @@ mod tests {
 		let encoded = package.to_der()?;
 		assert_eq!(encoded, unrouted);
 		Ok(())
+	}
+
+	/// A routed open encodes its target and its budget after the payload, in
+	/// schema order, and decodes back to the same budget.
+	#[cfg(feature = "transport-multiplex")]
+	#[test]
+	fn a_routed_open_is_wire_stable() -> TestResult {
+		let payload = frame_payload("open-routed");
+		let unrouted = MuxOpenPackage::new(11, true, MuxStreamKind::Unary, payload.clone())?;
+		let package = unrouted.with_route(Some(crate::urn!("tb", "servlet:ledger")), 3);
+		let fields = [
+			tlv(Tag::Integer, &[11]),
+			tlv(Tag::Boolean, &[0xFF]),
+			tlv(Tag::Enumerated, &[0x00]),
+			tlv(Tag::OctetString, &payload),
+			tlv(Tag::Utf8String, b"urn:tb:servlet:ledger"),
+			tlv(Tag::Integer, &[3]),
+		];
+
+		let routed = tlv(Tag::Sequence, &fields.concat());
+		let encoded = package.to_der()?;
+		assert_eq!(encoded, routed);
+		assert_eq!(MuxOpenPackage::from_der(&encoded)?.hops_remaining(), 3);
+		Ok(())
+	}
+
+	/// An open that writes the origin budget as a field is refused as
+	/// non-canonical, alone and inside the transport envelope, so the
+	/// unrouted open keeps its one encoding.
+	#[cfg(feature = "transport-multiplex")]
+	#[test]
+	fn a_present_origin_budget_is_refused_as_noncanonical() {
+		let fields = [
+			tlv(Tag::Integer, &[11]),
+			tlv(Tag::Boolean, &[0xFF]),
+			tlv(Tag::Enumerated, &[0x00]),
+			tlv(Tag::OctetString, &frame_payload("open-explicit-budget")),
+			tlv(Tag::Integer, &[0x00, DEFAULT_HOP_BUDGET]),
+		];
+
+		let open = Tag::ContextSpecific { constructed: true, number: TagNumber::N0 };
+		let mux = Tag::ContextSpecific { constructed: true, number: TagNumber::N4 };
+		let noncanonical = Some(ErrorKind::Noncanonical { tag: Tag::Integer });
+
+		let explicit = tlv(Tag::Sequence, &fields.concat());
+		let enveloped = tlv(mux, &tlv(open, &explicit));
+		assert_eq!(der_refusal(MuxOpenPackage::from_der(&explicit)), noncanonical);
+		assert_eq!(der_refusal(TransportEnvelope::from_der(&enveloped)), noncanonical);
 	}
 
 	// A mux data package round-trips whole.
@@ -1792,10 +1846,9 @@ mod tests {
 	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 	#[test]
 	fn an_encrypted_wire_envelope_with_a_trailing_octet_is_refused() -> TestResult {
-		use crate::crypto::aead::SessionKeys;
 		use crate::testing::TestKey;
 
-		let keys = SessionKeys::for_client(TestKey::insecure_directional_keys());
+		let keys = TestKey::insecure_client_keys();
 		let record = keys.send().encrypt_next(b"record".to_vec())?;
 		let mut wire = [WireEnvelope::Encrypted(record).to_der()?, vec![0x00]].concat();
 

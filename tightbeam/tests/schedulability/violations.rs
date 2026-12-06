@@ -59,16 +59,7 @@ fn schedule_config(
 	process: Result<Process, ProcessBuildError>,
 	expect: Expect,
 ) -> Result<ScenarioConfig, Box<dyn Error>> {
-	let fdr = FdrConfig {
-		seeds: 1,
-		max_depth: 10,
-		max_internal_run: 5,
-		timeout_ms: 1000,
-		specs: vec![process?],
-		fail_fast: false,
-		..Default::default()
-	};
-
+	let fdr = FdrConfig { timeout_ms: 1000, specs: vec![process?], fail_fast: false, ..Default::default() };
 	let builder = ScenarioConfig::builder().with_spec(SchedulabilityViolationSpec::latest());
 	let builder = builder.with_fdr(fdr);
 	Ok(builder.with_expect(expect).build()?)

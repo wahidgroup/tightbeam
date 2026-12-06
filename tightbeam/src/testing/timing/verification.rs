@@ -439,7 +439,7 @@ mod tests {
 	use crate::testing::fixtures::{TestProcess, TestTrace};
 	use crate::testing::timing::{
 		DeadlineBuilder, DefaultStatisticalAnalyzer, JitterCalculator, PathWcet, Percentile, StatisticalAnalyzer,
-		StatisticalMeasures, VarianceJitter, WcetConfig, WcetConfigBuilder,
+		StatisticalMeasures, VarianceJitter, WcetConfigBuilder,
 	};
 	use crate::testing::TestResult;
 	use crate::trace::TraceCollector;
@@ -466,7 +466,7 @@ mod tests {
 
 	/// The constraints of a 100 ms WCET bound on `process`.
 	fn wcet_on_process() -> TimingConstraints {
-		on_process(TimingConstraint::Wcet(WcetConfig::of_millis(100)))
+		on_process(TimingConstraint::Wcet(TestProcess::wcet_of_millis(100)))
 	}
 
 	/// The constraints of a jitter bound of `millis` milliseconds on
@@ -521,8 +521,8 @@ mod tests {
 	/// The constraints of a 100 ms WCET bound on `process`, a 50 ms jitter
 	/// bound on `request`, and a 200 ms deadline from `start` to `end`.
 	fn combined() -> TimingConstraints {
-		let mut constraints = with_deadline(Deadline::of_millis(200, "start", "end"));
-		let wcet = constraints.add(Event("process"), TimingConstraint::Wcet(WcetConfig::of_millis(100)));
+		let mut constraints = with_deadline(TestProcess::deadline_of_millis(200, "start", "end"));
+		let wcet = constraints.add(Event("process"), TimingConstraint::Wcet(TestProcess::wcet_of_millis(100)));
 		wcet.expect("the first constraint on an event is admitted");
 
 		let jitter = constraints.add(Event("request"), TimingConstraint::Jitter(Duration::from_millis(50), None));
@@ -550,7 +550,7 @@ mod tests {
 		let config = TbInstrumentationConfig { record_durations, ..Default::default() };
 		let collector = TestTrace::with_config(config);
 		run(&collector).expect("the collector records each run");
-		ConsumedTrace::drained_from(&collector)
+		TestTrace::drained_from(&collector)
 	}
 
 	/// A trace that holds a run of `process` with a value for each duration
@@ -575,7 +575,7 @@ mod tests {
 
 	/// A trace of two measured runs of `process` whose sink dropped records.
 	fn a_truncated_record() -> ConsumedTrace {
-		let mut trace = ConsumedTrace::timed(&[
+		let mut trace = TestTrace::timed(&[
 			(events::TIMING_WCET, "process", 50_000_000),
 			(events::TIMING_WCET, "process", 60_000_000),
 		]);
@@ -659,7 +659,7 @@ mod tests {
 	// it, and a timing event of another kind is no WCET sample.
 	crate::tb_cases! {
 		fn wcet_constraint((records, passed, violations): (&[Timed], bool, usize)) -> TestResult {
-			let trace = ConsumedTrace::timed(records);
+			let trace = TestTrace::timed(records);
 			let result = wcet_on_process().verify(&trace)?;
 			assert_eq!((result.passed, result.wcet_violations.len()), (passed, violations));
 			Ok(())
@@ -702,7 +702,7 @@ mod tests {
 	crate::tb_cases! {
 		fn deadline_constraint(case: DeadlineCase<'_>) -> TestResult {
 			let constraints = with_deadline(hundred_ms_deadline(case.min_slack_ms));
-			let trace = ConsumedTrace::timed(case.records);
+			let trace = TestTrace::timed(case.records);
 
 			let result = constraints.verify(&trace)?;
 			let verdict = (result.passed, result.deadline_misses.len(), result.slack_violations.len());
@@ -779,7 +779,7 @@ mod tests {
 	// and one sample has no spread.
 	crate::tb_cases! {
 		fn jitter_constraint((records, passed, violations): (&[Timed], bool, usize)) -> TestResult {
-			let trace = ConsumedTrace::timed(records);
+			let trace = TestTrace::timed(records);
 
 			let result = jitter_on_process(50, None).verify(&trace)?;
 			assert_eq!((result.passed, result.jitter_violations.len()), (passed, violations));
@@ -842,7 +842,7 @@ mod tests {
 					constraints: wcet_on_process,
 					process: None,
 					trace: || {
-						ConsumedTrace::timed(&[
+						TestTrace::timed(&[
 							(events::TIMING_WCET, "other", Some(10_000_000)),
 							(events::TIMING_WCET, "process", None),
 						])
@@ -855,7 +855,7 @@ mod tests {
 					constraints: || jitter_on_process(5, None),
 					process: None,
 					trace: || {
-						ConsumedTrace::timed(&[
+						TestTrace::timed(&[
 							(events::TIMING_JITTER, "process", None),
 							(events::TIMING_JITTER, "process", None),
 						])
@@ -865,10 +865,10 @@ mod tests {
 			),
 			of_a_deadline_marker => (
 				Check {
-					constraints: || with_deadline(Deadline::of_millis(100, "start", "end")),
+					constraints: || with_deadline(TestProcess::deadline_of_millis(100, "start", "end")),
 					process: None,
 					trace: || {
-						ConsumedTrace::timed(&[
+						TestTrace::timed(&[
 							(events::TIMING_WCET, "other", Some(10_000_000)),
 							(events::TIMING_DEADLINE, "start", None),
 							(events::TIMING_DEADLINE, "end", Some(50_000_000)),
@@ -898,7 +898,7 @@ mod tests {
 					constraints: || path_within(50),
 					process: Some(TestProcess::start_process_end()),
 					trace: || {
-						ConsumedTrace::timed(&[
+						TestTrace::timed(&[
 							(events::TIMING_WCET, "start", Some(10_000_000)),
 							(events::TIMING_WCET, "process", None),
 							(events::TIMING_WCET, "end", Some(5_000_000)),
@@ -912,7 +912,7 @@ mod tests {
 					constraints: || path_within(50),
 					process: Some(TestProcess::start_process_end()),
 					trace: || {
-						ConsumedTrace::timed(&[
+						TestTrace::timed(&[
 							(events::TIMING_WCET, "start", Some(10_000_000)),
 							(events::ASSERT_PAYLOAD, "process", None),
 							(events::TIMING_WCET, "end", Some(5_000_000)),
@@ -942,10 +942,10 @@ mod tests {
 			),
 			a_deadline_start_with_no_end => (
 				Check {
-					constraints: || with_deadline(Deadline::of_millis(100, "start", "end")),
+					constraints: || with_deadline(TestProcess::deadline_of_millis(100, "start", "end")),
 					process: None,
 					trace: || {
-						ConsumedTrace::timed(&[
+						TestTrace::timed(&[
 							(events::TIMING_WCET, "other", 10_000_000),
 							(events::TIMING_DEADLINE, "start", 1_000_000),
 						])
@@ -962,7 +962,7 @@ mod tests {
 				Check {
 					constraints: || p99_wcet_under(FailingAnalyzer),
 					process: None,
-					trace: || ConsumedTrace::timed(&[(events::TIMING_WCET, "process", 50_000_000)]),
+					trace: || TestTrace::timed(&[(events::TIMING_WCET, "process", 50_000_000)]),
 				},
 				|verified| {
 					matches!(
@@ -976,7 +976,7 @@ mod tests {
 				Check {
 					constraints: || p99_wcet_under(MedianAnalyzer),
 					process: None,
-					trace: || ConsumedTrace::timed(&[(events::TIMING_WCET, "process", 50_000_000)]),
+					trace: || TestTrace::timed(&[(events::TIMING_WCET, "process", 50_000_000)]),
 				},
 				|verified| {
 					matches!(
@@ -993,7 +993,7 @@ mod tests {
 					constraints: || jitter_on_process(50, Some(Arc::new(FailingCalculator))),
 					process: None,
 					trace: || {
-						ConsumedTrace::timed(&[
+						TestTrace::timed(&[
 							(events::TIMING_JITTER, "process", 10_000_000),
 							(events::TIMING_JITTER, "process", 12_000_000),
 						])
@@ -1028,7 +1028,7 @@ mod tests {
 	// from `start` to `end` each read their own records of one trace.
 	crate::tb_cases! {
 		fn three_kinds_of_bound_check_one_trace((records, result): (&[Timed], TimingVerificationResult)) -> TestResult {
-			let trace = ConsumedTrace::timed(records);
+			let trace = TestTrace::timed(records);
 			let verified = combined().verify(&trace)?;
 			assert_eq!(verified, result);
 			Ok(())
@@ -1091,7 +1091,7 @@ mod tests {
 		fn a_check_with_nothing_to_bound_passes(
 			(constraints, records): (fn() -> TimingConstraints, &[Timed])
 		) -> TestResult {
-			let trace = ConsumedTrace::timed(records);
+			let trace = TestTrace::timed(records);
 			let result = constraints().verify(&trace)?;
 			assert_eq!(result, kept());
 			Ok(())
@@ -1118,7 +1118,7 @@ mod tests {
 	#[test]
 	fn a_custom_calculator_measures_the_jitter_of_a_bound() -> TestResult {
 		let constraints = jitter_on_process(100, Some(Arc::new(VarianceJitter)));
-		let trace = ConsumedTrace::timed(&[
+		let trace = TestTrace::timed(&[
 			(events::TIMING_JITTER, "process", 10_000_000),
 			(events::TIMING_JITTER, "process", 20_000_000),
 			(events::TIMING_JITTER, "process", 15_000_000),
@@ -1141,7 +1141,7 @@ mod tests {
 	#[test]
 	fn an_exceeded_percentile_fails_the_result_with_its_measure() -> TestResult {
 		let constraints = p99_wcet_under(DoublingAnalyzer);
-		let trace = ConsumedTrace::timed(&[(events::TIMING_WCET, "process", 80_000_000)]);
+		let trace = TestTrace::timed(&[(events::TIMING_WCET, "process", 80_000_000)]);
 		let result = constraints.verify(&trace)?;
 		let violation =
 			TimingViolation { event: Event("process"), wcet_ns: 100_000_000, observed_ns: 160_000_000, seq: 0 };
@@ -1157,7 +1157,7 @@ mod tests {
 	crate::tb_cases! {
 		fn path_wcet_constraint((records, result): (&[Timed], TimingVerificationResult)) -> TestResult {
 			let process = TestProcess::start_process_end();
-			let trace = ConsumedTrace::timed(records);
+			let trace = TestTrace::timed(records);
 
 			let verified = path_within(50).verify_with_process(&trace, Some(&process))?;
 			assert_eq!(verified, result);
@@ -1203,7 +1203,7 @@ mod tests {
 		let process = TestProcess::start_process_end();
 		let mut constraints = TimingConstraints::default();
 		constraints.add_path_wcet(PathWcet::new([Event("start"), Event("process")], Duration::from_millis(50)));
-		let trace = ConsumedTrace::timed(&[
+		let trace = TestTrace::timed(&[
 			(events::TIMING_WCET, "start", 10_000_000),
 			(events::TIMING_WCET, "process", 20_000_000),
 			(events::TIMING_WCET, "end", 30_000_000),
@@ -1235,7 +1235,7 @@ mod tests {
 			with_a_run_that_carries_a_value => (a_valued_run_on_the_path, &[75_000_000]),
 			after_a_run_that_breaks_the_path => (
 				|| {
-					ConsumedTrace::timed(&[
+					TestTrace::timed(&[
 						(events::TIMING_WCET, "start", 10_000_000),
 						(events::TIMING_WCET, "process", 10_000_000),
 						(events::TIMING_WCET, "end", 10_000_000),
