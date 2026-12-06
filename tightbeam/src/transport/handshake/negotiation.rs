@@ -527,26 +527,28 @@ impl MuxSettings {
 	}
 
 	/// Static records this endpoint reserves so the drain can finish after the
-	/// GoAway fires.
+	/// GoAway fires. The total is `2 * (local_cap + peer_cap) + 1`:
 	///
-	/// When a limit check trips, the connection can still owe these records:
+	/// - One terminal record for each stream that the caps admit, and the GoAway.
+	/// - One more record for each stream that the caps admit, which queued payload spends in arrival order.
 	///
-	/// - Envelopes already queued outbound, at most the channel capacity.
-	/// - Response trailers to in-flight peer streams, at most `peer_cap`.
-	/// - Drop-guard cancels for pending local streams, at most `local_cap`.
-	/// - The GoAway itself, exactly 1.
-	///
-	/// The total is `2 * (local_cap + peer_cap) + 1`. A hostile peer that
-	/// opens more streams after the GoAway draws refusal cancels beyond any
-	/// bound, and it exhausts only the cipher of its own draining connection.
+	/// Once the records left reach the first part, the writer writes no record
+	/// that carries payload. A drain so ends within the reserve whatever the
+	/// outbound queue holds.
 	///
 	/// # Sources
 	///
 	/// - RFC 9846 § 5.5, AEAD limits: <https://datatracker.ietf.org/doc/html/rfc9846#section-5.5>
 	pub fn drain_reserve_records(&self) -> u64 {
+		let streams = u64::from(self.local_initiated_cap).saturating_add(u64::from(self.peer_initiated_cap));
+		self.control_reserve_records().saturating_add(streams)
+	}
+
+	/// The terminal records and the GoAway of [`Self::drain_reserve_records`],
+	/// below which the writer writes no payload.
+	pub(crate) fn control_reserve_records(&self) -> u64 {
 		u64::from(self.local_initiated_cap)
 			.saturating_add(u64::from(self.peer_initiated_cap))
-			.saturating_mul(2)
 			.saturating_add(1)
 	}
 

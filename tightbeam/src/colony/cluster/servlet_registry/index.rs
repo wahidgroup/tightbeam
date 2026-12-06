@@ -67,7 +67,8 @@ impl ServletRegistry {
 	///
 	/// # Errors
 	///
-	/// - [`ClusterError::StalePeerAd`] -- the advertisement is older than the applied one.
+	/// - [`ClusterError::StalePeerAd`] -- the advertisement is older than the
+	///   applied one, or a prune may have dropped its order.
 	/// - [`ClusterError::PeerCapExceeded`] -- the slate would pass a direct-route cap.
 	/// - [`ClusterError::PeerSlateConflict`] -- another owner holds a key or socket.
 	/// - [`ClusterError::LockPoisoned`] -- the route lock is poisoned.
@@ -86,7 +87,7 @@ impl ServletRegistry {
 
 		self.routes
 			.write()?
-			.admit_peer_ad(bucket, slate, kind_caps, order, self.tombstone(), self.clock.monotonic())
+			.admit_peer_ad(bucket, slate, kind_caps, order, self.clock.unix(), self.clock.monotonic())
 	}
 
 	/// Replaces one relay-trail slate atomically under its own bucket.
@@ -121,7 +122,7 @@ impl ServletRegistry {
 
 		self.routes
 			.write()?
-			.admit_peer_ad(bucket, slate, kind_caps, order, self.tombstone(), self.clock.monotonic())
+			.admit_peer_ad(bucket, slate, kind_caps, order, self.clock.unix(), self.clock.monotonic())
 	}
 
 	/// Removes every route that a hive owns when the hive retires.

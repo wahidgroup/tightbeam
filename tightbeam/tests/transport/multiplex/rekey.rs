@@ -60,6 +60,11 @@ const APPROVAL_REFUSAL_CODE: u32 = MUX_APPLICATION_CODE_FLOOR + 32;
 /// the drain reserve, with a stream cap of 1 on each side and a 1 KiB chunk.
 const RENEWAL_TRIGGER_BUDGETS: MuxBudgets = MuxBudgets { client_to_server: 10, server_to_client: 4096 };
 
+/// The budgets under which the first single-chunk emit tips the budget into
+/// the drain reserve, with a stream cap of 1 on each side and a 1 KiB chunk,
+/// so the epoch holds fewer records than the spend floor of a renewal request.
+const UNRENEWABLE_BUDGETS: MuxBudgets = MuxBudgets { client_to_server: 6, server_to_client: 4096 };
+
 /// The budgets, large enough that the record watermark drives the renewal.
 const AMPLE_BUDGETS: MuxBudgets = MuxBudgets { client_to_server: 1_000_000, server_to_client: 1_000_000 };
 
@@ -332,6 +337,82 @@ tb_scenario! {
 
 			let renewed = await_transport(|| trace.recorded(events::MUX_REKEY_RENEWED) >= 2).await;
 			assert!(renewed, "both endpoints must record the renewal");
+
+			Ok(())
+		}
+	}
+}
+
+tb_assert_spec! {
+	pub MuxRekeyUnrenewableBudgetSpec,
+	V(1,0,0): {
+		mode: Accept,
+		assertions: [
+			(events::MUX_REKEY_REQUESTED, exactly!(0)),
+			(events::MUX_GOAWAY_SENT, exactly!(1), equals!(u32::from(GoAwayReason::BudgetExhausted))),
+			(events::MUX_EMIT_DRAINING, exactly!(1))
+		]
+	}
+}
+
+// The first emit tips the budget before the epoch meets the server's spend
+// floor of a renewal request, so the client drains with
+// GoAway(BudgetExhausted) and sends no request that the server refuses as a
+// rekey flood.
+tb_scenario! {
+	name: mux_rekey_a_budget_below_the_spend_floor_drains,
+	spec: MuxRekeyUnrenewableBudgetSpec,
+	environment Bare {
+		exec: |SetupEnv { trace, .. }| async move {
+			let client_offer = chunked_offer(1).with_budgets(UNRENEWABLE_BUDGETS);
+			let server_offer = chunked_offer(1).with_budgets(UNRENEWABLE_BUDGETS);
+			let session = establish_mutual_transports(client_offer, server_offer, MutualSessionHooks::default()).await?;
+			let pair = spawn_echo_pair_with(session.client, session.server, rekey_config(), rekey_config(), trace.share())?;
+
+			let echoed = emit_series(&pair.client.handle, "unrenewable", 1).await?;
+			assert!(echoed, "the emit that tips the budget must echo");
+
+			let received = await_transport(|| trace.recorded(events::MUX_GOAWAY_RECV) > 0).await;
+			assert!(received, "the server must receive the drain GoAway of the client");
+
+			// The late emit is a stimulus alone: its refusal emits
+			// `events::MUX_EMIT_DRAINING`.
+			let _late = pair.client.handle.emit_on_stream(&mux_frame("unrenewable-late")).await;
+
+			Ok(())
+		}
+	}
+}
+
+tb_assert_spec! {
+	pub MuxRekeyReceiveTriggerSpec,
+	V(1,0,0): {
+		mode: Accept,
+		assertions: [
+			(events::MUX_REKEY_REQUESTED, exactly!(0)),
+			(events::MUX_PROTOCOL_ERROR, exactly!(0))
+		]
+	}
+}
+
+// The receive watermark of the client sits below its renewal floor, so the
+// first reply fires the receive trigger while the epoch of the client holds
+// one record. The client opens no request below the spend floor, which the
+// server would refuse as a rekey flood.
+tb_scenario! {
+	name: mux_rekey_the_receive_trigger_waits_for_the_spend_floor,
+	spec: MuxRekeyReceiveTriggerSpec,
+	environment Bare {
+		exec: |SetupEnv { trace, .. }| async move {
+			let client_offer = chunked_offer(1).with_budgets(AMPLE_BUDGETS);
+			let server_offer = chunked_offer(1).with_budgets(AMPLE_BUDGETS);
+			let session = establish_mutual_transports(client_offer, server_offer, MutualSessionHooks::default()).await?;
+			let client_config = MuxEndpointConfig { recv_rekey_limit: Some(60), ..rekey_config() };
+			let pair = spawn_echo_pair_with(session.client, session.server, client_config, rekey_config(), trace.share())?;
+
+			let frame = mux_frame("receive-trigger");
+			let echoed = pair.client.handle.emit_on_stream(&frame).await?;
+			assert!(is_echo(echoed, &frame), "the echo must arrive whole");
 
 			Ok(())
 		}
@@ -894,8 +975,9 @@ tb_scenario! {
 			let server_offer = chunked_offer(4).with_budgets(AMPLE_BUDGETS);
 			let session = establish_mutual_transports(client_offer, server_offer, MutualSessionHooks::default()).await?;
 
-			// The record limit sits below the renewal floor, so the first write
-			// opens a renewal. The server never answers it.
+			// The record limit sits below the renewal floor, so a renewal opens
+			// once the chunks of the frame meet the spend floor of a request.
+			// The server never answers it.
 			let client_config = MuxEndpointConfig {
 				rekey_limit: Some(80),
 				renewal_deadline: Some(Duration::from_millis(200)),
@@ -907,7 +989,7 @@ tb_scenario! {
 			let server_halves = session.server.into_split()?;
 			let (mut server_reader, _server_writer) = server_halves;
 
-			let emit_task = spawn_emit(&client_end.handle, mux_frame("rekey-timeout"));
+			let emit_task = spawn_emit(&client_end.handle, large_mux_frame("rekey-timeout"));
 			read_until_rekey_request(&mut server_reader).await?;
 
 			let drained = read_until_goaway(&mut server_reader, GoAwayReason::Shutdown).await?;

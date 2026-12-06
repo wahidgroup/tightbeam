@@ -1752,6 +1752,13 @@ impl TestClock {
 		Arc::new(ManualClock::at(Self::START))
 	}
 
+	/// A manual clock at the Unix epoch, for a fixture that states its
+	/// instants as small counts of milliseconds.
+	#[cfg(all(test, feature = "colony"))]
+	pub(crate) fn epoch() -> Arc<ManualClock> {
+		Arc::new(ManualClock::at(UnixMillis::new(0)))
+	}
+
 	/// `clock` as the erased handle that a store, a gate, or a trace builds
 	/// on.
 	#[cfg(test)]

@@ -15,10 +15,10 @@ mod tests;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::clock::{Clock, MonotonicInstant, UnixMillis};
-use crate::colony::cluster::PeerAddress;
+use crate::colony::cluster::{FreshnessWindow, PeerAddress, PruneClock};
 use crate::constants::DEFAULT_COMMAND_FRESHNESS_WINDOW_MS;
 
 use entry::Owner;
@@ -76,15 +76,29 @@ struct Bucket<'a> {
 /// A route key appears in `entries` and in exactly the index rows its entry
 /// declares. One lock covers them all, so a slate swap is atomic and a reader
 /// sees index rows that name only entries the map holds (CWE-362).
-#[derive(Default)]
 pub(super) struct Routes {
 	entries: HashMap<SharedId, Installed>,
 	by_type: HashMap<SharedId, Vec<SharedId>>,
 	by_bucket: HashMap<SharedId, Vec<SharedId>>,
 	ad_orders: HashMap<SharedId, UnixMillis>,
+	/// The clock that the order ledger prunes at, by the rules of
+	/// [`PruneClock`], with the window that it keeps a tombstone for.
+	ad_clock: PruneClock,
 }
 
 impl Routes {
+	/// No route, and an order ledger that keeps a tombstone for
+	/// `tombstone_window`.
+	fn new(tombstone_window: Duration) -> Self {
+		Self {
+			entries: HashMap::new(),
+			by_type: HashMap::new(),
+			by_bucket: HashMap::new(),
+			ad_orders: HashMap::new(),
+			ad_clock: PruneClock::new(FreshnessWindow::new(tombstone_window)),
+		}
+	}
+
 	/// Whether `entry` may be placed at its key.
 	///
 	/// It is the one decider for route ownership. It admits `entry` when its
@@ -347,7 +361,8 @@ impl Routes {
 	///
 	/// The checks and writes run in this order:
 	///
-	/// 1. It refuses a slate older than the bucket's last applied order.
+	/// 1. It refuses a slate older than the bucket's last applied order, or
+	///    one whose order a prune of the order clock may have dropped.
 	/// 2. It refuses a slate that would pass the kind's caps.
 	/// 3. [`Self::reconcile`] asks the one decider about every key, socket, and swept route.
 	/// 4. An emptied direct slate also withdraws, and counts, the relay trails learned from it.
@@ -359,7 +374,8 @@ impl Routes {
 	///
 	/// # Errors
 	///
-	/// - [`ClusterError::StalePeerAd`] -- the slate is older than the bucket's last applied order.
+	/// - [`ClusterError::StalePeerAd`] -- the slate is older than the bucket's
+	///   last applied order, or a prune may have dropped its order.
 	/// - [`ClusterError::PeerCapExceeded`] -- the slate would pass one of the kind's caps.
 	/// - [`ClusterError::PeerSlateConflict`] -- another owner holds a key, a socket, or a swept route.
 	fn admit_peer_ad(
@@ -368,11 +384,12 @@ impl Routes {
 		slate: impl IntoIterator<Item = ServletEntry>,
 		caps: KindCaps,
 		order: UnixMillis,
-		tombstone: Tombstone,
+		unix_now: UnixMillis,
 		now: MonotonicInstant,
 	) -> Result<SlateChange, ClusterError> {
 		let slate: Vec<ServletEntry> = slate.into_iter().collect();
-		if self.ad_orders.get(bucket.id).is_some_and(|&applied| order < applied) {
+		let superseded = self.ad_orders.get(bucket.id).is_some_and(|&applied| order < applied);
+		if superseded || self.ad_clock.may_have_dropped(order, unix_now) {
 			return Err(ClusterError::StalePeerAd);
 		}
 		if self.slate_exceeds_caps(bucket.id, slate.len(), caps) {
@@ -389,7 +406,7 @@ impl Routes {
 			change.withdrawn = change.withdrawn.saturating_add(trails);
 		}
 
-		self.record_ad_order(Arc::from(bucket.id), order, tombstone);
+		self.record_ad_order(Arc::from(bucket.id), order, unix_now);
 
 		Ok(change)
 	}
@@ -447,17 +464,19 @@ impl Routes {
 	/// Records the order this bucket last applied at.
 	///
 	/// A row lives as long as its bucket holds entries. Once the bucket
-	/// empties, the row survives one freshness window as a tombstone, so a
-	/// replayed older advertisement cannot undo the withdrawal (CWE-294).
-	fn record_ad_order(&mut self, bucket: SharedId, order: UnixMillis, tombstone: Tombstone) {
+	/// empties, the row survives one freshness window of the order clock as a
+	/// tombstone, so a replayed older advertisement cannot undo the withdrawal
+	/// (CWE-294).
+	fn record_ad_order(&mut self, bucket: SharedId, order: UnixMillis, unix_now: UnixMillis) {
 		self.ad_orders.insert(bucket, order);
 
 		// The closure borrows `by_bucket` apart from `ad_orders`, so the ledger
 		// prunes against the live index and reads its keys in place.
-		let Tombstone { window, now } = tombstone;
+		let at = self.ad_clock.advance(unix_now);
+		let clock = self.ad_clock;
 		let by_bucket = &self.by_bucket;
 		self.ad_orders
-			.retain(|bucket, applied| by_bucket.contains_key(bucket) || now.saturating_since(*applied) <= window);
+			.retain(|bucket, applied| by_bucket.contains_key(bucket) || clock.keeps(*applied, at));
 	}
 
 	/// Returns the number of rows the order ledger holds.
@@ -520,19 +539,6 @@ struct KindCaps {
 	max_routes: usize,
 }
 
-/// When the registry may drop an emptied bucket's order row: once `window`
-/// has passed since it applied, as of `now`.
-///
-/// They travel together, so an admission pairs the window with an instant
-/// from the clock that measures it.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Tombstone {
-	/// How long the row survives after its bucket empties.
-	pub(super) window: Duration,
-	/// The instant the admission happens at.
-	pub(super) now: UnixMillis,
-}
-
 /// What one slate swap changed in its bucket.
 ///
 /// A refresh of a route the bucket held is neither an install nor a
@@ -576,8 +582,6 @@ impl SlateChange {
 pub struct ServletRegistry {
 	/// The entries, the two reverse indexes, and the order ledger.
 	pub(super) routes: RwLock<Routes>,
-	/// How long a dead bucket's order tombstone survives.
-	pub(super) ad_tombstone_window: Duration,
 	/// The clock that measures tombstones, route installs, and relay-trail age.
 	pub(super) clock: Arc<dyn Clock>,
 	/// The pheromone score and lifecycle configuration.
@@ -591,17 +595,8 @@ impl ServletRegistry {
 	/// The gateway passes its own clock, so the registry ages its rows on the
 	/// clock the gateway reads.
 	pub fn new(config: PheromoneConfig, clock: Arc<dyn Clock>) -> Self {
-		Self {
-			routes: RwLock::new(Routes::default()),
-			ad_tombstone_window: Duration::from_millis(DEFAULT_COMMAND_FRESHNESS_WINDOW_MS),
-			clock,
-			config,
-		}
-	}
-
-	/// The tombstone bound for an advertisement admitted at this clock reading.
-	pub(super) fn tombstone(&self) -> Tombstone {
-		Tombstone { window: self.ad_tombstone_window, now: self.clock.unix() }
+		let tombstone_window = Duration::from_millis(DEFAULT_COMMAND_FRESHNESS_WINDOW_MS);
+		Self { routes: RwLock::new(Routes::new(tombstone_window)), clock, config }
 	}
 
 	/// Sets the advertisement tombstone window, normally the gateway's
@@ -609,7 +604,8 @@ impl ServletRegistry {
 	/// aligned.
 	#[must_use]
 	pub fn with_ad_tombstone_window(mut self, window: Duration) -> Self {
-		self.ad_tombstone_window = window;
+		let routes = self.routes.get_mut().unwrap_or_else(PoisonError::into_inner);
+		routes.ad_clock = PruneClock::new(FreshnessWindow::new(window));
 		self
 	}
 }
@@ -622,10 +618,11 @@ impl ServletRegistry {
 		crate::testing::fixtures::poison_write(&self.routes);
 	}
 
-	/// A registry on the default pheromone settings and a manual clock, which
-	/// holds no route.
+	/// A registry on the default pheromone settings and a manual clock at the
+	/// Unix epoch, which holds no route. The fixture advertisements state
+	/// small orders, which that clock holds fresh.
 	pub(crate) fn fixture() -> Self {
-		let clock = crate::testing::fixtures::TestClock::manual();
+		let clock = crate::testing::fixtures::TestClock::epoch();
 		ServletRegistry::new(PheromoneConfig::default(), clock)
 	}
 }

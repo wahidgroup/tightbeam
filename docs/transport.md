@@ -537,6 +537,7 @@ fn assemble<T: MuxConnector>(
 | `OperationFailed(StreamsExhausted)`   | The stream cap that the peer advertised is full                                                |
 | `OperationFailed(BudgetExhausted)`    | The credits left in the epoch cannot cover the frame                                           |
 | `OperationFailed(ResourceExhausted)`  | The peer refused the stream                                                                    |
+| `OperationFailed(Cancelled)`          | The peer cancelled the stream, or a drain at the record limit could not finish it              |
 | `OperationFailed(DeadlineExceeded)`   | The peer granted no credit, finished no renewal, or sent no response, within the read deadline |
 | `OperationFailed(FailedPrecondition)` | The polling thread has no timer for the clock of the link, and a chunk or the response waits   |
 | `Draining`                            | A GoAway went out or came in, so the connection refuses every new stream                       |
@@ -669,7 +670,7 @@ let pool = Arc::new(builder.allow_cleartext().build());
 | Provide a durable sink | An `EventSink` in `TraceConfig::with_sink`. The default is a `BoundedMemorySink` of `max_events` (1024) events                                                       |
 | Map the clock          | `TraceCollector::with_clock(clock)`, which records `TRACE_CLOCK_ORIGIN` once per origin                                                                              |
 
-The default sink keeps the oldest events up to `max_events`, keeps one `WARN` record in place of the next, and drops each later one, and its `overflowed` latch then reads `true`. The warning takes the sequence number of the event it replaces, and its label is the URN of that event. The warning and the `overflow` field of the evidence, which the evidence hash covers, show where truncation began. The collector asks `EventSink::retains` after it takes the sequence number of an event, so each dropped event still takes its number, and a gap in `seq` before a later retained event marks the events dropped there.
+The default sink keeps the oldest events up to `max_events`, keeps one `WARN` record in place of the next, and drops each later one, and its `overflowed` latch then reads `true`. The warning takes the sequence number of the event it replaces, and its label is the URN of that event. The warning and the `overflow` field of the evidence, which the evidence hash covers, show where truncation began. The collector numbers each event it builds as it hands the event to the sink, and an event that the sink refuses still takes its number, so a gap in `seq` before a later retained event marks the events dropped there.
 
 The access and session verdicts are these events of `tightbeam::instrumentation::events`:
 

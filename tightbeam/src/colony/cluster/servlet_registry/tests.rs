@@ -36,7 +36,7 @@ fn registry_on(clock: &Arc<ManualClock>) -> ServletRegistry {
 fn registry_abandoning_after(limit: u32) -> ServletRegistry {
 	let abandonment_limit = NonZeroU32::new(limit).expect("a test limit is at least one");
 	let config = PheromoneConfig { abandonment_limit, ..Default::default() };
-	ServletRegistry::new(config, TestClock::manual())
+	ServletRegistry::new(config, TestClock::epoch())
 }
 
 /// The read guard over the registry's routes, where the admission logic lives.
@@ -1073,7 +1073,7 @@ fn equal_ad_order_reconciles_idempotently() -> TestResult {
 fn withdrawal_tombstone_refuses_older_ad_reinstall() -> TestResult {
 	// The unbounded window pins the retain rule itself: the outcome
 	// must not depend on how much time elapses between statements.
-	let clock = TestClock::manual();
+	let clock = TestClock::epoch();
 	let registry = registry_on(&clock).with_ad_tombstone_window(Duration::MAX);
 	let issued = clock.unix().get();
 	let install = origin_ad(issued);
@@ -1089,20 +1089,51 @@ fn withdrawal_tombstone_refuses_older_ad_reinstall() -> TestResult {
 }
 
 /// Past the window the freshness gate refuses the replayed frame
-/// itself, so the ledger prunes the dead bucket's tombstone and stays
-/// bounded.
+/// itself, so the ledger prunes the dead bucket's tombstone, holds the row of
+/// the live bucket alone, and stays bounded.
 #[test]
 fn expired_tombstone_prunes_from_the_ledger() -> TestResult {
-	let clock = TestClock::manual();
-	let registry = registry_on(&clock).with_ad_tombstone_window(Duration::ZERO);
-	let issued = clock.unix().get().saturating_sub(10);
-	let install = origin_ad(issued);
-	registry.reconcile_peer_slate(install, PeerCaps::default())?;
+	let clock = TestClock::epoch();
+	let registry = withdrawn_then_pruned(&clock)?;
+	assert_eq!(routes(&registry).ad_order_rows(), 1);
+	Ok(())
+}
 
-	let withdrawal = origin_withdrawal(issued + 1);
-	registry.reconcile_peer_slate(withdrawal, PeerCaps::default())?;
+/// The tombstone window of [`withdrawn_then_pruned`].
+const TOMBSTONE_WINDOW: Duration = Duration::from_secs(1);
 
-	assert_eq!(routes(&registry).ad_order_rows(), 0);
+/// A registry on `clock` whose ledger pruned the tombstone of a withdrawal of
+/// `origin`: `origin` installs and withdraws, and past the window an
+/// advertisement of `other` prunes the tombstone and holds the one row left.
+fn withdrawn_then_pruned(clock: &Arc<ManualClock>) -> Result<ServletRegistry, ClusterError> {
+	let registry = registry_on(clock).with_ad_tombstone_window(TOMBSTONE_WINDOW);
+	let issued = clock.unix().get();
+	registry.reconcile_peer_slate(origin_ad(issued), PeerCaps::default())?;
+	registry.reconcile_peer_slate(origin_withdrawal(issued + 1), PeerCaps::default())?;
+
+	clock.advance(TOMBSTONE_WINDOW + Duration::from_millis(2));
+
+	let dial = b"127.0.0.1:9100";
+	let other = [peer_entry_dial(b"other-calc", b"other", dial)];
+	let other = admitted_with_order(b"other", dial, other, clock.unix().get());
+
+	registry.reconcile_peer_slate(other, PeerCaps::default())?;
+	Ok(registry)
+}
+
+/// A clock that steps back inside the window after the prune still refuses
+/// the replayed older advertisement, because a prune may have dropped its
+/// tombstone (CWE-294).
+#[test]
+fn a_replay_after_a_short_clock_step_back_is_refused() -> TestResult {
+	let clock = TestClock::epoch();
+	let issued = clock.unix().get();
+	let registry = withdrawn_then_pruned(&clock)?;
+
+	clock.step_unix_back(Duration::from_millis(2));
+
+	let replayed = registry.reconcile_peer_slate(origin_ad(issued), PeerCaps::default());
+	assert!(matches!(replayed, Err(ClusterError::StalePeerAd)));
 	Ok(())
 }
 
@@ -1125,7 +1156,7 @@ fn registry_with_relay_trail(clock: &Arc<ManualClock>) -> ServletRegistry {
 /// The registry of [`registry_with_relay_trail`] on a clock that the test
 /// leaves still.
 fn registry_with_a_relay_trail() -> ServletRegistry {
-	registry_with_relay_trail(&TestClock::manual())
+	registry_with_relay_trail(&TestClock::epoch())
 }
 
 /// The rank of `kind` in the order local, peer, relay, which sorts the
@@ -1164,7 +1195,7 @@ fn kinds_after_prune(registry: &ServletRegistry, max_age: Duration) -> Result<(u
 // row pins `>` against `>=`. The prune leaves direct trails in place.
 tb_cases! {
 	fn prune_stale_relay_trails_judges_age((elapsed, pruned, kinds): (Duration, usize, Vec<RouteKind>)) -> TestResult {
-		let clock = TestClock::manual();
+		let clock = TestClock::epoch();
 		let registry = registry_with_relay_trail(&clock);
 
 		clock.advance(elapsed);
@@ -1182,11 +1213,13 @@ tb_cases! {
 }
 
 /// A trail that a reconcile refreshes ages from the refresh, on the
-/// registry's clock, so the prune keeps it.
+/// registry's clock, and not from the order it states, so the prune keeps it.
+/// The unbounded tombstone window lets the refresh state an order far behind
+/// the clock.
 #[test]
 fn a_refreshed_relay_trail_survives_the_prune() -> TestResult {
-	let clock = TestClock::manual();
-	let registry = registry_with_relay_trail(&clock);
+	let clock = TestClock::epoch();
+	let registry = registry_with_relay_trail(&clock).with_ad_tombstone_window(Duration::MAX);
 
 	clock.advance(Duration::from_secs(601));
 

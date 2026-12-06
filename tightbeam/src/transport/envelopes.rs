@@ -207,7 +207,9 @@ pub const MUX_APPLICATION_CODE_FLOOR: u32 = 0x1000;
 #[cfg(feature = "transport-multiplex")]
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelReason {
-	/// The requester withdrew its interest in the response.
+	/// A party withdrew the stream: the requester its interest in the
+	/// response, or a responder a reply that its drain cannot finish. The
+	/// request may have run.
 	#[default]
 	Cancelled,
 	/// The per-stream deadline elapsed before a response arrived.

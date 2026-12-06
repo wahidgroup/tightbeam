@@ -25,6 +25,7 @@ mod work;
 
 pub(crate) use bounds::{ColonyConfig, ColonyDialProtocol};
 pub use freshness::FreshnessWindow;
+pub(crate) use freshness::PruneClock;
 pub(crate) use verify::{VerifiedControlFrame, VerifiedSignerId};
 
 #[cfg(test)]

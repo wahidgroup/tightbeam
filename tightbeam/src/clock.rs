@@ -588,6 +588,8 @@ pub struct ManualClock {
 #[derive(Debug, Default)]
 struct ManualState {
 	elapsed: Duration,
+	/// How far a test stepped the unix reading back.
+	unix_back: Duration,
 	sleepers: Vec<core::task::Waker>,
 }
 
@@ -615,6 +617,14 @@ impl ManualClock {
 	/// The total span every advance has moved this clock.
 	pub fn elapsed(&self) -> Duration {
 		self.lock().elapsed
+	}
+
+	/// Move the unix reading back by `span`, as an operator or a time service
+	/// steps a wall clock. The monotonic reading stays.
+	#[cfg(all(test, feature = "colony"))]
+	pub(crate) fn step_unix_back(&self, span: Duration) {
+		let mut state = self.lock();
+		state.unix_back = state.unix_back.saturating_add(span);
 	}
 
 	fn lock(&self) -> std::sync::MutexGuard<'_, ManualState> {
@@ -658,7 +668,9 @@ impl Default for ManualClock {
 #[cfg(all(host_clock, any(test, feature = "testing")))]
 impl Clock for ManualClock {
 	fn unix(&self) -> UnixMillis {
-		self.unix_start.saturating_add(self.elapsed())
+		let state = self.lock();
+		let ahead = self.unix_start.saturating_add(state.elapsed);
+		UnixMillis::new(ahead.get().saturating_sub(saturating_millis(state.unix_back)))
 	}
 
 	fn monotonic(&self) -> MonotonicInstant {

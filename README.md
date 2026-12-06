@@ -2247,7 +2247,7 @@ Mux is an application-layer stream router over the envelope transport. It runs a
 - **Metered sessions**: Optional handshake-granted per-direction budgets bound encrypted-session volume
 - **Accountable sessions**: Budget-bearing sessions produce a dual-signed `SessionReceipt`.
 - **Epoch renewal**: Budget-bearing sessions renew in band before the cipher record limit ([RFC 9846 §5.5][rfc9846-5.5])
-- **Graceful drain**: `GoAway` completes in-flight streams at or below a threshold and rejects newer ones
+- **Graceful drain**: `GoAway` completes in-flight streams at or below a threshold, while the records left carry them, and rejects newer ones
 - **Abuse resistance**: Rapid reset (CVE-2023-44487) exhausts a cancel budget and draws GoAway(`EnhanceYourCalm`)
 
 **Assembly modes:**
@@ -2297,7 +2297,7 @@ Each endpoint MUST enforce the cap it advertised and respect the cap its peer ad
 | `End`           | Responder trailer: `status` plus the final payload chunk inline                                                                                     |
 | `Credit`        | Grant absolute cumulative chunk credit on a stream (QUIC MAX_STREAM_DATA, [RFC 9000 §4.1][rfc9000-4.1])                                             |
 | `Cancel`        | Abort a single in-flight stream without tearing down the connection                                                                                 |
-| `GoAway`        | Connection-level drain: streams at or below `last_stream_id` complete. Newer streams are rejected                                                   |
+| `GoAway`        | Connection-level drain: streams at or below `last_stream_id` complete while the records left carry them. Newer streams are rejected                 |
 | `Ping`          | Liveness probe and ack (`opaque`, `ack`), answered without touching the handler                                                                     |
 | `RekeyRequest`  | Client opens an epoch renewal: nonce, ephemeral key ([RFC 9846 §4.7.3][rfc9846-4.7.3] update-request)                                               |
 | `RekeyResponse` | Server answers: nonce and ephemeral key, plus the server-signed epoch receipt that pins both ephemerals                                             |

@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use super::runtime::LoopFault;
-use super::{ClusterError, ClusterTlsConfig, FreshnessWindow};
+use super::{ClusterError, ClusterTlsConfig, FreshnessWindow, PruneClock};
 use crate::asn1::Frame;
 use crate::clock::UnixMillis;
 use crate::colony::protocol::IssuedAt;
@@ -775,8 +775,12 @@ impl TokenBucketAdmission {
 	}
 
 	/// Drop each bucket whose last refill lies `burst` refill intervals or
-	/// more from `now`, in either clock direction. Such a bucket is full from
-	/// any token count, and a full bucket admits the same as an absent one.
+	/// more from `now`, in either clock direction.
+	///
+	/// - A bucket that far behind `now` is full from any token count, and a
+	///   full bucket admits the same as an absent one.
+	/// - A bucket that far ahead of `now` follows a clock that stepped back, so
+	///   its drop refills the signer once, as a restart does.
 	fn prune(buckets: &mut HashMap<Vec<u8>, TokenBucket>, burst: u32, refill_interval: Duration, now: UnixMillis) {
 		let full_after = refill_interval.saturating_mul(burst);
 		buckets.retain(|_, bucket| now.abs_diff(bucket.refilled_at) < full_after);
@@ -1192,41 +1196,24 @@ pub struct MemoryGossipJournal {
 
 /// The entries of a journal, beside the clock that it prunes at. One lock
 /// holds both, so each prune and each guard reads one clock.
-#[derive(Default)]
 struct Ledger {
 	entries: HashMap<GossipDigest, JournalEntry>,
-	/// The latest clock that a call of the journal read, or the clock that
-	/// stepped back behind it.
-	pruned_at: UnixMillis,
+	clock: PruneClock,
 }
 
 impl Ledger {
-	/// Moves the clock of the prune to `now`, and drops each entry whose
-	/// stated issue time lies outside `retention` of that clock.
-	///
-	/// - A call that read an earlier clock prunes at the later one, so it drops
-	///   no entry that a later call holds fresh.
-	/// - Two calls read the clock far less than `retention` apart, so a clock
-	///   more than `retention` behind stepped back, and the prune moves back to
-	///   it, as a restart starts it there.
-	fn prune(&mut self, retention: Duration, now: UnixMillis) {
-		let window = FreshnessWindow::new(retention);
-		let stepped_back = now < self.pruned_at && !window.admits(now, self.pruned_at);
-		self.pruned_at = match stepped_back {
-			true => now,
-			false => self.pruned_at.max(now),
-		};
-
-		let pruned_at = self.pruned_at;
-		self.entries.retain(|_, entry| window.admits(entry.issued_at, pruned_at));
+	/// An empty ledger that keeps each entry for `retention`.
+	fn new(retention: Duration) -> Self {
+		let clock = PruneClock::new(FreshnessWindow::new(retention));
+		Self { entries: HashMap::new(), clock }
 	}
 
-	/// Whether a prune may have dropped the entry of a rumor issued at
-	/// `issued_at`: that instant lies outside `retention` of the clock of the
-	/// prune.
-	fn may_have_pruned(&self, retention: Duration, issued_at: UnixMillis) -> bool {
-		let window = FreshnessWindow::new(retention);
-		!window.admits(issued_at, self.pruned_at)
+	/// Moves the clock of the prune to `now`, and drops each entry that the
+	/// clock does not keep at its new reading, by the rules of [`PruneClock`].
+	fn prune(&mut self, now: UnixMillis) {
+		let pruned_at = self.clock.advance(now);
+		let clock = self.clock;
+		self.entries.retain(|_, entry| clock.keeps(entry.issued_at, pruned_at));
 	}
 
 	/// Moves the local delivery of the rumor retained under `digest` by
@@ -1283,7 +1270,7 @@ impl MemoryGossipJournal {
 		let JournalLimits { total, per_signer } = limits;
 
 		Self {
-			ledger: Mutex::default(),
+			ledger: Mutex::new(Ledger::new(retention)),
 			retention,
 			capacity: total,
 			per_signer_capacity: per_signer,
@@ -1303,8 +1290,7 @@ impl MemoryGossipJournal {
 	#[cfg(test)]
 	fn undelivered_local(&self, now: UnixMillis) -> Result<usize, ClusterError> {
 		let mut ledger = self.ledger.lock()?;
-
-		ledger.prune(self.retention, now);
+		ledger.prune(now);
 
 		let undelivered = ledger
 			.entries
@@ -1428,10 +1414,10 @@ impl MemoryGossipJournal {
 	) -> Result<Admission, ClusterError> {
 		let signer = signer.as_ref();
 		let mut ledger = self.ledger.lock()?;
-		ledger.prune(self.retention, now);
+		ledger.prune(now);
 
 		let held = ledger.entries.contains_key(&digest);
-		if held || ledger.may_have_pruned(self.retention, issued_at) {
+		if held || ledger.clock.may_have_dropped(issued_at, now) {
 			return Ok(Admission::Duplicate);
 		}
 
@@ -1481,7 +1467,7 @@ impl GossipJournal for MemoryGossipJournal {
 
 	fn seen(&self, digest: &GossipDigest, now: UnixMillis) -> Result<bool, ClusterError> {
 		let mut ledger = self.ledger.lock()?;
-		ledger.prune(self.retention, now);
+		ledger.prune(now);
 		Ok(ledger.entries.contains_key(digest))
 	}
 
@@ -1491,7 +1477,7 @@ impl GossipJournal for MemoryGossipJournal {
 
 	fn held_digests(&self, now: UnixMillis) -> Result<Vec<GossipDigest>, ClusterError> {
 		let mut ledger = self.ledger.lock()?;
-		ledger.prune(self.retention, now);
+		ledger.prune(now);
 
 		let digests = ledger
 			.entries
@@ -1505,7 +1491,7 @@ impl GossipJournal for MemoryGossipJournal {
 
 	fn fetch(&self, wanted: &[GossipDigest], now: UnixMillis) -> Result<Vec<Frame>, ClusterError> {
 		let mut ledger = self.ledger.lock()?;
-		ledger.prune(self.retention, now);
+		ledger.prune(now);
 
 		let found = wanted
 			.iter()
@@ -1521,7 +1507,7 @@ impl GossipJournal for MemoryGossipJournal {
 
 	fn pending_local(&self, now: UnixMillis) -> Result<Vec<(GossipDigest, Frame)>, ClusterError> {
 		let mut ledger = self.ledger.lock()?;
-		ledger.prune(self.retention, now);
+		ledger.prune(now);
 
 		let pending = ledger
 			.entries
@@ -1539,7 +1525,7 @@ impl GossipJournal for MemoryGossipJournal {
 
 	fn claim_local(&self, digest: &GossipDigest, now: UnixMillis) -> Result<LocalClaim, ClusterError> {
 		let mut ledger = self.ledger.lock()?;
-		ledger.prune(self.retention, now);
+		ledger.prune(now);
 
 		let claim = match ledger.move_local(digest, DeliveryEvent::Claim) {
 			LocalMove::Moved => LocalClaim::Taken,
