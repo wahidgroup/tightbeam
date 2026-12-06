@@ -94,6 +94,7 @@ mod tests {
 	use tightbeam::crypto::sign::ecdsa::Secp256k1SigningKey;
 	use tightbeam::crypto::sign::Sha3Signer;
 	use tightbeam::crypto::x509::name::Name;
+	use tightbeam::der::referenced::OwnedToRef;
 	use tightbeam::der::Encode;
 	use tightbeam::spki::SubjectPublicKeyInfoOwned;
 	use tightbeam::testing::env::SetupEnv;
@@ -168,11 +169,11 @@ mod tests {
 		let signing_key = Secp256k1SigningKey::from_bytes(&[7; 32].into())?;
 		let signer = Sha3Signer::from(&signing_key);
 		let request = tightbeam::csr!(subject: "CN=consumer", signer: &signer)?;
-		let public_key = request.info.public_key.to_der()?;
+		let public_key = request.info.public_key.owned_to_ref();
 
 		let message = request.info.to_der()?;
 		let signature = request.signature.raw_bytes();
-		Secp256k1Policy::default().verify_signature(&request.algorithm.oid, &public_key, &message, signature)?;
+		Secp256k1Policy::default().verify_signature(&request.algorithm.oid, public_key, &message, signature)?;
 		assert_eq!(request.info.subject, Name::from_str("CN=consumer")?);
 		Ok(())
 	}
@@ -182,11 +183,11 @@ mod tests {
 		let signing_key = Secp256k1SigningKey::from_bytes(&[7; 32].into())?;
 		let signer = Sha3Signer::from(&signing_key);
 		let request = tightbeam::csr!(subject: "CN=consumer", signer: &signer, signature: Secp256k1Der)?;
-		let public_key = request.info.public_key.to_der()?;
+		let public_key = request.info.public_key.owned_to_ref();
 
 		let message = request.info.to_der()?;
 		let signature = request.signature.raw_bytes();
-		Secp256k1Policy::default().verify_signature(&request.algorithm.oid, &public_key, &message, signature)?;
+		Secp256k1Policy::default().verify_signature(&request.algorithm.oid, public_key, &message, signature)?;
 		Ok(())
 	}
 
@@ -195,7 +196,6 @@ mod tests {
 		let signing_key = Secp256k1SigningKey::from_bytes(&[7; 32].into())?;
 		let signer = Sha3Signer::from(&signing_key);
 		let spki = SubjectPublicKeyInfoOwned::from_key(*signing_key.verifying_key())?;
-		let public_key = spki.to_der()?;
 		let certificate = tightbeam::cert!(
 			profile: Root,
 			subject: "CN=consumer root",
@@ -206,10 +206,11 @@ mod tests {
 			signature: Secp256k1Der
 		)?;
 
+		let public_key = certificate.tbs_certificate.subject_public_key_info.owned_to_ref();
 		let message = certificate.tbs_certificate.to_der()?;
 		let signature = certificate.signature.raw_bytes();
 		let algorithm = &certificate.signature_algorithm.oid;
-		Secp256k1Policy::default().verify_signature(algorithm, &public_key, &message, signature)?;
+		Secp256k1Policy::default().verify_signature(algorithm, public_key, &message, signature)?;
 		Ok(())
 	}
 }

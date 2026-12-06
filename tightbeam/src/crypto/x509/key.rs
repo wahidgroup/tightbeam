@@ -441,6 +441,7 @@ impl EncodeValue for KeyIdentity<'_> {
 ///   - An `id-ecPublicKey` key with no named curve.
 ///   - A key on a binary-field curve of SEC 2 or ANSI X9.62.
 ///   - A key of another algorithm.
+/// - The parameters of the algorithm stay as they arrived.
 ///
 /// A session proves its peer by this value, so a gate compares it with the
 /// [`Self::of`] or [`KeyCurves::canonical`] of a key it lists.

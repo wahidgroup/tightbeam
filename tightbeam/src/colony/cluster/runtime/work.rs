@@ -140,6 +140,28 @@ impl RoutePlane {
 	}
 }
 
+/// The selection a work forward runs: the pheromone choice, or the one retry
+/// on the next-best trail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selection {
+	/// The pheromone choice.
+	First,
+	/// The retry after a first attempt that proved the frame never ran.
+	Retry,
+}
+
+impl Selection {
+	/// The selection that follows an attempt under this one. `undelivered`
+	/// is whether the answer of the attempt proves that the frame never ran,
+	/// and `None` settles the forward with that answer.
+	fn after(self, undelivered: bool) -> Option<Self> {
+		match self {
+			Self::First if undelivered => Some(Self::Retry),
+			Self::First | Self::Retry => None,
+		}
+	}
+}
+
 /// The decoded outcome of one answered forward.
 ///
 /// The response decodes once, so the failover check and the settle share one
@@ -325,6 +347,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 		let mut frame_cache = Some(client_frame);
 		let servlet_type = request.servlet_type;
 		let mut attempt_payload = request.payload;
+		let mut selection = Selection::First;
 		let mut excluded: Option<Arc<[u8]>> = None;
 
 		// At most two selections run: the pheromone choice, and one retry on
@@ -345,12 +368,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 
 			// The forward consumes its payload, so the loop keeps a copy while
 			// a retry is open.
-			let retry_payload = if excluded.is_none() {
-				Some(attempt_payload.clone())
-			} else {
-				None
-			};
-
+			let retry_payload = (selection == Selection::First).then(|| attempt_payload.clone());
 			let forward_result = self
 				.forward_attempt(&choice, &servlet_type, attempt_payload, budget, &mut frame_cache)
 				.await;
@@ -362,16 +380,17 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 					// A live peer that cannot serve the type takes the same
 					// bounded failover as a fault before the write, so the
 					// trail weakens and the next-best one gets the retry.
-					if outcome.proves_undelivered() && excluded.is_none() {
-						if let Some(retry) = retry_payload {
-							let status = outcome.status();
-							let registry = &self.servlet_registry;
-							registry.work_trail_weaken(&choice.route_key, status, &self.config, trace)?;
+					let undelivered = outcome.proves_undelivered();
+					let next = selection.after(undelivered);
+					if let (Some(next), Some(retry)) = (next, retry_payload) {
+						let status = outcome.status();
+						let registry = &self.servlet_registry;
+						registry.work_trail_weaken(&choice.route_key, status, &self.config, trace)?;
 
-							excluded = Some(choice.route_key);
-							attempt_payload = retry;
-							continue;
-						}
+						excluded = Some(choice.route_key);
+						attempt_payload = retry;
+						selection = next;
+						continue;
 					}
 
 					return self.settle_forward(&frame, &choice, outcome, trace);
@@ -382,14 +401,15 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 					// A trail that proved the frame never ran weakens at once,
 					// and a frame that may have run goes back to the caller as
 					// a failure, so it runs at most once.
-					if error.proves_undelivered() && excluded.is_none() {
-						if let Some(retry) = retry_payload {
-							let registry = &self.servlet_registry;
-							registry.work_trail_weaken(&choice.route_key, status, &self.config, trace)?;
-							excluded = Some(choice.route_key);
-							attempt_payload = retry;
-							continue;
-						}
+					let undelivered = error.proves_undelivered();
+					let next = selection.after(undelivered);
+					if let (Some(next), Some(retry)) = (next, retry_payload) {
+						let registry = &self.servlet_registry;
+						registry.work_trail_weaken(&choice.route_key, status, &self.config, trace)?;
+						excluded = Some(choice.route_key);
+						attempt_payload = retry;
+						selection = next;
+						continue;
 					}
 
 					return self.work_trail_fail(&choice.route_key, &frame, status, trace);
@@ -644,5 +664,35 @@ mod tests {
 		let retry = registry.select_route(&config, &type_key, HopBudget::for_test(1), failed);
 		assert!(matches!((failed, &retry), (Some(first), Some(next)) if next.route_key.as_ref() != first));
 		Ok(())
+	}
+}
+
+/// Code proofs of the selection of a work forward, which `cargo kani` runs
+/// over every run of answers.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// A forward runs at most two selections, and each attempt after the
+	/// first follows an answer that proved the frame never ran, so the frame
+	/// runs at most once.
+	#[kani::proof]
+	#[kani::unwind(4)]
+	fn a_forward_retries_once_and_only_after_an_undelivered_answer() {
+		let mut selection = Some(Selection::First);
+		let mut attempts = 0;
+		for _ in 0..3 {
+			let Some(current) = selection else {
+				break;
+			};
+
+			attempts += 1;
+
+			let undelivered: bool = kani::any();
+			selection = current.after(undelivered);
+			assert!(selection.is_none() || undelivered);
+		}
+
+		assert!(attempts <= 2);
 	}
 }

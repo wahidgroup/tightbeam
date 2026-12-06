@@ -325,6 +325,7 @@ mod tests {
 	use crate::crypto::x509::store::CertificateTrust;
 	use crate::crypto::x509::utils::CertificateExt;
 	use crate::der::asn1::OctetString;
+	use crate::der::referenced::OwnedToRef;
 	use crate::der::Encode;
 	use crate::spki::SubjectPublicKeyInfoOwned;
 	use crate::testing::fixtures::TestStore;
@@ -428,12 +429,12 @@ mod tests {
 	#[test]
 	fn a_cert_macro_root_verifies_under_the_secp256k1_policy() -> TestResult {
 		let (_, certificate) = root(1);
-		let public_key_der = certificate.tbs_certificate.subject_public_key_info.to_der()?;
+		let public_key = certificate.tbs_certificate.subject_public_key_info.owned_to_ref();
 		let message = certificate.tbs_certificate.to_der()?;
 		let algorithm = certificate.signature_algorithm.oid;
 
 		let policy = Secp256k1Policy::default();
-		policy.verify_signature(&algorithm, &public_key_der, &message, certificate.signature.raw_bytes())?;
+		policy.verify_signature(&algorithm, public_key, &message, certificate.signature.raw_bytes())?;
 
 		Ok(())
 	}

@@ -279,8 +279,33 @@ pub struct MuxResponder {
 	inbound: mpsc::Receiver<InboundEvent>,
 	link: MuxLink,
 	peer_cap: u32,
-	cancel_budget: u32,
+	cancel_budget: CancelBudget,
 }
+
+/// The rapid cancels that a connection may still send before it draws a
+/// GoAway (CVE-2023-44487).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CancelBudget(u32);
+
+impl CancelBudget {
+	/// The budget after a cancel, which spends one when it is `rapid`.
+	///
+	/// # Errors
+	///
+	/// - [`CancelAbuse`] -- a rapid cancel finds the budget spent.
+	fn after(self, rapid: bool) -> Result<Self, CancelAbuse> {
+		if !rapid {
+			return Ok(self);
+		}
+
+		let Self(left) = self;
+		left.checked_sub(1).map(Self).ok_or(CancelAbuse)
+	}
+}
+
+/// The refusal of a rapid cancel past the budget of its connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CancelAbuse;
 
 /// A handler in flight, beside the instant it started on the clock of the
 /// link.
@@ -361,13 +386,13 @@ impl MuxResponder {
 	/// Assembles the responder over the inbound event queue, at the
 	/// default cancel budget ([`DEFAULT_MUX_CANCEL_BUDGET`]).
 	pub(crate) fn new(inbound: mpsc::Receiver<InboundEvent>, link: MuxLink, peer_cap: u32) -> Self {
-		Self { inbound, link, peer_cap, cancel_budget: DEFAULT_MUX_CANCEL_BUDGET }
+		Self { inbound, link, peer_cap, cancel_budget: CancelBudget(DEFAULT_MUX_CANCEL_BUDGET) }
 	}
 
 	/// Overrides the peer cancel budget, which hardens the connection against
 	/// CVE-2023-44487 Rapid Reset.
 	pub fn set_cancel_budget(&mut self, budget: u32) {
-		self.cancel_budget = budget;
+		self.cancel_budget = CancelBudget(budget);
 	}
 
 	/// Runs the responder until the connection ends, and routes each peer
@@ -530,13 +555,11 @@ impl MuxResponder {
 						#[cfg(feature = "instrument")]
 						self.link.shared().emit_event(events::MUX_STREAM_CANCELLED)?;
 
-						if spends {
-							let Some(remaining) = self.cancel_budget.checked_sub(1) else {
-								return Err(self.refuse_cancel_abuse(last_stream_id));
-							};
+						let Ok(budget) = self.cancel_budget.after(spends) else {
+							return Err(self.refuse_cancel_abuse(last_stream_id));
+						};
 
-							self.cancel_budget = remaining;
-						}
+						self.cancel_budget = budget;
 					}
 				}
 				ResponderEvent::Stream(stream_id, work) => {
@@ -1111,5 +1134,39 @@ mod tests {
 			(owed_before_the_end > 0, ended.is_ready(), shared.unsent_chunks()),
 			(true, true, 0)
 		);
+	}
+}
+
+/// Code proofs of the cancel budget against Rapid Reset (CVE-2023-44487),
+/// which `cargo kani` runs over every budget up to 3 and every run of five
+/// cancels.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// From a budget of `start`, the first `start` rapid cancels pass, the
+	/// next one is refused, and a cancel that is not rapid spends nothing.
+	#[kani::proof]
+	#[kani::unwind(6)]
+	fn the_budget_refuses_the_first_rapid_cancel_past_it() {
+		let start = kani::any_where(|start: &u32| *start <= 3);
+		let mut budget = CancelBudget(start);
+		let mut rapid_cancels = 0;
+		for _ in 0..5 {
+			let rapid: bool = kani::any();
+
+			rapid_cancels += u32::from(rapid);
+
+			match budget.after(rapid) {
+				Ok(next) => {
+					assert!(rapid_cancels <= start);
+					budget = next;
+				}
+				Err(CancelAbuse) => {
+					assert!(rapid && rapid_cancels == start + 1);
+					return;
+				}
+			}
+		}
 	}
 }

@@ -19,7 +19,7 @@ pub(crate) use key::KeyIdentity;
 #[cfg(feature = "std")]
 pub use key::KeyIndex;
 pub(crate) use key::KeyList;
-#[cfg(all(feature = "hpke", feature = "signature", feature = "ecdh"))]
+#[cfg(feature = "signature")]
 pub(crate) use peer::EllipticCurvePoint;
 #[cfg(all(feature = "hpke", feature = "signature"))]
 pub use peer::KeyAgreement;

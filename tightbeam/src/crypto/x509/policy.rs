@@ -20,6 +20,7 @@ use crate::crypto::x509::utils::{CertificateExt, Fingerprint, ValidityClock};
 use crate::crypto::x509::Certificate;
 use crate::crypto::x509::{KeyCurves, KeyList, KeyListError};
 use crate::der::Encode;
+use crate::spki::SubjectPublicKeyInfoRef;
 
 /// A certificate validation strategy.
 ///
@@ -612,8 +613,8 @@ impl SignatureVerification for DirectTrustValidator {
 		// No ledger uses a certificate signature as its key, so its canonical
 		// form drops here.
 		let message = cert.tbs_certificate.to_der()?;
-		let verified =
-			policy.verify_signature(&cert.signature_algorithm.oid, public_key_der, &message, signature_bytes);
+		let public_key = SubjectPublicKeyInfoRef::try_from(public_key_der)?;
+		let verified = policy.verify_signature(&cert.signature_algorithm.oid, public_key, &message, signature_bytes);
 		verified.map(drop)
 	}
 }

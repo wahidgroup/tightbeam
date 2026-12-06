@@ -17,7 +17,7 @@ use crate::crypto::x509::utils::CertificateExt;
 use crate::crypto::x509::{CertificateUse, ErasedSigning, PeerCertificate};
 use crate::der::Encode;
 use crate::frame::Signed;
-use crate::spki::DecodePublicKey;
+use crate::spki::{DecodePublicKey, SubjectPublicKeyInfoRef};
 use crate::x509::Certificate;
 
 #[cfg(all(feature = "aead", feature = "kdf", feature = "ecdh"))]
@@ -73,7 +73,7 @@ impl SigningIdentity {
 	/// An implementor brings its own algorithm as a [`SigningProvider`] whose
 	/// signature type implements `CanonicalForm`, `SignatureEncoding`, and
 	/// `SignatureAlgorithmIdentifier`, and whose verifying key implements
-	/// `PrehashVerifier`, `DecodePublicKey`, and `PartialEq`.
+	/// `PrehashVerifier`, `TryFrom<SubjectPublicKeyInfoRef>`, and `PartialEq`.
 	///
 	/// # Errors
 	///
@@ -92,7 +92,7 @@ impl SigningIdentity {
 	) -> Result<Self, SignerError>
 	where
 		P: SigningProvider + 'static,
-		P::VerifyingKey: DecodePublicKey + PartialEq,
+		P::VerifyingKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = crate::spki::Error> + PartialEq,
 	{
 		let certificate = PeerCertificate::<ErasedSigning>::own(certificate)?;
 		let scheme = Scheme::of::<P>();

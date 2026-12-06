@@ -446,7 +446,6 @@ impl ExportPolicy<'_> {
 		relayed: bool,
 	) -> Result<ExportDecision, TransitStatus> {
 		let allowlist = self.allowlist(target, session, relayed);
-
 		let mut decision = ExportDecision::Allowed;
 		if allowlist != TransitStatus::Ok {
 			if !self.granted(target, session, relayed) {
@@ -456,12 +455,12 @@ impl ExportPolicy<'_> {
 			decision = ExportDecision::Granted;
 		}
 
-		for gate in self.gates {
-			let status = gate.evaluate(target, session, &self.planes, relayed).normalized_verdict();
-			if status != TransitStatus::Ok {
-				return Err(status);
-			}
-		}
+		let verdicts = self
+			.gates
+			.iter()
+			.map(|gate| gate.evaluate(target, session, &self.planes, relayed).normalized_verdict());
+
+		TransitStatus::first_refusal(verdicts)?;
 
 		Ok(decision)
 	}

@@ -1702,3 +1702,37 @@ mod tests {
 		Ok(())
 	}
 }
+
+/// Code proofs of the canonical form of a socket address, which `cargo kani`
+/// runs over every IPv4 and IPv6 socket, flow label, and scope.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// An IPv4 socket and the IPv6 socket that maps it read as one address,
+	/// whatever the flow label and the scope of the IPv6 spelling. Two
+	/// spellings of one IPv6 socket read as one address unless their scopes
+	/// differ on a link-local address (`fe80::/10`) or a multicast address
+	/// (`ff00::/8`), whose scope picks the link.
+	#[kani::proof]
+	fn each_spelling_of_one_socket_reads_as_one_address() {
+		let port: u16 = kani::any();
+		let v4 = Ipv4Addr::from(kani::any::<[u8; 4]>());
+		let mapped = SocketAddrV6::new(v4.to_ipv6_mapped(), port, kani::any(), kani::any());
+		assert!(PeerAddress::from(SocketAddr::from((v4, port))) == PeerAddress::from(SocketAddr::V6(mapped)));
+
+		let octets: [u8; 16] = kani::any();
+		let ip = Ipv6Addr::from(octets);
+		kani::assume(ip.to_ipv4_mapped().is_none());
+
+		let (first_scope, second_scope): (u32, u32) = (kani::any(), kani::any());
+		let first = SocketAddrV6::new(ip, port, kani::any(), first_scope);
+		let second = SocketAddrV6::new(ip, port, kani::any(), second_scope);
+		let link_local = octets[0] == 0xfe && octets[1] & 0xc0 == 0x80;
+		let multicast = octets[0] == 0xff;
+		let scoped = link_local || multicast;
+
+		let one = PeerAddress::from(SocketAddr::V6(first)) == PeerAddress::from(SocketAddr::V6(second));
+		assert!(one == (!scoped || first_scope == second_scope));
+	}
+}

@@ -85,6 +85,27 @@ impl From<NotASocket> for DialRefusal {
 	}
 }
 
+impl PeerAddress {
+	/// Refuse this address as a dial when it is unspecified or names no
+	/// unicast host, the two refusals of [`PeerConfig::admit_dial`] that hold
+	/// on every plane whatever the allowlist names.
+	///
+	/// # Errors
+	///
+	/// - [`DialRefusal::Unspecified`] -- the address is `0.0.0.0` or `[::]`.
+	/// - [`DialRefusal::NotUnicast`] -- the address is multicast, broadcast, reserved, or in `0.0.0.0/8`.
+	fn require_dialable(&self) -> Result<(), DialRefusal> {
+		if self.is_unspecified() {
+			return Err(DialRefusal::Unspecified);
+		}
+		if !self.is_unicast() {
+			return Err(DialRefusal::NotUnicast);
+		}
+
+		Ok(())
+	}
+}
+
 impl PeerConfig {
 	/// Admits a socket a peer claims as its gateway, or refuses it.
 	///
@@ -105,12 +126,7 @@ impl PeerConfig {
 	/// - [`DialRefusal::OffAllowlist`] -- the allowlist is set and omits the address.
 	pub fn admit_dial(&self, claimed: impl Into<PeerAddress>) -> Result<AdmittedDial, DialRefusal> {
 		let claimed: PeerAddress = claimed.into();
-		if claimed.is_unspecified() {
-			return Err(DialRefusal::Unspecified);
-		}
-		if !claimed.is_unicast() {
-			return Err(DialRefusal::NotUnicast);
-		}
+		claimed.require_dialable()?;
 
 		let allowlist = self.peer_dial_allowlist.as_ref();
 		let allowed = allowlist.is_none_or(|allowed| allowed.contains(&claimed));
@@ -357,5 +373,45 @@ mod tests {
 			bound_wildcard_without_federating => (PeerConfig::default(), b"0.0.0.0:9000", Ok(b"0.0.0.0:9000")),
 			bound_a_non_socket_on_a_beat => (beating(), b"airspace-slot-7", Ok(b"airspace-slot-7")),
 		}
+	}
+}
+
+/// Code proofs of the dial rule, which `cargo kani` runs over every IPv4 and
+/// IPv6 socket.
+#[cfg(kani)]
+mod proofs {
+	use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
+	use super::*;
+
+	/// Any socket, of either family, with any port, flow label, and scope.
+	fn any_socket() -> SocketAddr {
+		if kani::any() {
+			let ip = Ipv4Addr::from(kani::any::<[u8; 4]>());
+			return SocketAddr::from((ip, kani::any::<u16>()));
+		}
+
+		let ip = Ipv6Addr::from(kani::any::<[u8; 16]>());
+		SocketAddr::V6(SocketAddrV6::new(ip, kani::any(), kani::any(), kani::any()))
+	}
+
+	/// A claim passes the dial rule exactly when its address names a
+	/// unicast host: an IPv4 address whose first octet is 1 to 223, or an
+	/// IPv6 address other than `::` outside `ff00::/8`. An IPv4 address that
+	/// an IPv6 socket maps reads as the IPv4 address.
+	#[kani::proof]
+	fn a_claim_passes_the_dial_rule_exactly_when_it_names_a_unicast_host() {
+		let socket = any_socket();
+		let host = match socket.ip() {
+			IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+			v4 => v4,
+		};
+		let unicast = match host {
+			IpAddr::V4(v4) => (1..=223).contains(&v4.octets()[0]),
+			IpAddr::V6(v6) => v6.octets() != [0; 16] && v6.octets()[0] != 0xff,
+		};
+
+		let verdict = PeerAddress::from(socket).require_dialable();
+		assert!(verdict.is_ok() == unicast);
 	}
 }
