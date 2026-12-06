@@ -240,7 +240,7 @@ impl CoreRetryPolicy for RestartExponentialBackoff {
 	fn delay_ms(&self, attempt: usize) -> u64 {
 		// The exponent caps at 63 to prevent overflow, because 2^63 is the
 		// largest power of 2 in a `u64`.
-		let exp = (attempt as u32).min(63);
+		let exp = u32::try_from(attempt).unwrap_or(u32::MAX).min(63);
 		let base_ms = u64::try_from(self.base_delay.as_millis()).unwrap_or(u64::MAX);
 		let base_delay = base_ms.saturating_mul(2_u64.saturating_pow(exp));
 
@@ -258,10 +258,9 @@ impl CoreRetryPolicy for RestartLinearBackoff {
 	}
 
 	fn delay_ms(&self, attempt: usize) -> u64 {
-		let base_delay = self
-			.scale_factor
-			.saturating_mul(self.interval.as_millis() as u64)
-			.saturating_mul((attempt as u64).saturating_add(1));
+		let interval_ms = u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX);
+		let attempts = u64::try_from(attempt).unwrap_or(u64::MAX).saturating_add(1);
+		let base_delay = self.scale_factor.saturating_mul(interval_ms).saturating_mul(attempts);
 
 		match &self.jitter {
 			Some(jitter_strategy) => jitter_strategy.apply(base_delay),

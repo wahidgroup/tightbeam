@@ -112,7 +112,8 @@ pub enum ClusterError {
 	PeerCapExceeded,
 
 	/// The peer advertisement is older than the newest one the gateway applied
-	/// for its bucket.
+	/// for its bucket, or a prune of the gateway's order ledger may have
+	/// dropped its order.
 	#[error("Peer advertisement is stale")]
 	StalePeerAd,
 

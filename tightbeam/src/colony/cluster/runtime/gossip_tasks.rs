@@ -2525,7 +2525,8 @@ mod tests {
 				let peer = AdmittedDial::fixture(closed.to_string());
 				beat.config.peer.table.promote(peer, None, UnixMillis::new(1_000))?;
 
-				let slate = advertisement(&closed.to_string(), &[b"ping"], 1);
+				let issued = beat.config.clock.unix().get();
+				let slate = advertisement(&closed.to_string(), &[b"ping"], issued);
 				beat.servlet_registry.reconcile_peer_slate(slate, PeerCaps::default())?;
 
 				fail_rounds(&beat, closed, MAX_PEER_TRIED_FAILURES).await;

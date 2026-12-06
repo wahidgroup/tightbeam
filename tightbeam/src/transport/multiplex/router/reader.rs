@@ -31,9 +31,7 @@ use crate::transport::{TransportError, TransportResult};
 use crate::Frame;
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use super::flow::renewal_floor;
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use crate::constants::DEFAULT_REKEY_MIN_SPEND_RECORDS;
+use super::flow::{renewal_floor, EpochSpend};
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::crypto::aead::RecvCipher;
 #[cfg(feature = "instrument")]
@@ -242,10 +240,10 @@ struct InboundRouter {
 	/// The figure tracks the peer's send counter.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	renewal_floor: u64,
-	/// The receive-direction records left at the last epoch install, for the
-	/// server's minimum-spend flood bound.
+	/// The epoch of the receive cipher, from which the server's spend floor of
+	/// a renewal request counts.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	epoch_recv_baseline: u64,
+	epoch: EpochSpend,
 }
 
 /// The client epoch state parked between `RekeyAck` and `RekeyDone`.
@@ -328,7 +326,7 @@ where
 			#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 			renewal_floor: renewal_floor(settings.drain_reserve_records()),
 			#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-			epoch_recv_baseline: 0,
+			epoch: EpochSpend::begin(reader.remaining_records()),
 		};
 
 		Self { reader, router }
@@ -397,7 +395,7 @@ impl InboundRouter {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	fn attach_rekey(&mut self, reader: &impl EnvelopeSource, driver: RekeyDriver, receipt: Arc<StoredReceipt>) {
 		self.link.shared().rotate_receipt(receipt);
-		self.epoch_recv_baseline = reader.remaining_records();
+		self.epoch = EpochSpend::begin(reader.remaining_records());
 		self.link.shared().mark_rekey_attached();
 		self.rekey = Some(driver);
 	}
@@ -535,18 +533,18 @@ impl InboundRouter {
 	/// two cases:
 	///
 	/// - The server's half answers that an exchange is in flight.
-	/// - The peer has spent fewer than [`DEFAULT_REKEY_MIN_SPEND_RECORDS`] records since the last install.
+	/// - The peer's records since the last install, the request counted, miss
+	///   the spend floor of [`EpochSpend::admits_request`].
 	///
 	/// `records_left` is the count of records that the receive cipher reads
 	/// before it demands a rekey.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	async fn route_rekey_request(&mut self, records_left: u64, package: MuxRekeyRequestPackage) -> TransportResult<()> {
-		let spent = self.epoch_recv_baseline.saturating_sub(records_left);
 		let issued = {
 			let Some(driver) = self.rekey.as_mut() else {
 				return Err(self.protocol_violation());
 			};
-			if spent < DEFAULT_REKEY_MIN_SPEND_RECORDS {
+			if !self.epoch.admits_request(records_left) {
 				None
 			} else {
 				driver.process_request(&package).await
@@ -655,7 +653,7 @@ impl InboundRouter {
 		let ServerAckOutcome { install, rejection } = outcome;
 		let EpochInstall { send_cipher, recv_cipher, receipt, epoch: _ } = install;
 		reader.install_recv_cipher(recv_cipher)?;
-		self.epoch_recv_baseline = reader.remaining_records();
+		self.epoch = EpochSpend::begin(reader.remaining_records());
 
 		if let Some(code) = rejection {
 			return self.drain_refused(code);
@@ -862,14 +860,14 @@ impl InboundRouter {
 		self.pending_control.retain(|envelope| !envelope.is_credit_grant_for(stream_id));
 	}
 
-	/// Queues `envelope` while fewer than `cap` buffered commands satisfy
+	/// Queues `command` while fewer than `cap` buffered commands satisfy
 	/// `in_class`, and drops it otherwise.
 	///
 	/// A peer that provokes one class of control faster than a stalled
 	/// writer drains it buys no memory past the cap (CWE-770).
 	fn queue_capped(
 		&mut self,
-		envelope: TransportEnvelope,
+		command: Outbound,
 		in_class: impl Fn(&Outbound) -> bool,
 		cap: usize,
 	) -> TransportResult<()> {
@@ -878,12 +876,13 @@ impl InboundRouter {
 			return Ok(());
 		}
 
-		self.queue_control(envelope)
+		self.queue_command(command)
 	}
 
 	/// Queues a ping ack. Probes beyond [`MAX_PENDING_PING_ACKS`] draw no ack.
 	fn queue_ping_ack(&mut self, package: MuxPingPackage) -> TransportResult<()> {
-		self.queue_capped(package.into(), Outbound::is_ping_ack, MAX_PENDING_PING_ACKS)
+		let ack = Outbound::Envelope(package.into());
+		self.queue_capped(ack, Outbound::is_ping_ack, MAX_PENDING_PING_ACKS)
 	}
 
 	/// Consults the grantor and queues a credit grant when it raises the
@@ -1124,7 +1123,7 @@ impl InboundRouter {
 		let event = InboundEvent::StreamOpen(stream_id, kind, Box::new(body), route);
 		if self.inbound.send(event).await.is_err() {
 			self.peer_bodies.remove(&stream_id);
-			self.refuse_stream(stream_id)?;
+			self.end_unserved(stream_id)?;
 		}
 
 		Ok(())
@@ -1329,7 +1328,7 @@ impl InboundRouter {
 		let event = InboundEvent::Request(stream_id, Arc::new(frame));
 		if self.inbound.send(event).await.is_err() {
 			// No responder is serving this connection.
-			self.refuse_stream(stream_id)?;
+			self.end_unserved(stream_id)?;
 		}
 
 		Ok(())
@@ -1378,9 +1377,10 @@ impl InboundRouter {
 	///
 	/// # Flood bound
 	///
-	/// - After this endpoint's GoAway, the writer reserves its remaining
-	///   records for owed stream traffic (see
-	///   [`MuxSettings::drain_reserve_records`]), so peer probes draw no acks.
+	/// - After this endpoint's GoAway, and while the rekey hard floor parks
+	///   data, the writer reserves its remaining records for owed stream
+	///   traffic (see [`MuxSettings::drain_reserve_records`]), so peer probes
+	///   draw no acks.
 	/// - The ack backlog is capped at [`MAX_PENDING_PING_ACKS`].
 	///
 	/// Together they bound what a ping flood can extract (CVE-2019-9512).
@@ -1390,14 +1390,15 @@ impl InboundRouter {
 			return Ok(());
 		}
 
-		if self.link.shared().shutdown_begun() {
+		if self.link.shared().reserves_records() {
 			return Ok(());
 		}
 
 		self.queue_ping_ack(MuxPingPackage::new(true, package.opaque()))
 	}
 
-	/// Refuses a peer-initiated stream with a `Rejected` cancel.
+	/// Refuses a stream that the peer opened past this endpoint's GoAway with
+	/// a `Rejected` cancel, which the writer reads as a refusal.
 	///
 	/// The cancel goes through the control buffer, because a refusal lost to a
 	/// full writer queue would leave a conforming peer's stream pending
@@ -1415,7 +1416,18 @@ impl InboundRouter {
 	///   (CWE-770), as with the ping-ack backlog.
 	fn refuse_stream(&mut self, stream_id: u32) -> TransportResult<()> {
 		let package = MuxCancelPackage::new(stream_id, CancelReason::Rejected);
-		self.queue_capped(package.into(), Outbound::is_refusal, cap_as_usize(self.peer_cap))
+		let refusal = Outbound::Refusal(package.into());
+		self.queue_capped(refusal, Outbound::is_refusal, cap_as_usize(self.peer_cap))
+	}
+
+	/// Ends an admitted stream that no responder serves with a `Rejected`
+	/// cancel, which is its one terminal record. A peer that keeps opening
+	/// streams while no responder serves buys no memory past the peer cap, as
+	/// with [`Self::refuse_stream`].
+	fn end_unserved(&mut self, stream_id: u32) -> TransportResult<()> {
+		let package = MuxCancelPackage::new(stream_id, CancelReason::Rejected);
+		let end = Outbound::Envelope(package.into());
+		self.queue_capped(end, Outbound::is_unserved_end, cap_as_usize(self.peer_cap))
 	}
 
 	/// Sends a best-effort `ProtocolError` GoAway and returns the error that

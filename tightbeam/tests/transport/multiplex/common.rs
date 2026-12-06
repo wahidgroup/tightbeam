@@ -125,6 +125,8 @@ pub struct MuxEndpoint {
 pub struct MuxEndpointConfig {
 	/// An override of the rekey record limit of the writer half.
 	pub rekey_limit: Option<u64>,
+	/// An override of the rekey record limit of the reader half.
+	pub recv_rekey_limit: Option<u64>,
 	/// An override of the responder's budget for peer cancels.
 	pub cancel_budget: Option<u32>,
 	/// An override of the credit policy on the receive side.
@@ -175,9 +177,12 @@ pub fn spawn_mux_endpoint_with(
 		};
 	}
 
-	let (reader, mut writer) = transport.into_split()?;
+	let (mut reader, mut writer) = transport.into_split()?;
 	if let Some(limit) = config.rekey_limit {
 		writer = writer.with_rekey_limit(limit);
+	}
+	if let Some(limit) = config.recv_rekey_limit {
+		reader = reader.with_rekey_limit(limit);
 	}
 
 	let mut mux = match rekey {

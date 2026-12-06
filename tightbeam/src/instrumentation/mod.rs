@@ -412,9 +412,10 @@ pub mod active {
 	///
 	/// - [`Self::emit`] runs after the trace clock releases its lock, so it MAY
 	///   adopt a clock ([`TraceCollector::with_clock`]).
-	/// - It MUST NOT emit into the collector that called it. The record of a
-	///   clock origin runs in a [`Once`](std::sync::Once), and an emit inside the
-	///   record re-enters the `Once`, which deadlocks.
+	/// - It MUST NOT emit into the collector that called it. The collector holds
+	///   the lock of its sequence across [`Self::emit`], and the record of a
+	///   clock origin runs in a [`Once`](std::sync::Once), so such an emit
+	///   deadlocks on either.
 	///
 	/// [`TraceConfig`]: crate::trace::TraceConfig
 	/// [`TraceConfig::with_sink`]: crate::trace::TraceConfig::with_sink
@@ -441,7 +442,8 @@ pub mod active {
 		/// Whether this sink keeps the next event that it receives, or the
 		/// overflow warning in its place. The default keeps every event.
 		///
-		/// - The collector asks after it takes the event's sequence number and before it builds the event.
+		/// - The collector asks before it builds the event, and a refused event
+		///   takes its sequence number at once.
 		/// - An event that the sink refuses costs no allocation.
 		/// - A sink that answers `false` drops that event, so [`Self::overflowed`] MUST then read `true`.
 		///
@@ -1100,7 +1102,6 @@ mod tests {
 		let collector =
 			TestTrace::with_config(TbInstrumentationConfig { record_durations: true, ..Default::default() });
 		record(&collector);
-
 		artifact_of(&collector).trace_hash().clone()
 	}
 
@@ -1162,7 +1163,6 @@ mod tests {
 		let collector = TestTrace::with_config(TbInstrumentationConfig { max_events: 1, ..Default::default() });
 		collector.emit(events::START, "kept");
 		collector.emit(events::END, "dropped");
-
 		artifact_of(&collector)
 	}
 

@@ -62,7 +62,7 @@ pub use peer_table::{
 };
 pub use registry::{HiveEntry, HiveRegistry, Lease, SharedId};
 pub use runtime::{ClusterGateway, FreshnessWindow};
-pub(crate) use runtime::{ColonyConfig, ColonyDialProtocol};
+pub(crate) use runtime::{ColonyConfig, ColonyDialProtocol, PruneClock};
 pub(crate) use servlet_registry::HiveSlate;
 pub use servlet_registry::{
 	DialTarget, PeerCaps, PeerRoute, PeerRouteInfo, PheromoneConfig, RelayRoute, RouteKind, ServletEntry,

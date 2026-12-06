@@ -6,7 +6,7 @@ use crate::constants::DEFAULT_MUX_STREAM_CREDIT;
 use crate::transport::multiplex::{CreditGrantor, StreamId};
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use crate::constants::DEFAULT_REKEY_RENEWAL_ALLOWANCE;
+use crate::constants::{DEFAULT_REKEY_MIN_SPEND_RECORDS, DEFAULT_REKEY_RENEWAL_ALLOWANCE};
 
 pub fn cap_as_usize(cap: u32) -> usize {
 	usize::try_from(cap).unwrap_or(usize::MAX)
@@ -74,6 +74,32 @@ impl ChunkSize {
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 pub fn renewal_floor(drain_floor: u64) -> u64 {
 	drain_floor.saturating_add(DEFAULT_REKEY_RENEWAL_ALLOWANCE)
+}
+
+/// One epoch of a cipher, from which the spend floor of a renewal request
+/// counts: the records that the cipher had left when the epoch began.
+///
+/// The server refuses a request below the floor as a rekey flood (CWE-400),
+/// and the client opens no renewal below it, so both ends read one rule.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+#[derive(Clone, Copy, Debug)]
+pub struct EpochSpend {
+	records_left: u64,
+}
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl EpochSpend {
+	/// The epoch that begins while its cipher has `records_left`.
+	pub fn begin(records_left: u64) -> Self {
+		Self { records_left }
+	}
+
+	/// Whether a renewal request meets the spend floor, where `records_left`
+	/// is read after the request: the records of the epoch, the request
+	/// counted, reach [`DEFAULT_REKEY_MIN_SPEND_RECORDS`].
+	pub fn admits_request(self, records_left: u64) -> bool {
+		self.records_left.saturating_sub(records_left) >= DEFAULT_REKEY_MIN_SPEND_RECORDS
+	}
 }
 
 /// The default grantor, which replenishes a fixed chunk window in batches. It

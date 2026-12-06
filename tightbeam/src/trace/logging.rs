@@ -293,6 +293,9 @@ impl LogBackend for StdoutBackend {
 
 /// A backend that fans each record out to every inner backend that accepts its
 /// level, so one record can reach stdout, a file, and a SIEM at once.
+///
+/// A failed backend keeps no later backend from a record or a flush. The call
+/// returns the error of the first backend that failed.
 pub struct MultiplexBackend {
 	backends: Vec<Box<dyn LogBackend>>,
 }
@@ -306,12 +309,9 @@ impl MultiplexBackend {
 
 impl LogBackend for MultiplexBackend {
 	fn emit(&self, record: &LogRecord) -> Result<(), LogError> {
-		for backend in &self.backends {
-			if backend.accepts(record.level) {
-				backend.emit(record)?;
-			}
-		}
-		Ok(())
+		let accepting = self.backends.iter().filter(|backend| backend.accepts(record.level));
+		let outcomes = accepting.map(|backend| backend.emit(record));
+		outcomes.fold(Ok(()), Result::and)
 	}
 
 	fn accepts(&self, level: LogLevel) -> bool {
@@ -319,10 +319,8 @@ impl LogBackend for MultiplexBackend {
 	}
 
 	fn flush(&self) -> Result<(), LogError> {
-		for backend in &self.backends {
-			backend.flush()?;
-		}
-		Ok(())
+		let outcomes = self.backends.iter().map(|backend| backend.flush());
+		outcomes.fold(Ok(()), Result::and)
 	}
 }
 
@@ -562,6 +560,52 @@ mod tests {
 		let logged = || vec![(LogLevel::Informational, TEST.to_string(), None)];
 		assert_eq!([first.records(), second.records()], [logged(), logged()]);
 		Ok(())
+	}
+
+	/// A backend that refuses each record and each flush with the error it
+	/// holds.
+	struct RefusingBackend(LogError);
+
+	impl LogBackend for RefusingBackend {
+		fn emit(&self, _record: &LogRecord) -> Result<(), LogError> {
+			Err(self.0)
+		}
+
+		fn accepts(&self, _level: LogLevel) -> bool {
+			true
+		}
+
+		fn flush(&self) -> Result<(), LogError> {
+			Err(self.0)
+		}
+	}
+
+	/// Two backends that refuse keep no later backend from the record or the
+	/// flush, and the multiplex returns the refusal of the first.
+	#[test]
+	fn a_failed_backend_keeps_no_later_backend_from_a_record() {
+		let later = CaptureBackend::default();
+		let backends: Vec<Box<dyn LogBackend>> = vec![
+			Box::new(RefusingBackend(LogError::IoError)),
+			Box::new(RefusingBackend(LogError::BufferFull)),
+			Box::new(later.clone()),
+		];
+
+		let multiplex = MultiplexBackend::new(backends);
+		let record = LogRecord {
+			level: LogLevel::Informational,
+			timestamp: None,
+			component: None,
+			message: "fanned",
+			metadata: None,
+		};
+
+		let outcomes = (multiplex.emit(&record), multiplex.flush());
+		let first = Err(LogError::IoError);
+		assert_eq!(outcomes, (first, first));
+
+		let fanned = vec![(LogLevel::Informational, "fanned".to_string(), None)];
+		assert_eq!((later.records(), later.flushes()), (fanned, 1));
 	}
 
 	/// A component override admits a debug record of its component, which the

@@ -4,6 +4,7 @@
 //!   fresh. The rumor seen window, the control window, the hive's replay
 //!   window, and the gossip journal's retention all judge through it, each
 //!   on the instant its frame or rumor states.
+//! - [`PruneClock`] is the one rule for the clock that a ledger of stated instants prunes at.
 //! - [`GatewayReplayGuard`] is the one home for how a gateway spends and frees a control frame's replay slot.
 //!
 //! # Sources
@@ -110,6 +111,71 @@ impl From<Duration> for FreshnessWindow {
 	/// ```
 	fn from(window: Duration) -> Self {
 		Self::new(window)
+	}
+}
+
+/// The clock at which a ledger of stated instants prunes its records, with
+/// the window that the ledger keeps them for.
+///
+/// - It holds the latest clock that a prune read, so a call that read an
+///   earlier clock drops no record that a later call holds fresh.
+/// - A ledger keeps a record while its instant lies inside the window of the
+///   reading, and refuses an instant that a prune may have dropped (CWE-294).
+/// - Two calls read the clock far less than the window apart, so a reading more
+///   than the window behind this clock comes from a clock that stepped back.
+///   This clock then moves back to that reading, as a restart starts it there,
+///   and a replay across that step reads as new once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PruneClock {
+	window: FreshnessWindow,
+	at: UnixMillis,
+}
+
+impl PruneClock {
+	/// A clock that no prune read yet, for a ledger that keeps its records for
+	/// `window`.
+	pub(crate) fn new(window: FreshnessWindow) -> Self {
+		Self { window, at: UnixMillis::default() }
+	}
+
+	/// The window that the ledger keeps its records for.
+	pub(crate) fn window(self) -> FreshnessWindow {
+		self.window
+	}
+
+	/// The clock that a prune at `now` reads: the later of `now` and this
+	/// clock, or `now` once it lies more than the window behind this clock.
+	pub(crate) fn reading(self, now: UnixMillis) -> UnixMillis {
+		let stepped_back = now < self.at && !self.window.admits(now, self.at);
+		match stepped_back {
+			true => now,
+			false => self.at.max(now),
+		}
+	}
+
+	/// Moves this clock to its [`reading`](Self::reading) at `now`, and
+	/// returns that reading.
+	pub(crate) fn advance(&mut self, now: UnixMillis) -> UnixMillis {
+		self.at = self.reading(now);
+		self.at
+	}
+
+	/// Whether the ledger keeps a record of the instant `stated` at `at`, a
+	/// reading of this clock: `stated` lies inside the window of `at`.
+	pub(crate) fn keeps(self, stated: UnixMillis, at: UnixMillis) -> bool {
+		self.window.admits(stated, at)
+	}
+
+	/// Whether a prune may have dropped the record of the instant `stated`:
+	/// the reading at `now` keeps no record of it.
+	pub(crate) fn may_have_dropped(self, stated: UnixMillis, now: UnixMillis) -> bool {
+		!self.keeps(stated, self.reading(now))
+	}
+
+	/// The clock that the last advance moved this one to.
+	#[cfg(all(test, feature = "testing-fdr"))]
+	pub(crate) fn latest(self) -> UnixMillis {
+		self.at
 	}
 }
 
@@ -271,5 +337,44 @@ mod tests {
 		let admitted = guard.admits(&first, &first_signature);
 		let duplicate = guard.admits(&second, &second_signature);
 		assert_eq!((admitted, duplicate), (TransitStatus::Ok, TransitStatus::PermissionDenied));
+	}
+}
+
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// A prune clock of any window at any instant, and a reading of the wall
+	/// clock at any instant.
+	fn any_reading() -> (PruneClock, UnixMillis) {
+		let window = FreshnessWindow::new(Duration::from_millis(kani::any()));
+		let clock = PruneClock { window, at: UnixMillis::new(kani::any()) };
+		let now = UnixMillis::new(kani::any());
+		(clock, now)
+	}
+
+	/// A prune reads no clock earlier than the wall clock.
+	#[kani::proof]
+	fn a_prune_reads_no_earlier_than_the_wall_clock() {
+		let (clock, now) = any_reading();
+		assert!(clock.reading(now) >= now);
+	}
+
+	/// A prune clock moves back only when the wall clock lies more than the
+	/// window behind it, so a short step back keeps refusing each instant that
+	/// a prune at the latest clock may have dropped.
+	#[kani::proof]
+	fn a_prune_clock_moves_back_only_past_its_window() {
+		let (clock, now) = any_reading();
+		let reading = clock.reading(now);
+		assert!(reading >= clock.at || !clock.window.admits(now, clock.at));
+	}
+
+	/// A prune reads a clock inside the window of the wall clock, so a clock
+	/// that stepped back past the window moves back with it.
+	#[kani::proof]
+	fn a_prune_reads_a_clock_inside_the_window_of_the_wall_clock() {
+		let (clock, now) = any_reading();
+		assert!(clock.window.admits(now, clock.reading(now)));
 	}
 }

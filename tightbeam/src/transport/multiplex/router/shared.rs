@@ -184,7 +184,8 @@ pub enum StreamOutcome {
 	/// The peer cancelled or refused the stream.
 	Cancelled(CancelReason),
 	/// A GoAway ended the stream: the peer's, with a `last_stream_id` below
-	/// it, or one in either direction before it opened.
+	/// it, one in either direction before it opened, or this endpoint's, whose
+	/// drain reached the control reserve before the stream ended.
 	Draining,
 }
 
@@ -417,6 +418,11 @@ struct MuxState {
 	/// a role that opens them. [`MuxShared::mark_rekey_attached`] derives it
 	/// from the role, so the readers read one value.
 	opens_renewals: bool,
+	/// Whether a renewal request that the writer writes next meets the spend
+	/// floor of its epoch. The writer sets it after each record, and no
+	/// renewal opens while it is `false`.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	request_spend_met: bool,
 	/// The wakers parked on renewal transitions that hold no stream ledger:
 	/// admissions before an Open, Opens on the hard floor, and the writer that
 	/// waits for owed chunks to quiesce ahead of the `RekeyAck`. The producer
@@ -586,6 +592,9 @@ pub struct MuxShared {
 	/// The credits reserved so owed traffic can flush during a budget drain.
 	/// See [`MuxSettings::send_budget_reserve`].
 	budget_drain_headroom: u64,
+	/// The records that the writer keeps for the end of each stream. See
+	/// [`MuxSettings::control_reserve_records`].
+	control_reserve: u64,
 	/// The negotiated outbound budget, restored at each epoch boundary. The
 	/// credit-match invariant keeps the epoch receipt budgets equal to the
 	/// initial terms.
@@ -610,6 +619,7 @@ impl MuxShared {
 			duplex_recv: Mutex::new(HashMap::new()),
 			reassembly_budget: Arc::new(ReassemblyBudget::default()),
 			budget_drain_headroom: settings.send_budget_reserve(),
+			control_reserve: settings.control_reserve_records(),
 			#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 			initial_send_budget: settings.send_budget(),
 			#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
@@ -633,6 +643,8 @@ impl MuxShared {
 				rekey: RekeyPhase::Idle,
 				rekey_hard_floor: false,
 				opens_renewals: false,
+				#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+				request_spend_met: false,
 				rekey_wakers: Vec::new(),
 			}),
 		}
@@ -642,6 +654,33 @@ impl MuxShared {
 	/// IDs are odd or even.
 	pub fn role(&self) -> MuxRole {
 		self.role
+	}
+
+	/// The control reserve of [`MuxSettings::control_reserve_records`].
+	pub(crate) fn control_reserve(&self) -> u64 {
+		self.control_reserve
+	}
+
+	/// Ends `stream_id` on this side, as the writer ends it below the control
+	/// reserve. A local stream resolves as draining once this endpoint sent
+	/// its GoAway, and as cancelled before it. Its duplex reply body takes the
+	/// same failure, and the sender ledger of the stream goes, which wakes
+	/// each producer parked on it.
+	pub(crate) fn end_on_drain(&self, stream_id: u32) {
+		let (outcome, failure) = match self.shutdown_begun() {
+			true => (StreamOutcome::Draining, TransportError::Draining),
+			false => (
+				StreamOutcome::Cancelled(CancelReason::Cancelled),
+				CancelReason::Cancelled.cancel_error(),
+			),
+		};
+		if let Some(sender) = self.end_local(stream_id, BodyEvent::Failed(failure)) {
+			// A dropped receiver is an initiator that gave up, which leaves
+			// nothing to resolve.
+			let _ = sender.send(outcome);
+		}
+
+		self.finish_send_stream(stream_id);
 	}
 
 	/// The reassembly budget of this connection, which every peer stream
@@ -1149,6 +1188,20 @@ impl MuxShared {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn rekey_phase(&self) -> RekeyPhase {
 		self.lock().rekey
+	}
+
+	/// Records whether a renewal request that the writer writes next meets
+	/// the spend floor of its epoch.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	pub(crate) fn note_request_spend(&self, met: bool) {
+		self.lock().request_spend_met = met;
+	}
+
+	/// Whether a renewal request that the writer writes next meets the spend
+	/// floor of its epoch, as the writer last recorded.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	pub(crate) fn request_spend_met(&self) -> bool {
+		self.lock().request_spend_met
 	}
 
 	/// Whether this endpoint may open a renewal at this instant. It requires
@@ -1672,6 +1725,14 @@ impl MuxShared {
 		self.lock().goaway_sent.is_some()
 	}
 
+	/// Whether the writer reserves its remaining records for owed stream
+	/// traffic: this endpoint sent its GoAway, or the rekey hard floor parks
+	/// data until a renewal ends.
+	pub(crate) fn reserves_records(&self) -> bool {
+		let state = self.lock();
+		state.goaway_sent.is_some() || state.rekey_hard_floor
+	}
+
 	/// Drops every pending slot on connection failure.
 	///
 	/// - Receivers observe cancellation.
@@ -1982,6 +2043,7 @@ impl MuxShared {
 			rekey,
 			rekey_hard_floor,
 			opens_renewals,
+			request_spend_met,
 			rekey_wakers,
 		} = &*state;
 
@@ -1993,7 +2055,7 @@ impl MuxShared {
 		let admission = (pending.refusal(), pending.open_load(), next_stream_id, last_peer_stream_id);
 		let budget = (send_budget, unsent_chunks);
 		let goaway = (goaway_sent, goaway_received, goaway_reason);
-		let renewal = (rekey, rekey_hard_floor, opens_renewals, rekey_wakers.len());
+		let renewal = (rekey, rekey_hard_floor, opens_renewals, request_spend_met, rekey_wakers.len());
 		format!("{admission:?} {budget:?} {goaway:?} {renewal:?} {ledgers:?}")
 	}
 

@@ -256,7 +256,7 @@ impl MuxLink {
 	/// - The encode failure of a trailer that does not serialize.
 	pub(crate) fn refuse_at_cap(&mut self, stream_id: u32) -> TransportResult<()> {
 		let package = MuxEndPackage::new(stream_id, TransitStatus::ResourceExhausted, Vec::new())?;
-		match self.outbound.try_send(Outbound::Envelope(package.into())) {
+		match self.outbound.try_send(Outbound::Refusal(package.into())) {
 			Ok(()) => Ok(()),
 			// An earlier refusal holds the slot, and this peer is past its cap,
 			// so the refusal is the one record that a stalled writer may drop.

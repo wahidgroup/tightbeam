@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::basis_points::BasisPoints;
 use crate::clock::{Clock, MonotonicInstant, UnixMillis};
-use crate::colony::cluster::FreshnessWindow;
+use crate::colony::cluster::{FreshnessWindow, PruneClock};
 use crate::colony::hive::runtime::{InsertRefusal, RemoveRefusal};
 use crate::colony::protocol::{AcceptedRecord, ClusterCommand, ClusterCommandResponse, IssuedAt, ReplyShape};
 use crate::crypto::sign::VerifiedSignature;
@@ -255,44 +255,60 @@ pub const REPLAY_GUARD_CAPACITY: usize = 1024;
 /// states.
 type SignerPartitions = HashMap<Arc<[u8]>, HashMap<VerifiedSignature, UnixMillis>>;
 
-/// The recorded signatures, partitioned by signer and indexed by signature.
+/// The recorded signatures, partitioned by signer and indexed by signature,
+/// beside the clock that they expire on.
 ///
 /// The partitions hold the per-signer capacity. The index finds a signature
 /// in one lookup, so admission costs the same for one trusted signer or a
 /// thousand. Each key is a [`VerifiedSignature`], so a signature and its
 /// `(r, n - s)` twin are one key.
-#[derive(Default)]
 struct SeenSignatures {
 	partitions: SignerPartitions,
 	owner: HashMap<VerifiedSignature, Arc<[u8]>>,
+	/// The clock that the records expire on, by the rules of [`PruneClock`].
+	/// One lock holds the records and the clock, so each prune and each
+	/// verdict reads one clock.
+	clock: PruneClock,
 }
 
 impl SeenSignatures {
-	/// Returns whether `signature` is recorded and the instant its frame states
-	/// lies inside the window.
+	/// No record, on a clock that keeps each record for `window`.
+	fn new(window: FreshnessWindow) -> Self {
+		Self {
+			partitions: HashMap::new(),
+			owner: HashMap::new(),
+			clock: PruneClock::new(window),
+		}
+	}
+
+	/// Returns whether `signature` is recorded and the clock keeps its record
+	/// at the reading of `now`.
 	///
 	/// It is read-only, so a verdict can ask it and a later admission sees the
 	/// same records. It borrows the signer from the index.
-	fn is_live(&self, signature: &VerifiedSignature, now: UnixMillis, window: FreshnessWindow) -> bool {
+	fn is_live(&self, signature: &VerifiedSignature, now: UnixMillis) -> bool {
+		let at = self.clock.reading(now);
 		self.owner
 			.get(signature)
 			.and_then(|signer| self.partitions.get(signer.as_ref()))
 			.and_then(|sigs| sigs.get(signature))
-			.is_some_and(|at| window.admits(*at, now))
+			.is_some_and(|order| self.clock.keeps(*order, at))
 	}
 
-	/// Drops the expired records that an admission of `signature` for
-	/// `signer` meets: the record of `signature`, in whichever partition holds
-	/// it, and each expired record of `signer`.
+	/// Moves the clock to its reading at `now`, and drops the expired records
+	/// that an admission of `signature` for `signer` meets: the record of
+	/// `signature`, in whichever partition holds it, and each expired record
+	/// of `signer`.
 	///
 	/// An expired signature so returns its capacity on the next admission.
-	fn prune(&mut self, signer: &[u8], signature: &VerifiedSignature, now: UnixMillis, window: FreshnessWindow) {
-		let expired = self.owner.contains_key(signature) && !self.is_live(signature, now, window);
+	fn prune(&mut self, signer: &[u8], signature: &VerifiedSignature, now: UnixMillis) {
+		let at = self.clock.advance(now);
+		let expired = self.owner.contains_key(signature) && !self.is_live(signature, now);
 		if expired {
 			self.forget(signature);
 		}
 
-		self.expire(signer, now, window);
+		self.expire(signer, at);
 	}
 
 	/// Returns whether the guard admits a frame of `signer` that states
@@ -301,43 +317,38 @@ impl SeenSignatures {
 	/// It is the one rule of the guard. It reads live records alone, so a
 	/// verdict and an admission that pruned the expired records answer alike:
 	///
-	/// 1. `order` lies inside the window.
+	/// 1. `order` lies inside the window of `now`, and no prune may have dropped a record at `order`.
 	/// 2. No live record holds `signature`, in any partition. Either
 	///    `SignerIdentifier` CHOICE arm can name one certificate, so a check of
 	///    one partition would grant one replay per encoding.
 	/// 3. `signer` holds no live record at `order`.
 	/// 4. `signer` holds fewer than [`REPLAY_GUARD_CAPACITY`] live records.
-	fn admits(
-		&self,
-		signer: &[u8],
-		signature: &VerifiedSignature,
-		order: UnixMillis,
-		now: UnixMillis,
-		window: FreshnessWindow,
-	) -> bool {
-		if !window.admits(order, now) {
+	fn admits(&self, signer: &[u8], signature: &VerifiedSignature, order: UnixMillis, now: UnixMillis) -> bool {
+		if !self.clock.window().admits(order, now) || self.clock.may_have_dropped(order, now) {
 			return false;
 		}
-		if self.is_live(signature, now, window) {
+		if self.is_live(signature, now) {
 			return false;
 		}
-		if self.holds_order(signer, order, now, window) {
+		if self.holds_order(signer, order, now) {
 			return false;
 		}
 
-		self.live_len_for(signer, now, window) < REPLAY_GUARD_CAPACITY
+		self.live_len_for(signer, now) < REPLAY_GUARD_CAPACITY
 	}
 
-	/// Drops `signer`'s expired records. The work is bounded by the
-	/// per-signer capacity, so each signer's history costs that signer alone.
-	fn expire(&mut self, signer: impl AsRef<[u8]>, now: UnixMillis, window: FreshnessWindow) {
+	/// Drops `signer`'s records that the clock does not keep at `at`, a
+	/// reading of the clock. The work is bounded by the per-signer capacity,
+	/// so each signer's history costs that signer alone.
+	fn expire(&mut self, signer: impl AsRef<[u8]>, at: UnixMillis) {
 		let signer = signer.as_ref();
+		let clock = self.clock;
 		let Some(sigs) = self.partitions.get_mut(signer) else {
 			return;
 		};
 
-		sigs.retain(|signature, at| {
-			let live = window.admits(*at, now);
+		sigs.retain(|signature, order| {
+			let live = clock.keeps(*order, at);
 			if !live {
 				self.owner.remove(signature);
 			}
@@ -377,31 +388,26 @@ impl SeenSignatures {
 		}
 	}
 
-	/// Returns how many records of `signer` state an order inside the window.
+	/// Returns how many records of `signer` the clock keeps at the reading of
+	/// `now`.
 	///
 	/// The scan reads one partition, which [`REPLAY_GUARD_CAPACITY`] bounds.
-	fn live_len_for(&self, signer: impl AsRef<[u8]>, now: UnixMillis, window: FreshnessWindow) -> usize {
+	fn live_len_for(&self, signer: impl AsRef<[u8]>, now: UnixMillis) -> usize {
+		let at = self.clock.reading(now);
 		let partition = self.partitions.get(signer.as_ref());
 		let orders = partition.into_iter().flat_map(HashMap::values);
-		orders.filter(|at| window.admits(**at, now)).count()
+		orders.filter(|order| self.clock.keeps(**order, at)).count()
 	}
 
 	/// Returns whether `signer` holds a record whose frame states `order`,
-	/// while that order lies inside the window.
+	/// while the clock keeps that record at the reading of `now`.
 	///
 	/// The scan reads one partition, which [`REPLAY_GUARD_CAPACITY`] bounds,
 	/// as [`Self::expire`] does.
-	fn holds_order(
-		&self,
-		signer: impl AsRef<[u8]>,
-		order: UnixMillis,
-		now: UnixMillis,
-		window: FreshnessWindow,
-	) -> bool {
+	fn holds_order(&self, signer: impl AsRef<[u8]>, order: UnixMillis, now: UnixMillis) -> bool {
 		let partition = self.partitions.get(signer.as_ref());
-		let held = partition.is_some_and(|sigs| sigs.values().any(|at| *at == order));
-
-		held && window.admits(order, now)
+		let held = partition.is_some_and(|sigs| sigs.values().any(|recorded| *recorded == order));
+		held && self.clock.keeps(order, self.clock.reading(now))
 	}
 }
 
@@ -420,6 +426,9 @@ impl SeenSignatures {
 ///   §5.7.1).
 /// - Each insert prunes that signer's entries more than the window from the
 ///   clock, so [`REPLAY_GUARD_CAPACITY`] per trusted signer bounds the memory.
+/// - Each prune reads the latest clock that any prune read. A clock that
+///   steps back inside the window refuses each order that a prune may have
+///   dropped, and a step back past the window reads as a restart (CWE-294).
 pub struct ReplayGuard {
 	seen: Mutex<SeenSignatures>,
 	window: FreshnessWindow,
@@ -429,7 +438,7 @@ impl ReplayGuard {
 	/// Creates a guard with a freshness `window` around the hive clock.
 	pub fn new(window: Duration) -> Self {
 		let window = FreshnessWindow::new(window);
-		Self { seen: Mutex::new(SeenSignatures::default()), window }
+		Self { seen: Mutex::new(SeenSignatures::new(window)), window }
 	}
 
 	/// Returns whether `order` (`Frame.metadata.order`) is within the freshness
@@ -444,7 +453,8 @@ impl ReplayGuard {
 	/// It is the one rule of the guard, which
 	/// [`ReplayGuard::check_and_insert`] applies before it records:
 	///
-	/// - `order` lies inside the window, as [`ReplayGuard::is_fresh`] answers.
+	/// - `order` lies inside the window, as [`ReplayGuard::is_fresh`] answers,
+	///   and no prune may have dropped a record at `order`.
 	/// - No live record holds `signature`, as [`ReplayGuard::is_replay`] answers.
 	/// - `signer` holds no live record at `order`, as [`ReplayGuard::holds_order`] answers (README §5.7.1).
 	/// - `signer` holds fewer than [`REPLAY_GUARD_CAPACITY`] live records.
@@ -492,7 +502,7 @@ impl ReplayGuard {
 			return false;
 		};
 
-		seen.admits(signer.as_ref(), signature, order, now, self.window)
+		seen.admits(signer.as_ref(), signature, order, now)
 	}
 
 	/// Returns whether the guard holds a record of `signature` within the
@@ -506,7 +516,7 @@ impl ReplayGuard {
 			return true;
 		};
 
-		seen.is_live(signature, now, self.window)
+		seen.is_live(signature, now)
 	}
 
 	/// Returns whether the guard holds a live record of a frame of `signer`
@@ -549,7 +559,7 @@ impl ReplayGuard {
 			return true;
 		};
 
-		seen.holds_order(signer, order, now, self.window)
+		seen.holds_order(signer, order, now)
 	}
 
 	/// Records `signature` for `signer`, whose frame states `order`, when
@@ -603,8 +613,8 @@ impl ReplayGuard {
 			return false;
 		};
 
-		seen.prune(signer, signature, now, self.window);
-		if !seen.admits(signer, signature, order, now, self.window) {
+		seen.prune(signer, signature, now);
+		if !seen.admits(signer, signature, order, now) {
 			return false;
 		}
 
@@ -1355,6 +1365,9 @@ impl GatePolicy for PeerListGate {
 	}
 }
 
+#[cfg(all(test, feature = "testing-fdr"))]
+mod model;
+
 #[cfg(test)]
 mod tests {
 	use std::sync::LazyLock;
@@ -1530,7 +1543,7 @@ mod tests {
 	});
 
 	/// Returns the verified signature `index` of [`SIGNATURES`].
-	fn accepted(index: usize) -> VerifiedSignature {
+	pub(super) fn accepted(index: usize) -> VerifiedSignature {
 		SIGNATURES[index].clone()
 	}
 
@@ -1749,10 +1762,24 @@ mod tests {
 	fn a_replay_guard_verdict_leaves_the_slot_to_the_admission() {
 		let guard = ReplayGuard::new(Duration::from_millis(30_000));
 		let at = UnixMillis::new(1_000);
+
 		let verdict = || guard.admits(b"signer-1", &accepted(1), at, at);
 		let verdicts = [verdict(), verdict()];
 		let spent = guard.check_and_insert(b"signer-1", &accepted(1), at, at);
 		assert_eq!((verdicts, spent), ([true, true], true));
+	}
+
+	/// A spend at a later clock prunes the record of a frame, and a clock that
+	/// then steps back inside the window still refuses the frame's replay,
+	/// because a prune may have dropped its record (CWE-294).
+	#[test]
+	fn a_replay_after_a_short_clock_step_back_is_refused() {
+		let guard = ReplayGuard::new(Duration::from_millis(1_000));
+		let first = spend(&guard, (S1, 1, 1_000, 1_000));
+		let pruning = spend(&guard, (S1, 2, 2_001, 2_001));
+
+		let replayed = spend(&guard, (S1, 1, 1_000, 2_000));
+		assert_eq!((first, pruning, replayed), (true, true, false));
 	}
 
 	/// The guard records a frame only while its order lies inside the window,

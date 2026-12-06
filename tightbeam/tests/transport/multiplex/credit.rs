@@ -468,8 +468,8 @@ tb_scenario! {
 			let materials = ServerMaterials::fixed();
 			let (listener, addr) =
 				bind_encrypted_listener_with_timeout(&materials, Duration::from_millis(200)).await?;
-			let server_trace = trace.share();
 
+			let server_trace = trace.share();
 			let server_task = tokio::spawn(async move {
 				let (transport, _) = listener.accept().await?;
 				let mut transport = transport
@@ -485,6 +485,7 @@ tb_scenario! {
 			let request = MuxBudgets { client_to_server: 10, server_to_client: 10 };
 			let mut client = connect_pinned_client(addr, &materials.certificate).await?;
 			client = client.with_mux_offer(Some(mux_offer(4).with_budgets(request)));
+
 			let client_task = tokio::spawn(async move { client.perform_client_handshake().await });
 
 			let server_join = join_task(server_task, "server handshake task must not panic");
@@ -541,6 +542,43 @@ tb_scenario! {
 			// The late emit is a stimulus alone: its refusal emits
 			// `events::MUX_EMIT_DRAINING`.
 			let _late = pair.client.handle.emit_on_stream(&mux_frame("mux-rekey-late")).await;
+
+			Ok(())
+		}
+	}
+}
+
+tb_assert_spec! {
+	pub MuxQueuedTransferDrainSpec,
+	V(1,0,0): {
+		mode: Accept,
+		assertions: [
+			(events::MUX_GOAWAY_SENT, exactly!(1), equals!(u32::from(GoAwayReason::Shutdown))),
+			(events::MUX_GOAWAY_RECV, exactly!(1))
+		]
+	}
+}
+
+// The echo of a 40-chunk frame queues its reply against a server record limit
+// of 30, past the drain reserve of 5 (caps 1/1). The server sends the GoAway
+// and, below the control reserve, cancels the reply in place of its payload,
+// so the emit fails as cancelled and the connection lives through the drain.
+tb_scenario! {
+	name: mux_a_reply_past_the_drain_reserve_ends_with_a_cancel,
+	spec: MuxQueuedTransferDrainSpec,
+	environment Bare {
+		exec: |SetupEnv { trace, .. }| async move {
+			let config = MuxEndpointConfig { rekey_limit: Some(30), ..MuxEndpointConfig::default() };
+			let pair = establish_echo_pair(chunked_offer(1), chunked_offer(1), config, trace.share()).await?;
+
+			let padding = "x".repeat(40_000);
+			let frame = mux_frame(format!("mux-past-the-reserve-{padding}"));
+			let outcome = pair.client.handle.emit_on_stream(&frame).await;
+			let cancelled = matches!(outcome, Err(TransportError::OperationFailed(TransportFailure::Cancelled)));
+			assert!(cancelled, "{outcome:?}");
+
+			let received = await_transport(|| trace.recorded(events::MUX_GOAWAY_RECV) > 0).await;
+			assert!(received, "the client must receive the drain GoAway of the server");
 
 			Ok(())
 		}

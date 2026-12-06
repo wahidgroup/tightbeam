@@ -101,10 +101,16 @@ impl PartialEq for AssertionValue {
 			(Self::Version(a), Self::Version(b)) => a == b,
 			(Self::Some(a), Self::Some(b)) => a == b,
 			(Self::IsNone, Self::IsNone) => true,
-			(Self::RatioActual(an, ad), Self::RatioActual(bn, bd)) => ratio_equal(*an, *ad, *bn, *bd),
-			(Self::RatioLimit(an, ad), Self::RatioLimit(bn, bd)) => ratio_equal(*an, *ad, *bn, *bd),
-			(Self::RatioActual(an, ad), Self::RatioLimit(bn, bd)) => ratio_less_equal(*an, *ad, *bn, *bd),
-			(Self::RatioLimit(an, ad), Self::RatioActual(bn, bd)) => ratio_less_equal(*bn, *bd, *an, *ad),
+			(Self::RatioActual(an, ad), Self::RatioActual(bn, bd))
+			| (Self::RatioLimit(an, ad), Self::RatioLimit(bn, bd)) => {
+				Ratio::new(*an, *ad).zip(Ratio::new(*bn, *bd)).is_some_and(|(a, b)| a.equals(b))
+			}
+			(Self::RatioActual(an, ad), Self::RatioLimit(bn, bd)) => Ratio::new(*an, *ad)
+				.zip(Ratio::new(*bn, *bd))
+				.is_some_and(|(actual, limit)| actual.at_most(limit)),
+			(Self::RatioLimit(an, ad), Self::RatioActual(bn, bd)) => Ratio::new(*bn, *bd)
+				.zip(Ratio::new(*an, *ad))
+				.is_some_and(|(actual, limit)| actual.at_most(limit)),
 			#[cfg(feature = "policy")]
 			(Self::TransitStatus(a), Self::TransitStatus(b)) => a == b,
 			_ => false,
@@ -112,18 +118,41 @@ impl PartialEq for AssertionValue {
 	}
 }
 
-fn ratio_equal(an: u64, ad: u64, bn: u64, bd: u64) -> bool {
-	if ad == 0 || bd == 0 {
-		return false;
-	}
-	an.saturating_mul(bd) == bn.saturating_mul(ad)
+/// The ratio of two counts, which compares to another by its exact cross
+/// products.
+#[derive(Clone, Copy, Debug)]
+struct Ratio {
+	numerator: u64,
+	denominator: u64,
 }
 
-fn ratio_less_equal(an: u64, ad: u64, bn: u64, bd: u64) -> bool {
-	if ad == 0 || bd == 0 {
-		return false;
+impl Ratio {
+	/// The ratio `numerator / denominator`. A zero denominator names no ratio,
+	/// so it gives `None`, which matches nothing.
+	fn new(numerator: u64, denominator: u64) -> Option<Self> {
+		(denominator != 0).then_some(Self { numerator, denominator })
 	}
-	an.saturating_mul(bd) <= bn.saturating_mul(ad)
+
+	/// The cross products of this ratio and `other`: each numerator times the
+	/// other's denominator. A `u128` holds every product of two `u64` values,
+	/// so the multiply never saturates and two ratios compare exactly.
+	fn cross(self, other: Self) -> (u128, u128) {
+		let this = u128::from(self.numerator).saturating_mul(u128::from(other.denominator));
+		let that = u128::from(other.numerator).saturating_mul(u128::from(self.denominator));
+		(this, that)
+	}
+
+	/// Whether this ratio equals `other`.
+	fn equals(self, other: Self) -> bool {
+		let (this, that) = self.cross(other);
+		this == that
+	}
+
+	/// Whether this ratio is at or below `other`.
+	fn at_most(self, other: Self) -> bool {
+		let (this, that) = self.cross(other);
+		this <= that
+	}
 }
 
 impl From<String> for AssertionValue {
@@ -324,5 +353,91 @@ impl Assertion {
 		value: AssertionValue,
 	) -> Self {
 		Self { seq, label, tags, payload_hash, value: Some(value) }
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::tb_cases;
+
+	/// The numerator of a limit whose products with a denominator of 2^30
+	/// pass `u64::MAX`.
+	const WIDE: u64 = 1 << 40;
+
+	/// The denominator that a wide ratio shares with its limit.
+	const PER: u64 = 1 << 30;
+
+	// An actual ratio matches its limit at or below the limit, and its cross
+	// products stay exact past `u64::MAX`.
+	tb_cases! {
+		fn an_actual_ratio_matches_its_limit_at_or_below_it(case: ((u64, u64), RatioLimit, bool)) {
+			let (actual, limit, matches) = case;
+			assert_eq!(AssertionValue::from(actual) == AssertionValue::from(limit), matches);
+		}
+		cases {
+			below_the_limit => ((1, 3), RatioLimit(1, 2), true),
+			at_the_limit => ((2, 4), RatioLimit(1, 2), true),
+			above_the_limit => ((2, 3), RatioLimit(1, 2), false),
+			at_a_wide_limit => ((WIDE, PER), RatioLimit(WIDE, PER), true),
+			above_a_wide_limit => ((WIDE + 1, PER), RatioLimit(WIDE, PER), false),
+			over_a_zero_denominator => ((1, 0), RatioLimit(1, 2), false),
+		}
+	}
+
+	// Two actual ratios match when they name one quotient, and their cross
+	// products stay exact past `u64::MAX`.
+	tb_cases! {
+		fn two_actual_ratios_match_when_they_name_one_quotient(case: ((u64, u64), (u64, u64), bool)) {
+			let (left, right, matches) = case;
+			assert_eq!(AssertionValue::from(left) == AssertionValue::from(right), matches);
+		}
+		cases {
+			in_lowest_terms_and_not => ((1, 2), (2, 4), true),
+			of_two_quotients => ((1, 2), (2, 3), false),
+			of_two_wide_quotients => ((WIDE + 1, PER), (WIDE, PER), false),
+		}
+	}
+}
+
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The denominators of the proof of a step above a limit: 1, and four whose
+	/// products with a wide numerator pass `u64::MAX`.
+	///
+	/// A law of arithmetic over the product of two unknown 64-bit values is
+	/// past the reach of the solver, so the proof fixes each denominator and
+	/// leaves the numerator unknown.
+	const DENOMINATORS: [u64; 5] = [1, 3, 1 << 30, 1 << 63, u64::MAX];
+
+	/// At every numerator over a shared denominator of [`DENOMINATORS`], a
+	/// ratio one step above another is never at or below it, and the lower
+	/// ratio is at or below the higher.
+	#[kani::proof]
+	fn a_ratio_above_its_limit_never_matches_it() {
+		let numerator: u64 = kani::any();
+		let index: usize = kani::any();
+
+		kani::assume(numerator < u64::MAX);
+		kani::assume(index < DENOMINATORS.len());
+
+		let denominator = DENOMINATORS[index];
+		let (limit, above) = (
+			Ratio { numerator, denominator },
+			Ratio { numerator: numerator + 1, denominator },
+		);
+		assert!(!above.at_most(limit));
+		assert!(limit.at_most(above));
+	}
+
+	/// The two comparisons agree: two ratios are equal exactly when each is
+	/// at or below the other.
+	#[kani::proof]
+	fn two_ratios_are_equal_when_each_is_at_or_below_the_other() {
+		let a = Ratio { numerator: kani::any(), denominator: kani::any() };
+		let b = Ratio { numerator: kani::any(), denominator: kani::any() };
+		assert_eq!(a.equals(b), a.at_most(b) && b.at_most(a));
 	}
 }

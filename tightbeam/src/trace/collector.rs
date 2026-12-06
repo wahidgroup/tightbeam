@@ -4,10 +4,10 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-#[cfg(feature = "instrument")]
-use core::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(test, feature = "testing", feature = "testing-fault"))]
+#[cfg(any(test, feature = "testing", feature = "testing-fault", feature = "instrument"))]
 use std::sync::Mutex;
+#[cfg(feature = "instrument")]
+use std::sync::MutexGuard;
 #[cfg(feature = "testing-fault")]
 use std::sync::OnceLock;
 #[cfg(any(test, feature = "testing", feature = "instrument"))]
@@ -755,6 +755,86 @@ impl TraceClock {
 	}
 }
 
+/// An event that the collector built and has not numbered.
+#[cfg(feature = "instrument")]
+#[derive(Debug)]
+struct PendingEvent {
+	urn: Urn<'static>,
+	label: Option<Cow<'static, str>>,
+	payload_hash: Option<[u8; 32]>,
+	duration_ns: Option<u64>,
+	timestamp_ns: Option<u64>,
+	flags: u32,
+}
+
+#[cfg(feature = "instrument")]
+impl PendingEvent {
+	/// The event with the sequence number `seq`.
+	fn numbered(self, seq: u64) -> TbEvent {
+		let Self { urn, label, payload_hash, duration_ns, timestamp_ns, flags } = self;
+		TbEvent { seq, urn, label, payload_hash, duration_ns, timestamp_ns, flags, extras: None }
+	}
+}
+
+/// The sequence of one trace: the number of the next event.
+///
+/// One lock takes each number and hands each numbered event to the sink, so
+/// the sink receives the events of its collector in sequence order. A built
+/// event takes its number as the collector hands it to the sink, and a
+/// refused event takes its number at once.
+#[cfg(feature = "instrument")]
+#[derive(Debug, Default)]
+struct TraceSequence {
+	next: Mutex<u64>,
+}
+
+#[cfg(feature = "instrument")]
+impl TraceSequence {
+	/// Takes the number of an event that the sink refused, so a gap in `seq`
+	/// marks where the truncation occurred.
+	fn skip(&self) {
+		Self::take(&mut self.lock());
+	}
+
+	/// Numbers `event` and hands it to `sink` under one lock.
+	///
+	/// The lock stays held while the sink runs [`EventSink::emit`], which is
+	/// amortized O(1) and does not block on I/O by the contract of the trait.
+	fn push(&self, event: PendingEvent, sink: &dyn EventSink) {
+		let mut next = self.lock();
+		let event = event.numbered(Self::take(&mut next));
+
+		sink.emit(event);
+	}
+
+	/// The count of the numbers taken, the events the sink dropped included.
+	#[cfg(any(test, feature = "testing"))]
+	fn taken(&self) -> u64 {
+		*self.lock()
+	}
+
+	/// Numbers `event` apart from its hand-off to a sink, as the control of
+	/// the trace model numbers it.
+	#[cfg(all(test, feature = "testing-fdr"))]
+	fn number_apart(&self, event: PendingEvent) -> TbEvent {
+		event.numbered(Self::take(&mut self.lock()))
+	}
+
+	/// Takes the number that `next` holds, and moves it on to the number
+	/// after it.
+	fn take(next: &mut u64) -> u64 {
+		let seq = *next;
+		*next = next.wrapping_add(1);
+		seq
+	}
+
+	/// The lock of the next number. A poisoned lock still holds a whole
+	/// number, because each change writes it in one step.
+	fn lock(&self) -> MutexGuard<'_, u64> {
+		self.next.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
 /// The runtime fault model of a collector, beside the draw state of its
 /// injection strategy.
 ///
@@ -815,10 +895,9 @@ struct TraceState {
 	sink: SinkHandle,
 	#[cfg(feature = "instrument")]
 	config: TbInstrumentationConfig,
-	/// The sequence number of the next event. One atomic add gives each event
-	/// its own number.
+	/// The sequence of the events of this trace.
 	#[cfg(feature = "instrument")]
-	seq: AtomicU64,
+	sequence: TraceSequence,
 	#[cfg(feature = "instrument")]
 	clock: TraceClock,
 	#[cfg(feature = "testing-fuzz")]
@@ -847,7 +926,7 @@ impl TraceState {
 			exchanges: Mutex::default(),
 			sink,
 			config,
-			seq: AtomicU64::new(0),
+			sequence: TraceSequence::default(),
 			clock: TraceClock::default(),
 			#[cfg(feature = "testing-fuzz")]
 			oracle: None,
@@ -872,7 +951,7 @@ impl TraceState {
 			#[cfg(feature = "instrument")]
 			config: self.config,
 			#[cfg(feature = "instrument")]
-			seq: AtomicU64::new(0),
+			sequence: TraceSequence::default(),
 			#[cfg(feature = "instrument")]
 			clock: self.clock.split(),
 			#[cfg(feature = "testing-fuzz")]
@@ -896,7 +975,7 @@ impl TraceState {
 			#[cfg(feature = "instrument")]
 			config: TbInstrumentationConfig::default(),
 			#[cfg(feature = "instrument")]
-			seq: AtomicU64::new(0),
+			sequence: TraceSequence::default(),
 			#[cfg(feature = "instrument")]
 			clock: TraceClock::default(),
 			oracle: Some(oracle),
@@ -1306,13 +1385,6 @@ impl TraceCollector {
 		let _ = oracle.step_event(&event);
 	}
 
-	/// Takes the sequence number of the next event. Each event needs a number
-	/// of its own and no order against other memory, so the add is `Relaxed`.
-	#[cfg(feature = "instrument")]
-	fn next_seq(&self) -> u64 {
-		self.state.seq.fetch_add(1, Ordering::Relaxed)
-	}
-
 	/// Writes one event to the sink. `label` renders its label, and runs only
 	/// when the sink retains the event. `evidence` renders its payload, and
 	/// runs only when the sink retains the event and the config keeps payloads.
@@ -1361,9 +1433,9 @@ impl TraceCollector {
 		duration_ns: Option<u64>,
 		timestamp_ns: Option<u64>,
 		flags: u32,
-	) -> Option<TbEvent> {
-		let seq = self.next_seq();
+	) -> Option<PendingEvent> {
 		if !self.state.sink.0.retains() {
+			self.state.sequence.skip();
 			return None;
 		}
 
@@ -1376,8 +1448,7 @@ impl TraceCollector {
 			None
 		};
 
-		Some(TbEvent {
-			seq,
+		Some(PendingEvent {
 			urn,
 			label,
 			payload_hash,
@@ -1388,14 +1459,13 @@ impl TraceCollector {
 			},
 			timestamp_ns,
 			flags,
-			extras: None,
 		})
 	}
 
-	/// Hands `record` to the sink.
+	/// Hands `record` to the sink through [`TraceSequence::push`].
 	#[cfg(feature = "instrument")]
-	fn emit_record(&self, record: TbEvent) {
-		self.state.sink.0.emit(record);
+	fn emit_record(&self, record: PendingEvent) {
+		self.state.sequence.push(record, self.state.sink.0.as_ref());
 	}
 
 	#[cfg(feature = "instrument")]
@@ -1851,11 +1921,10 @@ impl TraceCollector {
 	/// sink dropped included.
 	///
 	/// [`ConsumedTrace::populate_from_collector`] compares it with the events
-	/// that it drains. The read needs no order against other memory, so it is
-	/// `Relaxed`.
+	/// that it drains.
 	#[cfg(all(feature = "instrument", any(test, feature = "testing")))]
 	fn sequenced(&self) -> u64 {
-		self.state.seq.load(Ordering::Relaxed)
+		self.state.sequence.taken()
 	}
 }
 
@@ -2532,6 +2601,9 @@ impl ExecutionMode {
 	}
 }
 
+#[cfg(all(test, feature = "testing-fdr", feature = "instrument"))]
+mod model;
+
 #[cfg(test)]
 mod tests {
 	use crate::urn::Urn;
@@ -2948,8 +3020,7 @@ mod tests {
 		#[test]
 		fn the_sequence_number_counts_past_u32_max() {
 			let collector = TraceCollector::from(TraceConfig::default().with_sink(BoundedMemorySink::new(u32::MAX)));
-			let counter = &collector.state.seq;
-			counter.store(u64::from(u32::MAX), core::sync::atomic::Ordering::Relaxed);
+			*collector.state.sequence.lock() = u64::from(u32::MAX);
 			collector.emit(events::START, "the last number of a u32");
 			collector.emit(events::END, "the first number past it");
 
