@@ -817,3 +817,31 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the stream ID parity, which `cargo kani` runs over every
+/// stream ID and both roles.
+#[cfg(all(kani, any(feature = "tokio", feature = "async-transport")))]
+mod proofs {
+	use super::*;
+
+	/// Exactly one role initiates each nonzero stream ID, and neither initiates
+	/// ID 0. A role initiates its first ID, and it initiates the ID two above
+	/// each ID it initiates unless that step passes `u32::MAX`. The allocation
+	/// relies on these rules when it steps by `checked_add(2)`.
+	#[kani::proof]
+	fn each_stream_id_has_one_initiator() {
+		let role = if kani::any() {
+			MuxRole::Client
+		} else {
+			MuxRole::Server
+		};
+		let stream_id: u32 = kani::any();
+		assert!(role.initiates(stream_id) != role.peer().initiates(stream_id) || stream_id == 0);
+		assert!(!role.initiates(0));
+		assert!(role.initiates(role.first_local_stream_id()));
+		if role.initiates(stream_id) {
+			let next = stream_id.checked_add(2);
+			assert!(next.is_none_or(|next| role.initiates(next)));
+		}
+	}
+}

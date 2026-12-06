@@ -647,3 +647,89 @@ mod tests {
 		Ok(())
 	}
 }
+
+/// Code proofs of the matrix bounds, which `cargo kani` runs on matrices of up
+/// to nine octets.
+///
+/// Each proof forgets its matrix, because the zeroize drop of a matrix runs
+/// inline assembly, which Kani does not model.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The most octets of a proof matrix, the cells of a 3×3 one.
+	const CELLS: usize = 9;
+
+	/// A matrix exists exactly when its dimension is nonzero and its octets
+	/// number its dimension squared.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn a_matrix_holds_its_dimension_squared_in_octets() {
+		let n: u8 = kani::any();
+		let len: usize = kani::any_where(|len: &usize| *len <= CELLS);
+
+		let built = MatrixDyn::from_row_major(n, vec![0u8; len]);
+		let square = usize::from(n) * usize::from(n) == len;
+		assert!(built.is_some() == (n != 0 && square));
+
+		core::mem::forget(built);
+	}
+
+	/// A cell inside the matrix reads and writes octet `r * n + c` alone, and
+	/// a row reads its `n` octets, so a peer's matrix maps each cell to one
+	/// octet.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn each_cell_owns_one_octet() {
+		let n: u8 = kani::any_where(|n: &u8| (1..=3).contains(n));
+		let width = usize::from(n);
+		let cells: [u8; CELLS] = kani::any();
+		let Some(mut matrix) = MatrixDyn::from_row_major(n, &cells[..width * width]) else {
+			return;
+		};
+
+		let (r, c): (u8, u8) = kani::any();
+		let inside = r < n && c < n;
+		let at = usize::from(r) * width + usize::from(c);
+		let expected = if inside {
+			cells[at]
+		} else {
+			0
+		};
+		assert!(matrix.get(r, c) == expected);
+
+		let row = matrix.row(r);
+		let start = usize::from(r) * width;
+		let expected_row = (r < n).then(|| &cells[start..start + width]);
+		assert!(row == expected_row);
+
+		let (written_r, written_c, value): (u8, u8, u8) = kani::any();
+		matrix.set(written_r, written_c, value);
+
+		let same_cell = written_r == r && written_c == c;
+		let after = if inside && same_cell {
+			value
+		} else {
+			expected
+		};
+
+		assert!(matrix.get(r, c) == after);
+
+		core::mem::forget(matrix);
+	}
+
+	/// An index stays inside the octets of a matrix even when its dimension
+	/// and its octets disagree, which breaks the invariant of the type.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn an_index_stays_inside_the_octets_of_any_matrix() {
+		let n: u8 = kani::any();
+		let len: usize = kani::any_where(|len: &usize| *len <= CELLS);
+		let matrix = MatrixDyn { n, data: vec![0u8; len] };
+
+		let (r, c): (u8, u8) = kani::any();
+		assert!(matrix.idx(r, c).is_none_or(|index| index < len));
+
+		core::mem::forget(matrix);
+	}
+}

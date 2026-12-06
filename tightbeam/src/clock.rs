@@ -970,3 +970,36 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the arithmetic of an instant, which `cargo kani` runs over
+/// every pair of instants and every span.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The span from an earlier instant is zero exactly when the clock reads no
+	/// later than that instant, so a clock that stepped back yields no wrapped
+	/// span.
+	#[kani::proof]
+	fn a_span_back_in_time_is_zero() {
+		let now = UnixMillis::new(kani::any());
+		let earlier = UnixMillis::new(kani::any());
+		let span = now.saturating_since(earlier);
+		assert!((span == Duration::ZERO) == (now <= earlier));
+	}
+
+	/// An instant advanced by a span lies the whole milliseconds of the span
+	/// later, or at the last instant when that sum passes it, so an advance
+	/// never wraps back.
+	#[kani::proof]
+	fn an_advance_never_moves_an_instant_back() {
+		let instant = UnixMillis::new(kani::any());
+		let nanos = kani::any_where(|nanos: &u32| *nanos < 1_000_000_000);
+		let span = Duration::new(kani::any(), nanos);
+
+		let advanced = instant.saturating_add(span);
+		let sum = u128::from(instant.get()) + span.as_millis();
+		let expected = u64::try_from(sum).unwrap_or(u64::MAX);
+		assert!(advanced.get() == expected);
+	}
+}
