@@ -19,6 +19,8 @@ mod writer;
 
 #[cfg(test)]
 mod fixtures;
+#[cfg(all(test, feature = "testing-fdr", mux_rekey))]
+mod model;
 
 pub use body::StreamBody;
 pub use flow::BufferedGrantor;

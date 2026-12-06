@@ -19,12 +19,7 @@ It drills down from [README §12](../README.md#12-testing-framework) for enginee
 - [Fault injection](#fault-injection)
 - [Scenarios](#scenarios)
 - [Fuzz harness](#fuzz-harness)
-- [Code proofs](#code-proofs)
-- [Protocol models](#protocol-models)
 - [Model harness](#model-harness)
-- [Connection model](#connection-model)
-- [Lease model](#lease-model)
-- [Flood model](#flood-model)
 - [FMEA reports](#fmea-reports)
 - [Sources](#sources)
 
@@ -708,41 +703,6 @@ CI builds each target and runs it for a short time on every pull request, which 
 
 `fuzz_frame_der`, `fuzz_envelope_der`, and `fuzz_handshake` hold a decoder to `testing::fuzz::assert_one_encoding`: a value that decodes re-encodes to the octets it came from. `fuzz_handshake` plays a hostile message at both endpoints of both flows, and a client or a server that accepts a message with no valid signature or seal is a crash.
 
-## Code proofs
-
-[Kani](https://model-checking.github.io/kani/) proves the deciders of the crate where they live, such as the DER length rule, the record position, and the version gate. Each proof is a `#[kani::proof]` harness in a `#[cfg(kani)] mod proofs` beside the code it proves, and `make proofs` runs every harness:
-
-- A harness covers every value of its inputs, up to the octet bound it names.
-- A proof holds under the Kani model of Rust and the bounds its harness states.
-- Kani needs more memory than a CI runner holds for a typed decode or for a decision that builds the crate error, so the fuzz targets and their tests cover the decoders. A proved decider that refuses with a crate error returns a refusal type of its own, and its caller turns it into the crate error.
-
-The `proofs` target of the Makefile names the features the harnesses build with, and the Nightly `Proofs` job runs it. `make setup` installs the pinned `kani-verifier`, and its first run fetches the Kani release bundle and toolchain of that version from GitHub over HTTPS, with no checksum that this repository holds.
-
-## Protocol models
-
-`tightbeam/tests/tamarin/` holds the protocol models, and the header of each model names the code it follows. Each model states a claim of [docs/handshake.md](handshake.md) and proves it against an attacker that holds the network and may leak keys:
-
-- The [Tamarin](https://tamarin-prover.com/) models of the HPKE flow, the CMS flow, and the rekey exchange state each claim as a lemma.
-- The [ProVerif](https://bblanche.gitlabpages.inria.fr/proverif/) model `identity.pv` states the client identity protection of the HPKE flow as an equivalence: the attacker cannot tell which of two clients closes a session.
-
-`tightbeam/tests/tamarin/prove.sh all` runs every model in a container with no network. Neither prover exits with an error on a failed proof, so the script reads each result:
-
-- A sound run must verify every lemma of a model, in each mode that its header names, such as the hybrid exchange of `preview-pqc`.
-- An equivalence must hold.
-- A control removes a protection, and it must give an attack. This proves that the claim can fail. A Tamarin control is a `#ifdef` flag, and a ProVerif control is a library that the run loads. The header of each model names its controls.
-
-The runs fall into one group for each model and mode. `tightbeam/tests/tamarin/prove.sh list` prints the groups, `prove.sh list <group>` prints the runs of one group, and `prove.sh run '<run>'` runs one run. No run reads the result of another, so `prove.sh group <group>` runs two at a time. A group builds its images first, and then has a deadline `LIMIT_SECONDS` after its runs start. A run past the deadline fails as out of time. A sound run of a mode with many lemmas splits into shards, and each shard proves its share of the lemmas.
-
-`tightbeam/tests/tamarin/prove.sh trace <model> --prove=<lemma>` prints the attack on a lemma.
-
-The `Tamarin` workflow runs on each push to a branch that `.github/workflows/tamarin.yml` names, and on a pull request that changes a path that it names. No CI job waits for it, and it runs each group that `prove.sh list` prints as a job of its own.
-
-A proof holds for the model, and the model is a reading of the code:
-
-- The header of each model maps the labels of `constants.rs`, and the header of each Tamarin model also maps the fields of the messages it reads, to terms of the model. The `tamarin` module of the integration suite checks each line against the code and the model. It names the messages the models map and the labels they leave out, so a label, or a field of a listed message, that the code adds, renames, or drops fails the suite until a header maps it.
-- The rules of a model are a reading that no test checks, so a reviewer of a change to the handshake compares the code with the model.
-- The header of each model names the parts it leaves out, and fuzzing and the tests hold those parts alone.
-
 ## Model harness
 
 A model drives the code under test through every state it reaches. A test reads a property over the states and the edges of that graph, and the [refinement checker](#refinement-checking) proves each completion property. `tightbeam::testing::fdr` holds the harness that the models share, under `testing-fdr`:
@@ -754,37 +714,6 @@ A model drives the code under test through every state it reaches. A test reads 
 | `Graph::states`, `Graph::edges`         | What the search kept of each state, and each edge as the indices of its two states and its step                                         |
 | `Graph::completion(holds, done, takes)` | Whether each state where `holds` is true reaches one where `done` is true over the steps that `takes` admits, with no stop or spin      |
 | `Completion::HOLDS`                     | The verdicts of a completion that holds in the failures and the divergences models                                                      |
-
-## Connection model
-
-The model in `tightbeam/tests/transport/multiplex/model.rs` checks the client side of a multiplexed connection with the [refinement checker](#refinement-checking). The code makes its states and edges: a search calls each step that the reader, the writer, or a caller takes on the shared connection state, the budget admission of a caller among them. A step that parks a party waits for its waker, so a lost wake shows as a stall. The peer sends its renewal records, a credit grant, a reply, an early end, and its GoAway, in any order. A caller closes its sink, whose trailer waits apart from the caller. The model holds these properties over every state that the search reaches:
-
-- Each renewal ends.
-- Each stream resolves, before and after a GoAway.
-- Each producer whose stream ended finishes on its own wake.
-- A GoAway leaves no reservation unresolved.
-
-The first two are refinements over the steps that complete work, with no deadline, failure, or cancel. The third is a refinement over the polls of the producers alone. The search drives two streams, each of an Open record and one owed chunk, and runs in the integration suite under `testing-fdr`. The writer queue, the record counters, the responder side, the wire, and the cryptography stay outside the model.
-
-## Lease model
-
-The model in `tightbeam/src/colony/cluster/registry/model.rs` checks the leases of a gateway's hives. Two hives, each with one route, register, answer heartbeats, and fail them, while a manual clock ticks. A failed heartbeat ends a lease at two failures in a row, or past two ticks since the last renewal. The model holds these properties over every state that the search reaches:
-
-- A hive holds a route exactly while the registry holds its entry.
-- No hive stays registered at its failure bound.
-- A failed heartbeat of a hive past the timeout retires it at once.
-- Failures alone retire every hive.
-
-Each property has a control that removes the rule that guards it, and the check finds the state or the trace that breaks it. The model runs in the library tests under `testing-fdr`. The heartbeat dials, the transport, and the trace stay outside the model.
-
-## Flood model
-
-The model in `tightbeam/src/colony/cluster/gossip/model.rs` checks the flood of one rumor through a ring of four gateways with one chord, where one gateway lies two hops from the origin. Each gateway holds a journal of its own, and each delivery runs the journal and the intake of the code. The model holds these properties over every state that the search reaches:
-
-- Each gateway applies the rumor at most once. A reflood rides only on a rumor that the gateway applies, so each gateway also refloods it at most once.
-- Every path ends with nothing in flight, and each gateway applied the rumor where a path ends.
-
-The trust base of both properties is a journal that holds the rumor's digest. Two controls break it: two neighbors whose journals forget apply the rumor twice and pass it between them with no end, and a gateway that restarts while a copy to it is in flight applies the rumor twice. The model runs in the library tests under `testing-fdr`. The transport, the signatures, the rate admission, the clock, the trace, and the local delivery to the ingress stay outside the model. The retry that `GossipConfig::ingress` states covers the delivery to the ingress.
 
 ## FMEA reports
 

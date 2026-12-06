@@ -16,6 +16,7 @@ use super::body::StreamBody;
 use super::flow::cap_as_usize;
 use super::link::{MuxLink, Pulse};
 use super::reader::InboundEvent;
+use super::shared::MuxShared;
 use super::sink::ReplySink;
 use crate::clock::MonotonicInstant;
 use crate::constants::DEFAULT_MUX_CANCEL_BUDGET;
@@ -302,6 +303,60 @@ impl InFlight {
 	}
 }
 
+/// The handlers in flight, by the stream each one answers.
+///
+/// A handler that the set aborts, or that the set still holds when the
+/// responder ends, never polls again, so the set drops the reply ledger of
+/// its stream. A handler that finishes drops its own.
+struct InFlightSet {
+	shared: Arc<MuxShared>,
+	handlers: HashMap<u32, InFlight>,
+}
+
+impl InFlightSet {
+	fn new(shared: Arc<MuxShared>) -> Self {
+		Self { shared, handlers: HashMap::new() }
+	}
+
+	/// The count of the handlers in flight.
+	fn len(&self) -> usize {
+		self.handlers.len()
+	}
+
+	/// Holds `handler`, which answers the stream `stream_id`.
+	fn insert(&mut self, stream_id: u32, handler: InFlight) {
+		self.handlers.insert(stream_id, handler);
+	}
+
+	/// Forgets the handler of `stream_id`, which finished.
+	fn finished(&mut self, stream_id: u32) {
+		self.handlers.remove(&stream_id);
+	}
+
+	/// Aborts the handler of `stream_id` and drops its reply ledger, and
+	/// answers whether the cancel spends the cancel budget, or [`None`] when
+	/// no handler of the stream is in flight.
+	///
+	/// The reader drops the reply ledger before it queues the cancel, and the
+	/// loop polls its handlers before its queue, so a reply can register a
+	/// fresh ledger between the two.
+	fn cancel(&mut self, stream_id: u32, pulse: &Pulse) -> Option<bool> {
+		let handler = self.handlers.remove(&stream_id)?;
+		let spends = handler.abort(pulse);
+		self.shared.finish_send_stream(stream_id);
+
+		Some(spends)
+	}
+}
+
+impl Drop for InFlightSet {
+	fn drop(&mut self) {
+		for stream_id in self.handlers.keys() {
+			self.shared.finish_send_stream(*stream_id);
+		}
+	}
+}
+
 impl MuxResponder {
 	/// Assembles the responder over the inbound event queue, at the
 	/// default cancel budget ([`DEFAULT_MUX_CANCEL_BUDGET`]).
@@ -455,7 +510,7 @@ impl MuxResponder {
 		D: Fn(u32, StreamWork) -> Fut,
 		Fut: Future<Output = TransportResult<()>> + MaybeSend,
 	{
-		let mut in_flight: HashMap<u32, InFlight> = HashMap::new();
+		let mut in_flight = InFlightSet::new(Arc::clone(self.link.shared()));
 		let mut tasks = FuturesUnordered::new();
 		let mut inbound_open = true;
 		let mut last_stream_id = 0;
@@ -469,8 +524,7 @@ impl MuxResponder {
 				ResponderEvent::Closed => inbound_open = false,
 				ResponderEvent::Aborted => {}
 				ResponderEvent::Cancelled(stream_id) => {
-					if let Some(handler) = in_flight.remove(&stream_id) {
-						let spends = handler.abort(self.link.pulse());
+					if let Some(spends) = in_flight.cancel(stream_id, self.link.pulse()) {
 						// The abort ends the handler span short of its exit,
 						// so the trail records the cancel in its place.
 						#[cfg(feature = "instrument")]
@@ -507,7 +561,7 @@ impl MuxResponder {
 					tasks.push(Abortable::new(task, registration));
 				}
 				ResponderEvent::Finished(stream_id, result) => {
-					in_flight.remove(&stream_id);
+					in_flight.finished(stream_id);
 					result?;
 				}
 			}
@@ -536,14 +590,14 @@ impl MuxResponder {
 
 #[cfg(test)]
 mod tests {
-	use core::future::pending;
+	use core::future::{pending, ready};
 	use core::time::Duration;
 
 	use super::super::fixtures::{noop_cx, poll_times};
 	use super::super::outbound::Outbound;
-	use super::super::shared::MuxShared;
 	use super::*;
 	use crate::clock::{Clock, ManualClock};
+	use crate::constants::MIN_MUX_CHUNK_SIZE;
 	use crate::testing::TestFrame;
 	use crate::transport::envelopes::MuxEnvelope;
 	use crate::transport::handshake::negotiation::MuxSettings;
@@ -984,5 +1038,78 @@ mod tests {
 			past_a_third_of_a_short_deadline => (Duration::from_millis(900), Duration::from_millis(500)),
 			past_the_cap_under_a_long_deadline => (Duration::from_secs(30), Duration::from_secs(2)),
 		}
+	}
+
+	/// A responder with `cancel_budget` cancels left, whose handler answers
+	/// each request with a reply of more chunks than the initial credit of its
+	/// stream carries, so each reply parks on credit. The fixture returns the
+	/// responder at its serve, the sender of its inbound queue, its shared
+	/// state, and the receiver of its outbound queue.
+	fn parking_responder(
+		cancel_budget: u32,
+	) -> (
+		impl Future<Output = TransportResult<()>>,
+		mpsc::Sender<InboundEvent>,
+		Arc<MuxShared>,
+		mpsc::Receiver<Outbound>,
+	) {
+		let settings = MuxSettings::symmetric(4)
+			.with_initial_credit(1)
+			.with_chunk_size(MIN_MUX_CHUNK_SIZE);
+
+		let (outbound, wire) = mpsc::channel(8);
+		let shared = MuxShared::fixture(MuxRole::Server, &settings);
+		let (link, _drained) = MuxLink::new(Arc::clone(&shared), outbound, Pulse::fixture());
+		let (inbound, inbound_receiver) = mpsc::channel(4);
+		let mut responder = MuxResponder::new(inbound_receiver, link, 4);
+		responder.set_cancel_budget(cancel_budget);
+
+		// The reply spans more chunks than its initial credit carries.
+		let content = "x".repeat(4096);
+		let reply = ResponsePackage::new(TransitStatus::Ok, Some(TestFrame::v0(Some(&content), None)));
+		let served = responder.serve(move |_frame| ready(reply.clone()));
+		(served, inbound, shared, wire)
+	}
+
+	/// A reply that parks on credit holds its ledger when the cancel of its
+	/// stream reaches the responder, as a reply that registered after the
+	/// reader dropped the ledger does. The abort of its handler drops that
+	/// ledger, so no owed record outlives the stream.
+	#[test]
+	fn the_abort_of_a_reply_drops_its_ledger() {
+		let (served, mut inbound, shared, _wire) = parking_responder(DEFAULT_MUX_CANCEL_BUDGET);
+		let mut served = Box::pin(served);
+		let request = InboundEvent::Request(1, Arc::new(TestFrame::v0(None, None)));
+		assert!(inbound.try_send(request).is_ok());
+		poll_times(&mut served, 4);
+
+		let owed_before_the_abort = shared.unsent_chunks();
+		assert!(inbound.try_send(InboundEvent::Cancel(1)).is_ok());
+		poll_times(&mut served, 2);
+		assert_eq!((owed_before_the_abort > 0, shared.unsent_chunks()), (true, 0));
+	}
+
+	/// A responder that the cancel budget ends drops the ledger of each reply
+	/// still in flight, so no owed record outlives the responder. The cancel
+	/// drops the ledger of its own stream, and the end drops the other.
+	#[test]
+	fn the_end_of_the_responder_drops_each_ledger_in_flight() {
+		let (served, mut inbound, shared, _wire) = parking_responder(0);
+		let mut served = Box::pin(served);
+		for stream_id in [1, 3] {
+			let request = InboundEvent::Request(stream_id, Arc::new(TestFrame::v0(None, None)));
+			assert!(inbound.try_send(request).is_ok());
+		}
+
+		poll_times(&mut served, 4);
+
+		let owed_before_the_end = shared.unsent_chunks();
+		assert!(inbound.try_send(InboundEvent::Cancel(1)).is_ok());
+
+		let ended = served.as_mut().poll(&mut noop_cx());
+		assert_eq!(
+			(owed_before_the_end > 0, ended.is_ready(), shared.unsent_chunks()),
+			(true, true, 0)
+		);
 	}
 }
