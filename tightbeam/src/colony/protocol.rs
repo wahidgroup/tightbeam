@@ -1076,7 +1076,7 @@ impl IssuedOrder {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::asn1::admission::fixtures::der_refusal;
+	use crate::asn1::admission::fixtures::{der_refusal, tlv};
 	use crate::asn1::Version;
 	use crate::builder::{FrameBuilder, TypeBuilder};
 	use crate::clock::ManualClock;
@@ -1235,6 +1235,18 @@ mod tests {
 			}),
 			reconcile_gossip_empty => ClusterRequest::ReconcileGossip(GossipReconciliation { held: vec![] }),
 		}
+	}
+
+	/// A rumor that states the application kind, its DER default, is refused
+	/// as non-canonical, so one rumor has one signed encoding.
+	#[test]
+	fn a_rumor_that_states_its_default_kind_is_refused() {
+		let kind = GossipRumorKind::Application as u8;
+		let fields = [tlv(Tag::OctetString, &[0x2A]), tlv(Tag::Enumerated, &[kind])];
+		let stated = tlv(Tag::Sequence, &fields.concat());
+
+		let noncanonical = Some(ErrorKind::Noncanonical { tag: Tag::Enumerated });
+		assert_eq!(decode_refusal::<GossipRumor>(&stated), noncanonical);
 	}
 
 	// A want list decodes to the want list it encodes, with or without a

@@ -230,3 +230,51 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the chunk debits and the default grantor, which `cargo kani`
+/// runs on chunks and credit units of up to eight bytes and on every window.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The most bytes of a proof chunk and of a proof credit unit.
+	const BYTES: usize = 8;
+
+	/// The most full chunks of a proof payload.
+	const FULL_CHUNKS: usize = 3;
+
+	/// A payload of whole chunks and a remainder debits the sum of the debits
+	/// of its chunks and occupies one record for each chunk. The sender's
+	/// debit of the frame therefore equals the receiver's debits of its chunks.
+	#[kani::proof]
+	fn a_payload_debits_the_sum_of_its_chunks() {
+		let chunk = ChunkSize::new(kani::any_where(|bytes: &usize| (1..=BYTES).contains(bytes)));
+		let unit: u32 = kani::any_where(|unit: &u32| (1..=BYTES as u32).contains(unit));
+		let Some(unit) = NonZeroU32::new(unit) else {
+			return;
+		};
+
+		let full: usize = kani::any_where(|full: &usize| *full <= FULL_CHUNKS);
+		let rest: usize = kani::any_where(|rest: &usize| *rest < chunk.get());
+
+		let payload = full * chunk.get() + rest;
+		let full_debit = len_as_u64(full) * chunk.credits(chunk.get(), unit);
+		assert!(chunk.credits(payload, unit) == full_debit + chunk.credits(rest, unit));
+		assert!(chunk.records(payload) == len_as_u64(full) + u64::from(rest > 0));
+	}
+
+	/// A grant raises the limit and stays inside one window of the chunks
+	/// received, and a sender stalled at its limit draws a grant.
+	#[kani::proof]
+	fn a_grant_raises_the_limit_inside_one_window() {
+		let grantor = BufferedGrantor::new(kani::any());
+		let received: u64 = kani::any();
+		let limit: u64 = kani::any();
+
+		let grant = grantor.replenish(StreamId::new(1), received, limit);
+		assert!(grant.is_none_or(|grant| grant > limit && grant - received <= grantor.window));
+
+		let stalled = received >= limit && received.checked_add(grantor.window).is_some();
+		assert!(!stalled || grant.is_some());
+	}
+}

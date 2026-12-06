@@ -446,3 +446,84 @@ mod tests {
 		assert_eq!(der_refusal(refused), Some(ErrorKind::Noncanonical { tag: Tag::Integer }));
 	}
 }
+
+/// Code proofs of the context-field guard and the `DEFAULT` field rule, which
+/// `cargo kani` runs over every octet of one field.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+	use crate::der::SliceReader;
+
+	/// The guard of a context field numbered `number` refuses a context field
+	/// numbered below it, admits that field and each later one, admits the end
+	/// of the input, and reads no octet.
+	#[kani::proof]
+	fn a_lower_context_field_is_refused_ahead_of_a_higher_one() {
+		let octet: u8 = kani::any();
+		let present: bool = kani::any();
+		let number: u8 = kani::any_where(|number: &u8| *number <= 30);
+		let constructed: bool = kani::any();
+
+		let octets = [octet];
+		let input = &octets[..usize::from(present)];
+		let Ok(mut reader) = SliceReader::new(input) else {
+			return;
+		};
+
+		let verdict = refuse_lower_context(&mut reader, TagNumber::new(number), constructed);
+
+		let context = present && octet & 0xC0 == 0x80;
+		let field = octet & 0x1F;
+		if context && field < number {
+			assert!(verdict.is_err());
+		}
+		if context && number <= field && field <= 30 {
+			assert!(verdict.is_ok());
+		}
+		if !present {
+			assert!(verdict.is_ok());
+		}
+
+		assert!(reader.position() == crate::der::Length::ZERO);
+	}
+
+	/// A field whose encoding is its one octet.
+	///
+	/// The proof checks the `DEFAULT` rule on this field, apart from the
+	/// INTEGER codec of `der`, because a proof of that decode passes the 12 GB
+	/// cap of a run.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	struct Octet(u8);
+
+	impl FixedTag for Octet {
+		const TAG: Tag = Tag::Integer;
+	}
+
+	impl<'a> Decode<'a> for Octet {
+		fn decode<R: Reader<'a>>(reader: &mut R) -> Result<Self> {
+			reader.read_byte().map(Self)
+		}
+	}
+
+	/// Decode one trailing `DEFAULT` field that holds `field`, or no field.
+	fn decode_field(field: Option<Octet>, default: Octet) -> Result<Octet> {
+		let octets = [field.map_or(0, |Octet(value)| value)];
+		let input = &octets[..usize::from(field.is_some())];
+		let mut reader = SliceReader::new(input)?;
+
+		decode_or_default(&mut reader, default)
+	}
+
+	/// A trailing `DEFAULT` field decodes to the value its encoder wrote, and
+	/// the decode refuses the present form of the default, so each value has
+	/// one encoding.
+	#[kani::proof]
+	fn a_default_field_has_one_encoding() {
+		let value = Octet(kani::any());
+		let default = Octet(kani::any());
+
+		let written = default_field(&value, default);
+		assert!(decode_field(written, default) == Ok(value));
+		assert!(decode_field(Some(default), default).is_err());
+	}
+}
