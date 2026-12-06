@@ -659,14 +659,33 @@ fn ensure_path_len(chain: &[&Certificate]) -> Result<(), CertificateValidationEr
 			continue;
 		};
 
-		// The certificates strictly between this CA and the end-entity leaf.
-		let intermediates_below = chain.len().saturating_sub(index.saturating_add(2));
-		if intermediates_below as u64 > u64::from(max_intermediates) {
+		let position = ChainPosition { index, length: chain.len() };
+		if !position.admits(max_intermediates) {
 			return Err(CertificateValidationError::PathLenExceeded);
 		}
 	}
 
 	Ok(())
+}
+
+/// The place of a CA certificate in a chain ordered from root to leaf.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChainPosition {
+	/// The index of the certificate, with the root at 0.
+	index: usize,
+	/// The number of certificates in the chain, with the end-entity leaf last.
+	length: usize,
+}
+
+#[cfg(feature = "std")]
+impl ChainPosition {
+	/// Whether a `pathLenConstraint` of `max_intermediates` admits the
+	/// certificates strictly between this CA and the end-entity leaf.
+	fn admits(self, max_intermediates: u8) -> bool {
+		let intermediates_below = self.length.saturating_sub(self.index.saturating_add(2));
+		intermediates_below as u64 <= u64::from(max_intermediates)
+	}
 }
 
 /// A certificate the store holds, beside its key identifiers, which the
@@ -2911,5 +2930,29 @@ mod tests {
 		let authority = held.identifiers.authority.as_ref().ok_or("an authority identifier")?;
 		assert!(Arc::ptr_eq(subject, authority));
 		Ok(())
+	}
+}
+
+/// Code proofs of `pathLenConstraint` (RFC 5280 §6.1.4), which `cargo kani`
+/// runs over every constraint and every place in a chain of up to 8
+/// certificates.
+#[cfg(all(kani, feature = "std"))]
+mod proofs {
+	use super::*;
+
+	/// A constraint admits a place exactly when the certificates strictly
+	/// between the CA and the leaf, counted one by one, are at most the
+	/// constraint.
+	#[kani::proof]
+	#[kani::unwind(9)]
+	fn a_constraint_bounds_the_certificates_between_a_ca_and_the_leaf() {
+		let length: usize = kani::any_where(|length| *length <= 8);
+		let index: usize = kani::any_where(|index| *index < length);
+		let max_intermediates: u8 = kani::any();
+		let leaf = length - 1;
+		let between = (0..length).filter(|at| index < *at && *at < leaf).count();
+
+		let admitted = ChainPosition { index, length }.admits(max_intermediates);
+		assert!(admitted == (between <= usize::from(max_intermediates)));
 	}
 }

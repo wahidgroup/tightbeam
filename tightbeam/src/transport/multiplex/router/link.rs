@@ -99,8 +99,14 @@ impl Pulse {
 	/// - The cap admits the cancel of an initiator whose reply deadline is
 	///   shorter than the deadline of this end.
 	pub(crate) fn is_rapid_since(&self, started: MonotonicInstant) -> bool {
-		let window = self.interval().min(MUX_RAPID_CANCEL_WINDOW);
-		self.now().saturating_duration_since(started) < window
+		let elapsed = self.now().saturating_duration_since(started);
+		Self::is_rapid(elapsed, self.interval())
+	}
+
+	/// Whether a cancel `elapsed` after the start of its stream lies within
+	/// the rapid-cancel window under a keepalive interval of `interval`.
+	fn is_rapid(elapsed: Duration, interval: Duration) -> bool {
+		elapsed < interval.min(MUX_RAPID_CANCEL_WINDOW)
 	}
 
 	/// Awaits `reply`, the answer to a streamed request, as [`Self::bound`]
@@ -637,5 +643,23 @@ mod tests {
 		let sent = poll_now(link.send_response(1, response));
 		assert!(matches!(sent, Poll::Ready(Err(TransportError::InvalidAddress))));
 		assert_eq!(link.shared().send_budget(), Some(6));
+	}
+}
+
+/// Code proofs of the rapid-cancel window, which `cargo kani` runs over every
+/// keepalive interval and elapsed time of whole milliseconds up to `u32::MAX`.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// A cancel is rapid exactly when it comes before the keepalive interval
+	/// and before [`MUX_RAPID_CANCEL_WINDOW`].
+	#[kani::proof]
+	fn a_cancel_is_rapid_exactly_inside_the_window() {
+		let interval = Duration::from_millis(kani::any::<u32>().into());
+		let elapsed = Duration::from_millis(kani::any::<u32>().into());
+
+		let rapid = Pulse::is_rapid(elapsed, interval);
+		assert!(rapid == (elapsed < interval && elapsed < MUX_RAPID_CANCEL_WINDOW));
 	}
 }

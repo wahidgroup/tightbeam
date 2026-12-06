@@ -143,7 +143,10 @@ impl StreamBody {
 			guard: None,
 			budget,
 		};
-		let forwarder = ForwardedStream { events, received: 0, limit: window, window };
+
+		let grant = GrantWindow { limit: window, window };
+		let forwarder = ForwardedStream { events, received: 0, grant };
+
 		(body, forwarder)
 	}
 
@@ -362,23 +365,49 @@ impl Stream for StreamBody {
 	}
 }
 
+/// The grant arithmetic of one streaming body: the limit granted to the
+/// sender, and the window that the body channel absorbs above the consumed
+/// watermark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GrantWindow {
+	/// The absolute cumulative chunk limit granted to the sender.
+	pub(crate) limit: u64,
+	/// The grant ceiling above the consumed watermark. The body channel absorbs
+	/// at most this many undrained chunks.
+	pub(crate) window: u64,
+}
+
+impl GrantWindow {
+	/// The limit that a grant of `granted` raises this one to, once the
+	/// consumer has taken `consumed` chunks.
+	///
+	/// The grant clamps to `consumed + window`, the absorption ceiling of the
+	/// body channel, so no [`CreditGrantor`] lets a conforming peer pass the
+	/// capacity of the channel. A clamped grant at or below the limit raises
+	/// nothing, so a grant never takes back credit.
+	///
+	/// [`CreditGrantor`]: super::flow::CreditGrantor
+	pub(crate) fn raise(self, consumed: u64, granted: u64) -> Option<u64> {
+		let clamped = granted.min(consumed.saturating_add(self.window));
+		(clamped > self.limit).then_some(clamped)
+	}
+}
+
 /// The reader-side ledger of a streaming request, which forwards chunks into
 /// the body channel in place of a reassembly buffer.
 pub struct ForwardedStream {
 	events: mpsc::Sender<BodyEvent>,
 	/// The count of chunks accepted so far.
 	received: u64,
-	/// The absolute cumulative chunk limit granted to the sender.
-	limit: u64,
-	/// The grant ceiling above the consumed watermark. The body channel absorbs
-	/// at most this many undrained chunks.
-	window: u64,
+	/// The limit granted to the sender, and the window above the consumed
+	/// watermark.
+	grant: GrantWindow,
 }
 
 impl ForwardedStream {
-	/// The current `(limit, window)` pair of the grant arithmetic.
-	pub fn limits(&self) -> (u64, u64) {
-		(self.limit, self.window)
+	/// The current grant arithmetic of this stream.
+	pub(crate) fn limits(&self) -> GrantWindow {
+		self.grant
 	}
 
 	/// Raises the granted limit.
@@ -391,13 +420,13 @@ impl ForwardedStream {
 	/// - RFC 9113 § 6.9.1, the flow-control window:
 	///   <https://datatracker.ietf.org/doc/html/rfc9113#section-6.9.1>
 	pub fn raise_limit(&mut self, limit: u64) {
-		self.limit = self.limit.max(limit);
+		self.grant.limit = self.grant.limit.max(limit);
 	}
 
 	/// Accounts one arriving chunk against the granted limit, and returns
 	/// `false` when the chunk would pass the limit.
 	pub fn accept_chunk(&mut self) -> bool {
-		if self.received >= self.limit {
+		if self.received >= self.grant.limit {
 			return false;
 		}
 
@@ -689,7 +718,7 @@ mod tests {
 
 		let ended = body.poll_chunk_now();
 		assert!(matches!(ended, Poll::Ready(Ok(None))));
-		assert_eq!(forwarder.limits(), (4, 4));
+		assert_eq!(forwarder.limits(), GrantWindow { limit: 4, window: 4 });
 	}
 
 	/// The relay of a body into a sink, as a gateway splice runs it.
@@ -778,6 +807,42 @@ mod tests {
 			let relayed = poll_now(body.drain_into(sink));
 			assert!(matches!(relayed, Poll::Ready(Err(RelayFailure::Source(_)))));
 			Ok(())
+		}
+	}
+}
+
+/// Code proofs of the grant clamp of a streaming body, which `cargo kani`
+/// runs over every window and every run of four steps.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// Over any run of four steps, each a chunk that arrives within its
+	/// credit, a chunk the consumer takes, or a grant of any value, two facts
+	/// hold. No grant takes back the credit of a chunk that arrived. The
+	/// chunks that wait in the body channel never pass the window, so a
+	/// credited chunk always finds room.
+	#[kani::proof]
+	#[kani::unwind(5)]
+	fn a_body_buffers_no_more_than_its_window_under_any_grantor() {
+		let window: u64 = kani::any();
+		let mut grant = GrantWindow { limit: window, window };
+		let mut received: u64 = 0;
+		let mut consumed: u64 = 0;
+		for _ in 0..4 {
+			match kani::any::<u8>() % 3 {
+				0 if received < grant.limit => received += 1,
+				1 if consumed < received => consumed += 1,
+				2 => {
+					if let Some(raised) = grant.raise(consumed, kani::any()) {
+						grant.limit = raised;
+					}
+				}
+				_ => {}
+			}
+
+			assert!(received <= grant.limit);
+			assert!(received - consumed <= window);
 		}
 	}
 }
