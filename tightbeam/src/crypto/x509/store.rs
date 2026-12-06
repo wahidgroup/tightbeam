@@ -39,6 +39,7 @@ mod std_imports {
 	pub use crate::crypto::x509::KeyPurposes;
 	pub use crate::der::asn1::{ObjectIdentifier, OctetStringRef};
 	pub use crate::der::oid::AssociatedOid;
+	pub use crate::der::referenced::OwnedToRef;
 	pub use crate::der::{Encode, Sequence};
 	pub use crate::x509::ext::pkix::name::GeneralNames;
 	pub use crate::x509::serial_number::SerialNumber;
@@ -960,12 +961,13 @@ impl KeyIdentifiers {
 	///
 	/// # Errors
 	///
-	/// - [`CertificateValidationError::EncodingError`] -- the key or the `tbsCertificate` fails to encode.
+	/// - [`CertificateValidationError::EncodingError`] -- the `tbsCertificate` fails to encode.
 	fn signs_itself(cert: &Certificate, policy: &dyn VerificationPolicy) -> Result<bool, CertificateValidationError> {
-		let public_key_der = cert.tbs_certificate.subject_public_key_info.to_der()?;
+		let public_key = cert.tbs_certificate.subject_public_key_info.owned_to_ref();
 		let message = cert.tbs_certificate.to_der()?;
 		let algorithm = &cert.signature_algorithm.oid;
-		let verified = policy.verify_signature(algorithm, &public_key_der, &message, cert.signature.raw_bytes());
+
+		let verified = policy.verify_signature(algorithm, public_key, &message, cert.signature.raw_bytes());
 		Ok(verified.is_ok())
 	}
 
@@ -1119,12 +1121,12 @@ impl CertificateTrustStore {
 
 			// RFC 5280 §6.1.3(a)(1): the issuer's key verifies the signature.
 			let algorithm_oid = cert.signature_algorithm.oid;
-			let public_key_der = issuer.tbs_certificate.subject_public_key_info.to_der()?;
+			let public_key = issuer.tbs_certificate.subject_public_key_info.owned_to_ref();
 			let message = cert.tbs_certificate.to_der()?;
 			let signature_bytes = cert.signature.raw_bytes();
 
 			self.policy
-				.verify_signature(&algorithm_oid, &public_key_der, &message, signature_bytes)
+				.verify_signature(&algorithm_oid, public_key, &message, signature_bytes)
 				// No ledger uses a certificate signature as its key, so its
 				// canonical form drops here.
 				.map(drop)
@@ -1650,6 +1652,7 @@ mod tests {
 	use crate::der::oid::AssociatedOid;
 	use crate::der::Decode;
 	use crate::oids::{CURVE_NIST_P256, SIGNER_ECDSA_WITH_SHA256};
+	use crate::spki::SubjectPublicKeyInfoRef;
 	use crate::testing::fixtures::{TestCertificate, TestCertificateChain, TestClock, TestIdentity, TestStore};
 	use crate::testing::{TestFrame, TestKey, TestResult};
 	use crate::x509::ext::pkix::name::GeneralName;
@@ -2037,12 +2040,12 @@ mod tests {
 		fn verify_signature(
 			&self,
 			algorithm_oid: &ObjectIdentifier,
-			public_key_der: &[u8],
+			public_key: SubjectPublicKeyInfoRef<'_>,
 			message: &[u8],
 			signature: &[u8],
 		) -> Result<VerifiedSignature, CertificateValidationError> {
 			self.checks.fetch_add(1, Ordering::SeqCst);
-			Secp256k1Policy::default().verify_signature(algorithm_oid, public_key_der, message, signature)
+			Secp256k1Policy::default().verify_signature(algorithm_oid, public_key, message, signature)
 		}
 
 		fn digest(

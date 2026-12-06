@@ -35,9 +35,8 @@ use elliptic_curve::point::DecompressPoint;
 use elliptic_curve::sec1::{FromEncodedPoint, ModulusSize, ToEncodedPoint};
 use elliptic_curve::{AffinePoint, CurveArithmetic, FieldBytesSize, PublicKey};
 
-use crate::der::asn1::{AnyRef, BitStringRef, ObjectIdentifier};
-use crate::der::oid::db::rfc5912::{ID_EC_DH, ID_EC_MQV, ID_EC_PUBLIC_KEY, RSA_ENCRYPTION};
-use crate::der::oid::db::rfc8410::{ID_ED_25519, ID_ED_448, ID_X_25519, ID_X_448};
+use crate::der::asn1::{BitStringRef, ObjectIdentifier};
+use crate::der::oid::db::rfc5912::{ID_EC_DH, ID_EC_MQV, ID_EC_PUBLIC_KEY};
 use crate::der::oid::AssociatedOid;
 use crate::der::referenced::OwnedToRef;
 use crate::der::{Decode, Encode, EncodeValue, FixedTag, Length, Tag, Writer};
@@ -319,45 +318,6 @@ impl EncodeValue for KeyValue<'_> {
 	}
 }
 
-/// The key algorithms of RFC 8410, whose parameters MUST be absent (§3).
-const ABSENT_PARAMETERS: [ObjectIdentifier; 4] = [ID_X_25519, ID_X_448, ID_ED_25519, ID_ED_448];
-
-/// The algorithm identifier of a public key, read for the parameters that the
-/// RFC of its algorithm fixes, so that each key of the algorithm has one
-/// SubjectPublicKeyInfo.
-pub(crate) trait FixedParameters {
-	/// Refuse parameters other than the one encoding that the RFC of the
-	/// algorithm fixes:
-	///
-	/// - X25519, X448, Ed25519, and Ed448 take absent parameters (RFC 8410 §3).
-	/// - `rsaEncryption` takes `NULL` parameters (RFC 3279 §2.3.1).
-	///
-	/// The parameters of another algorithm pass as they arrived.
-	///
-	/// # Errors
-	///
-	/// - [`crate::spki::Error::KeyMalformed`] -- the parameters differ from that encoding.
-	fn require_fixed_parameters(&self) -> Result<(), crate::spki::Error>;
-}
-
-impl FixedParameters for AlgorithmIdentifierRef<'_> {
-	fn require_fixed_parameters(&self) -> Result<(), crate::spki::Error> {
-		let fixed = if ABSENT_PARAMETERS.contains(&self.oid) {
-			None
-		} else if self.oid == RSA_ENCRYPTION {
-			Some(AnyRef::NULL)
-		} else {
-			return Ok(());
-		};
-
-		if self.parameters != fixed {
-			return Err(crate::spki::Error::KeyMalformed);
-		}
-
-		Ok(())
-	}
-}
-
 /// The identity of a public key: its algorithm, its key in one form, and the
 /// decoders it was read under.
 ///
@@ -481,6 +441,7 @@ impl EncodeValue for KeyIdentity<'_> {
 ///   - An `id-ecPublicKey` key with no named curve.
 ///   - A key on a binary-field curve of SEC 2 or ANSI X9.62.
 ///   - A key of another algorithm.
+/// - The parameters of the algorithm stay as they arrived.
 ///
 /// A session proves its peer by this value, so a gate compares it with the
 /// [`Self::of`] or [`KeyCurves::canonical`] of a key it lists.
@@ -704,8 +665,7 @@ impl PartialOrd for IndexedKey {
 /// peer it meant to name pass a deny list, so the whole list is refused.
 #[derive(Errorizable, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyListError {
-	/// The entry is no SubjectPublicKeyInfo DER, its parameters break the
-	/// encoding that the RFC of its algorithm fixes, or its canonical form
+	/// The entry is no SubjectPublicKeyInfo DER, or its canonical form
 	/// exceeds the DER length cap.
 	#[error("Key list entry {index} is no SubjectPublicKeyInfo")]
 	Unreadable {
@@ -762,8 +722,7 @@ impl KeyList {
 	/// # Errors
 	///
 	/// - [`KeyListError::Unreadable`] -- an entry is no SubjectPublicKeyInfo
-	///   DER, its parameters break the encoding that the RFC of its algorithm
-	///   fixes, or its canonical form exceeds the DER length cap.
+	///   DER, or its canonical form exceeds the DER length cap.
 	/// - [`KeyListError::NoPoint`] -- an entry names an elliptic-curve key that reads as no point.
 	/// - [`KeyListError::NoDecoder`] -- an entry names a point on a curve that `curves` holds no decoder for.
 	pub(crate) fn read<I, K>(curves: KeyCurves, keys: I) -> Result<Self, KeyListError>
@@ -786,8 +745,6 @@ impl KeyList {
 	fn entry(index: usize, der: &[u8], curves: KeyCurves) -> Result<IndexedKey, KeyListError> {
 		let unreadable = KeyListError::Unreadable { index };
 		let spki = SubjectPublicKeyInfoRef::from_der(der).map_err(|_| unreadable)?;
-		spki.algorithm.require_fixed_parameters().map_err(|_| unreadable)?;
-
 		let identity = KeyIdentity::read(spki, curves);
 		if identity.names_no_point() {
 			return Err(KeyListError::NoPoint { index });
@@ -820,6 +777,7 @@ impl KeyList {
 #[cfg(all(test, feature = "std", feature = "signature"))]
 mod tests {
 	use crate::der::asn1::{BitString, ObjectIdentifier};
+	use crate::der::oid::db::rfc8410::{ID_ED_25519, ID_X_25519};
 	use crate::oids::{CURVE_NIST_P256, CURVE_NIST_P384, CURVE_NIST_P521, CURVE_SECP256K1};
 	use crate::testing::fixtures::{TestCertificate, TestKey, TestP256Points};
 	use crate::testing::TestResult;
@@ -897,14 +855,6 @@ mod tests {
 		let algorithm = &mut certificate.tbs_certificate.subject_public_key_info.algorithm;
 		algorithm.oid = oid;
 		algorithm.parameters = None;
-		certificate
-	}
-
-	/// [`under`] `oid` with `NULL` parameters in place of absent ones.
-	fn with_null_parameters(oid: ObjectIdentifier) -> Certificate {
-		let mut certificate = under(oid);
-		let algorithm = &mut certificate.tbs_certificate.subject_public_key_info.algorithm;
-		algorithm.parameters = Some(AnyRef::NULL.into());
 		certificate
 	}
 
@@ -1300,38 +1250,6 @@ mod tests {
 				vec![TestCertificate::spki_der(&TestCertificate::insecure_fixed()), b"no key".to_vec()],
 				KeyListError::Unreadable { index: 1 },
 			),
-			/// An Ed25519 entry with `NULL` parameters is a second form of
-			/// its key (RFC 8410 §3), which no admitted session holds, so it
-			/// refuses the list with its index.
-			a_second_form_of_a_key_with_its_index => (
-				KeyCurves::HOUSE,
-				vec![TestCertificate::spki_der(&with_null_parameters(ID_ED_25519))],
-				KeyListError::Unreadable { index: 0 },
-			),
-		}
-	}
-
-	// An algorithm whose RFC fixes its parameters admits that one encoding
-	// alone, and another algorithm admits its parameters as they arrived.
-	crate::tb_cases! {
-		fn the_fixed_parameters((oid, parameters, admitted): (ObjectIdentifier, Option<AnyRef<'static>>, bool)) {
-			let algorithm = AlgorithmIdentifierRef { oid, parameters };
-			let checked = algorithm.require_fixed_parameters();
-			assert_eq!(checked.is_ok(), admitted);
-		}
-		cases {
-			/// Ed25519 takes absent parameters (RFC 8410 §3).
-			of_ed25519_admit_absent => (ID_ED_25519, None, true),
-			/// `NULL` is a second form of an Ed25519 key.
-			of_ed25519_refuse_null => (ID_ED_25519, Some(AnyRef::NULL), false),
-			/// A curve is a second form of an X448 key.
-			of_x448_refuse_a_curve => (ID_X_448, Some(AnyRef::from(&CURVE_SECP256K1)), false),
-			/// `rsaEncryption` takes `NULL` parameters (RFC 3279 §2.3.1).
-			of_rsa_admit_null => (RSA_ENCRYPTION, Some(AnyRef::NULL), true),
-			/// Absent parameters are a second form of an RSA key.
-			of_rsa_refuse_absent => (RSA_ENCRYPTION, None, false),
-			/// The named curve of an elliptic-curve key passes as it arrived.
-			of_an_elliptic_curve_key_pass => (ID_EC_PUBLIC_KEY, Some(AnyRef::from(&CURVE_SECP256K1)), true),
 		}
 	}
 }

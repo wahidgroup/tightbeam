@@ -523,12 +523,12 @@ Certificate policies (§6.1.3 to §6.1.5) and the fetch of a CRL or an OCSP resp
 
 A `SigningIdentity` holds its certificate, admitted for signing, beside an `Arc<dyn SigningKeyProvider>`. Each constructor checks the key against the certificate once:
 
-| Constructor                                             | Signs under                                                                | Takes                                                            |
-| ------------------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `SigningIdentity::new(certificate, key)`                | `DefaultCryptoProvider`                                                    | `impl Into<Arc<Certificate>>` and the key backend                |
-| `SigningIdentity::with_provider::<P>(certificate, key)` | `P: SigningProvider`, whose verifying key is `DecodePublicKey + PartialEq` | The same                                                         |
-| `SigningIdentity::from_spec(certificate, key)`          | `DefaultCryptoProvider`                                                    | A `CertificateSpec` and the key backend                          |
-| `CertifiedKey::new(&certificate, key)`                  | The key's own signature, in place                                          | A `Keypair` whose verifying key is `DecodePublicKey + PartialEq` |
+| Constructor                                             | Signs under                                                                                 | Takes                                                            |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `SigningIdentity::new(certificate, key)`                | `DefaultCryptoProvider`                                                                     | `impl Into<Arc<Certificate>>` and the key backend                |
+| `SigningIdentity::with_provider::<P>(certificate, key)` | `P: SigningProvider`, whose verifying key is `TryFrom<SubjectPublicKeyInfoRef> + PartialEq` | The same                                                         |
+| `SigningIdentity::from_spec(certificate, key)`          | `DefaultCryptoProvider`                                                                     | A `CertificateSpec` and the key backend                          |
+| `CertifiedKey::new(&certificate, key)`                  | The key's own signature, in place                                                           | A `Keypair` whose verifying key is `DecodePublicKey + PartialEq` |
 
 `with_provider` refuses with a `SignerError`:
 

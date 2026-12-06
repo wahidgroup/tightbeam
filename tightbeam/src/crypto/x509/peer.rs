@@ -45,7 +45,7 @@ use crate::x509::Certificate;
 #[cfg(feature = "signature")]
 use crate::crypto::profiles::SigningProvider;
 #[cfg(feature = "signature")]
-use crate::crypto::x509::key::{FixedParameters, Sec1Point};
+use crate::crypto::x509::key::Sec1Point;
 #[cfg(feature = "signature")]
 use crate::der::referenced::OwnedToRef;
 #[cfg(feature = "signature")]
@@ -116,13 +116,10 @@ where
 	type Key = P::VerifyingKey;
 	const USAGE: KeyUsages = KeyUsages::DigitalSignature;
 
-	/// The parse refuses the second forms that RFC 8410 §3 and RFC 3279
-	/// §2.3.1 name before `P` reads the key.
 	fn parse_key(certificate: &Certificate) -> Result<P::VerifyingKey, CertificateValidationError> {
 		certificate.require_use(Self::USAGE)?;
 		let spki = certificate.tbs_certificate.subject_public_key_info.owned_to_ref();
 		spki.require_point_form()?;
-		spki.algorithm.require_fixed_parameters()?;
 		Ok(P::VerifyingKey::try_from(spki)?)
 	}
 }
@@ -135,8 +132,6 @@ where
 ///   `keyEncipherment` for ML-KEM (RFC 9935 §5).
 /// - The parse refuses an `id-ecPublicKey` point in a form that RFC 5480 §2.2
 ///   refuses before the KEM reads the key, so the rule holds for every KEM.
-/// - The parse refuses the second forms that RFC 8410 §3 and RFC 3279 §2.3.1
-///   name before the KEM reads the key.
 #[cfg(all(feature = "hpke", feature = "signature"))]
 pub struct KeyAgreement<K>(PhantomData<fn() -> K>);
 
@@ -153,7 +148,6 @@ impl<K: RecipientKem> CertificateUse for KeyAgreement<K> {
 
 		let spki = certificate.tbs_certificate.subject_public_key_info.owned_to_ref();
 		spki.require_point_form()?;
-		spki.algorithm.require_fixed_parameters()?;
 		K::public_key(spki)
 	}
 }
@@ -660,6 +654,14 @@ mod tests {
 				SERVER,
 				|e| matches!(e, CertificateValidationError::SpkiError(_)),
 			),
+			/// `NULL` parameters are a second SubjectPublicKeyInfo of the
+			/// recipient key, so the house KEM refuses them.
+			a_key_with_null_parameters_for_key_agreement => (
+				parse::<HouseAgreement>,
+				with_algorithm(ID_EC_PUBLIC_KEY, Some(Any::from(Null))),
+				SERVER,
+				|e| matches!(e, CertificateValidationError::SpkiError(_)),
+			),
 		}
 	}
 
@@ -690,7 +692,6 @@ mod tests {
 	crate::tb_cases! {
 		fn the_fixed_key((other, same): (Certificate, bool)) {
 			let own = TestCertificate::insecure_fixed().tbs_certificate.subject_public_key_info;
-
 			let compared = own.same_key(&other.tbs_certificate.subject_public_key_info);
 			assert_eq!(compared, same);
 		}
