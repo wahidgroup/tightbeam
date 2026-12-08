@@ -9,6 +9,7 @@
 //!   records, and sends one chunk per poll.
 //! - The responder aborts the handler of a cancelled stream and drops the ledger of its reply.
 //! - The server answers a renewal, which resets its budget.
+//! - The server debits a request of its own, as `MuxHandle::emit_on_stream` does.
 //! - The server sends its GoAway, and its reader or its writer ends.
 //! - A reply that parks waits for its waker, so a lost wake shows as a stall.
 //!
@@ -20,6 +21,8 @@
 //! - Each accepted stream resolves, over the steps that complete work.
 //! - Each reply whose ledger ended under it finishes on its own wake, over its own polls alone.
 //! - No ledger outlives the reply that owes its records.
+//! - The owed chunks of the connection are the sum of the owed chunks of each ledger.
+//! - No debit of a request of the server spends the drain reserve.
 //!
 //! # Scope
 //!
@@ -61,7 +64,7 @@ const GRANT: u64 = RECORDS;
 
 /// The most states that the search reaches before it fails, which bounds a
 /// model that grows without end.
-const MAX_STATES: usize = 20_000;
+const MAX_STATES: usize = 50_000;
 
 /// One step that the reader, a handler, the responder, the writer, or the
 /// peer takes.
@@ -88,6 +91,9 @@ enum Step {
 	/// The server answers a renewal, which resets its budget at the
 	/// `RekeyAck`.
 	RenewalAnswer,
+	/// The server debits a request of its own without the reserve, as
+	/// `MuxHandle::emit_on_stream` does.
+	Request,
 	/// The server sends its GoAway.
 	GoAway,
 	/// The reader ends, which fails every ledger and leaves the writer queue
@@ -111,14 +117,20 @@ impl Step {
 				Step::Abort(stream),
 			]
 		});
-		let connection = [Step::RenewalAnswer, Step::GoAway, Step::ReaderEnds, Step::WriterEnds];
+		let connection = [
+			Step::RenewalAnswer,
+			Step::Request,
+			Step::GoAway,
+			Step::ReaderEnds,
+			Step::WriterEnds,
+		];
 
 		per_stream.chain(connection).collect()
 	}
 
 	/// Whether this step completes work that is already under way, as a
 	/// cooperative peer and a live connection take it. An open, a cancel, a
-	/// renewal, a GoAway, and the end of a driver complete none.
+	/// renewal, a request, a GoAway, and the end of a driver complete none.
 	fn completes_work(self) -> bool {
 		matches!(
 			self,
@@ -312,12 +324,19 @@ struct Connection {
 	streams: Vec<Stream>,
 	/// The credits of each reply, which take the budget to its reserve.
 	credits: u64,
+	/// The drain reserve of the budget.
+	reserve: u64,
 	reader_ended: bool,
 	writer_ended: bool,
 	/// A reply drained the budget into the GoAway of the server.
 	drained: bool,
 	/// A renewal answer reset the budget while a reply was under way.
 	renewed_mid_reply: bool,
+	/// The budget refused the debit of a request, whose credits the budget
+	/// above the reserve could not carry.
+	request_refused: bool,
+	/// The debit of a request left the budget below the reserve.
+	request_spent_reserve: bool,
 }
 
 impl Connection {
@@ -340,10 +359,13 @@ impl Connection {
 			wire,
 			streams,
 			credits,
+			reserve,
 			reader_ended: false,
 			writer_ended: false,
 			drained: false,
 			renewed_mid_reply: false,
+			request_refused: false,
+			request_spent_reserve: false,
 		}
 	}
 
@@ -365,6 +387,7 @@ impl Connection {
 			Step::Cancel(index) => self.cancel(index),
 			Step::Abort(index) => self.abort(index),
 			Step::RenewalAnswer => self.answer_renewal(),
+			Step::Request => self.request(),
 			Step::GoAway => self.send_goaway(GoAwayReason::Shutdown),
 			Step::ReaderEnds => self.end_reader(),
 			Step::WriterEnds => self.end_writer(),
@@ -545,6 +568,27 @@ impl Connection {
 		self.shared.reset_send_budget();
 	}
 
+	/// The server debits a request of its own without the reserve, as
+	/// `MuxHandle::emit_on_stream` does, while the connection admits streams.
+	/// The request costs as many credits as the reserve holds, so a debit that
+	/// spent the reserve would fit. The request opens no stream in the model.
+	fn request(&mut self) {
+		if !self.shared.admits_streams() {
+			return;
+		}
+
+		let parked = FlagWake::parked();
+		let reserve = self.reserve;
+		match self.shared.poll_admit_debit(reserve, false, &mut parked.cx()) {
+			Poll::Ready(Ok(_)) => {
+				let left = self.shared.send_budget().unwrap_or(u64::MAX);
+				self.request_spent_reserve |= left < reserve;
+			}
+			Poll::Ready(Err(_)) => self.request_refused = true,
+			Poll::Pending => unreachable!("the server opens no renewal, so its admission never parks"),
+		}
+	}
+
 	/// The reader ends, as its exit does: every ledger fails, and the writer
 	/// queue stays open.
 	fn end_reader(&mut self) {
@@ -613,6 +657,10 @@ struct Reached {
 	cut_while_parked: Vec<usize>,
 	registered_after_cancel: Vec<usize>,
 	leaked: Vec<usize>,
+	/// The owed chunks of the connection differ from the sum of its ledgers.
+	drifts: bool,
+	request_refused: bool,
+	request_spent_reserve: bool,
 }
 
 impl Reached {
@@ -632,6 +680,9 @@ impl Reached {
 			cut_while_parked: connection.picked(|stream| stream.cut_while_parked),
 			registered_after_cancel: connection.picked(Stream::registered_after_cancel),
 			leaked: connection.leaked(),
+			drifts: connection.shared.owed_count_drifts(),
+			request_refused: connection.request_refused,
+			request_spent_reserve: connection.request_spent_reserve,
 		}
 	}
 }
@@ -649,6 +700,9 @@ struct Facts {
 	drivers: (bool, bool),
 	drained: bool,
 	renewed_mid_reply: bool,
+	/// Whether the budget refused a request, and whether a request spent the
+	/// reserve.
+	requests: (bool, bool),
 	/// The facts of the shared state, as [`MuxShared::facts`] reads them.
 	shared: String,
 }
@@ -675,6 +729,7 @@ impl Model for Connection {
 			drivers: (self.reader_ended, self.writer_ended),
 			drained: self.drained,
 			renewed_mid_reply: self.renewed_mid_reply,
+			requests: (self.request_refused, self.request_spent_reserve),
 			shared: self.shared.facts(ids),
 		}
 	}
@@ -689,11 +744,15 @@ fn graph() -> Graph<Connection> {
 	Graph::search(Connection::new, MAX_STATES)
 }
 
-/// The search reaches an open refused past the GoAway, a reply parked for
-/// credit, a reply that drains the budget, one that the budget refuses, a
-/// renewal answer with a reply under way, a reply that registers its ledger
-/// after the cancel of its stream, and, for each stream, a ledger that ends
-/// under a parked reply, so no property holds for want of its hazard.
+/// The search reaches each hazard, so no property holds for want of it:
+///
+/// - an open refused past the GoAway
+/// - a reply parked for credit
+/// - a reply that drains the budget, and one that the budget refuses
+/// - a renewal answer with a reply under way
+/// - a reply that registers its ledger after the cancel of its stream
+/// - a request that the budget above the reserve cannot carry
+/// - for each stream, a ledger that ends under a parked reply
 #[test]
 fn the_server_model_reaches_each_hazard() {
 	let graph = graph();
@@ -709,9 +768,19 @@ fn the_server_model_reaches_each_hazard() {
 	let renewed = states.iter().any(|state| state.renewed_mid_reply);
 	let after_cancel = each_stream(|state| &state.registered_after_cancel);
 	let cut_while_parked = each_stream(|state| &state.cut_while_parked);
+	let request_refused = states.iter().any(|state| state.request_refused);
 
-	let reached = (refused, parked, drained, trailer, renewed, after_cancel, cut_while_parked);
-	assert_eq!(reached, (true, true, true, true, true, true, true));
+	let reached = (
+		refused,
+		parked,
+		drained,
+		trailer,
+		renewed,
+		after_cancel,
+		cut_while_parked,
+		request_refused,
+	);
+	assert_eq!(reached, (true, true, true, true, true, true, true, true));
 }
 
 /// No stream that the peer opens after the GoAway of the server is accepted.
@@ -757,4 +826,22 @@ fn the_server_model_drops_each_ledger_with_its_reply() {
 	let graph = graph();
 	let leaked = graph.states().iter().any(|state| !state.leaked.is_empty());
 	assert!(!leaked);
+}
+
+/// The owed chunks of the connection are the sum of the owed chunks of each
+/// ledger, in every state.
+#[test]
+fn the_server_model_keeps_the_owed_count_of_its_ledgers() {
+	let graph = graph();
+	let drifted = graph.states().iter().any(|state| state.drifts);
+	assert!(!drifted);
+}
+
+/// No debit of a request of the server leaves the budget below the drain
+/// reserve.
+#[test]
+fn the_server_model_keeps_the_reserve_from_each_request() {
+	let graph = graph();
+	let spent = graph.states().iter().any(|state| state.request_spent_reserve);
+	assert!(!spent);
 }
