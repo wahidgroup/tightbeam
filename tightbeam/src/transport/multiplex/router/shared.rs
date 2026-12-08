@@ -277,6 +277,18 @@ impl RekeyPhase {
 			_ => None,
 		}
 	}
+
+	/// The leg that the peer still sends when the renewal is abandoned in
+	/// this phase: the `RekeyResponse` of a request, or the `RekeyDone` of a
+	/// written `RekeyAck`. A held `RekeyAck` never reaches the peer, so the
+	/// peer sends nothing more.
+	fn owed_leg(self) -> Option<RekeyEvent> {
+		match self {
+			Self::AwaitingResponse => Some(RekeyEvent::Response),
+			Self::AwaitingDone => Some(RekeyEvent::Done),
+			Self::Idle | Self::FlushingAck => None,
+		}
+	}
 }
 
 /// The disposition of a stream that the peer initiates.
@@ -459,6 +471,11 @@ struct MuxState {
 	/// `RekeyAck` or the end of the renewal lifts it, and data chunks park
 	/// until the response arrives.
 	rekey_hard_floor: bool,
+	/// The leg that the peer still sends for a renewal that this endpoint
+	/// abandoned, which crosses the abandonment on the wire. Each abandonment
+	/// begins the shutdown, so no later renewal opens beside it.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	abandoned_leg: Option<RekeyEvent>,
 	/// Whether this endpoint opens renewals: rekey materials are attached in
 	/// a role that opens them. [`MuxShared::mark_rekey_attached`] derives it
 	/// from the role, so the readers read one value.
@@ -589,6 +606,24 @@ impl MuxState {
 	fn admits_renewal(&self) -> bool {
 		self.rekey.after(RekeyEvent::Request).is_some() && self.pending.refusal().is_none()
 	}
+
+	/// Keeps the leg that the peer still sends for the renewal that this
+	/// endpoint abandons in its current phase. An abandonment from `Idle`
+	/// keeps the leg of the renewal that an earlier abandonment ended.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	fn keep_owed_leg(&mut self) {
+		if let Some(leg) = self.rekey.owed_leg() {
+			self.abandoned_leg = Some(leg);
+		}
+	}
+
+	/// Takes the leg that the peer still sends for an abandoned renewal when
+	/// it is `leg`, and returns whether it took it.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	fn take_owed(&mut self, leg: RekeyEvent) -> bool {
+		let owed = self.abandoned_leg.take_if(|owed| *owed == leg);
+		owed.is_some()
+	}
 }
 
 /// The connection-wide mux state that the drivers and the stream handles
@@ -687,6 +722,8 @@ impl MuxShared {
 				open_wakers: Vec::new(),
 				rekey: RekeyPhase::Idle,
 				rekey_hard_floor: false,
+				#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+				abandoned_leg: None,
 				opens_renewals: false,
 				#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 				request_spend_met: false,
@@ -1317,8 +1354,17 @@ impl MuxShared {
 		true
 	}
 
-	/// Records that the writer wrote the `RekeyAck` (client). The send cipher
-	/// is active after the Ack, which lifts the hard-floor park.
+	/// Whether a `RekeyResponse` that [`Self::admit_rekey_response`] refused is
+	/// the late response of a renewal that this endpoint abandoned, which the
+	/// reader passes over once.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	pub(crate) fn pass_abandoned_response(&self) -> bool {
+		self.lock().take_owed(RekeyEvent::Response)
+	}
+
+	/// Records that the writer writes the `RekeyAck` (client), ahead of the
+	/// write. The send cipher is active after the Ack, which lifts the
+	/// hard-floor park.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn mark_ack_written(&self) {
 		let mut state = self.lock();
@@ -1337,14 +1383,24 @@ impl MuxShared {
 	///   happen under the lock, before any parked admission wakes, so an
 	///   admission that debits the new epoch also reads its receipt.
 	/// - A `RekeyDone` that arrives before the writer wrote the `RekeyAck` leaves the phase as it is.
+	/// - The `RekeyDone` of a renewal that this endpoint abandoned after its
+	///   `RekeyAck` closes it too, because the peer switched its send cipher
+	///   at it.
+	/// - A draining connection keeps its send budget. Its debits skip the
+	///   park of the renewal, so a debit after the `RekeyAck` spends the old
+	///   budget while the peer counts it in the new epoch, and the budget that
+	///   it keeps stays at or below the peer's count.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub fn complete_renewal(&self, receipt: StoredReceipt) -> bool {
 		let mut state = self.lock();
-		if !Self::advance_rekey(&mut state, RekeyEvent::Done) {
+		let owed = state.take_owed(RekeyEvent::Done);
+		if !owed && !Self::advance_rekey(&mut state, RekeyEvent::Done) {
 			return false;
 		}
 
-		state.send_budget = self.initial_send_budget;
+		if !state.pending.is_draining() {
+			state.send_budget = self.initial_send_budget;
+		}
 
 		// The receipt slot is always the inner lock, so the rotation here
 		// keeps the lock order.
@@ -1361,9 +1417,12 @@ impl MuxShared {
 		Self::abandon_renewal(&mut state);
 	}
 
-	/// Returns the renewal to `Idle` from any phase. Apart from a completed
-	/// renewal, this is the only write of `Idle`.
+	/// Returns the renewal to `Idle` from any phase, and keeps the leg that the
+	/// peer still sends for it. Apart from a completed renewal, this is the
+	/// only write of `Idle`.
 	fn abandon_renewal(state: &mut MuxState) {
+		#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+		state.keep_owed_leg();
 		state.rekey = RekeyPhase::Idle;
 		Self::release_renewal(state);
 	}
@@ -1887,6 +1946,20 @@ impl MuxShared {
 		Expiry::Expired { last_peer }
 	}
 
+	/// Ends any renewal in flight on a refusal, and begins the shutdown. The
+	/// shutdown and the abandonment share one lock, so no renewal opens
+	/// between them.
+	///
+	/// It returns the `last_stream_id` to advertise, or `None` when shutdown
+	/// already began.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	pub(crate) fn refuse_renewal(&self) -> Option<u32> {
+		let mut state = self.lock();
+		let last_peer = Self::halt(&mut state);
+		Self::abandon_renewal(&mut state);
+		last_peer
+	}
+
 	/// Validates and records the ID of a stream that the peer initiates, per
 	/// [RFC 9113 § 5.1.1][rfc9113-5.1.1].
 	///
@@ -2085,20 +2158,28 @@ impl MuxShared {
 			open_wakers: _,
 			rekey,
 			rekey_hard_floor,
+			abandoned_leg,
 			opens_renewals,
 			request_spend_met,
 			rekey_wakers,
 		} = &*state;
-
 		let ledgers: Vec<Option<(u64, u64, u64, usize)>> = stream_ids
 			.into_iter()
 			.map(|stream_id| send_streams.get(&stream_id))
 			.map(|ledger| ledger.map(|ledger| (ledger.unsent, ledger.sent, ledger.limit, ledger.wakers.len())))
 			.collect();
+
 		let admission = (pending.refusal(), pending.open_load(), next_stream_id, last_peer_stream_id);
 		let budget = (send_budget, unsent_chunks);
 		let goaway = (goaway_sent, goaway_received, goaway_reason);
-		let renewal = (rekey, rekey_hard_floor, opens_renewals, request_spend_met, rekey_wakers.len());
+		let renewal = (
+			rekey,
+			rekey_hard_floor,
+			abandoned_leg,
+			opens_renewals,
+			request_spend_met,
+			rekey_wakers.len(),
+		);
 		format!("{admission:?} {budget:?} {goaway:?} {renewal:?} {ledgers:?}")
 	}
 
@@ -2108,9 +2189,29 @@ impl MuxShared {
 		state.send_streams.get(&stream_id).map_or(0, |ledger| ledger.unsent)
 	}
 
+	/// Whether the owed chunks of the connection differ from the sum of the
+	/// owed chunks of each ledger.
+	pub fn owed_count_drifts(&self) -> bool {
+		let state = self.lock();
+		let ledgers: u64 = state.send_streams.values().map(|ledger| ledger.unsent).sum();
+		ledgers != state.unsent_chunks
+	}
+
 	/// Whether the rekey hard floor holds.
 	pub fn hard_floor(&self) -> bool {
 		self.lock().rekey_hard_floor
+	}
+
+	/// The cap slots that the pending table holds: one for each open stream
+	/// and one for each reserved stream.
+	pub fn open_load(&self) -> usize {
+		self.lock().pending.open_load()
+	}
+
+	/// Whether the pending table admits new streams, which a GoAway in either
+	/// direction or the end of a driver ends.
+	pub fn admits_streams(&self) -> bool {
+		self.lock().pending.refusal().is_none()
 	}
 
 	/// Whether a producer of `stream_id` waits for a credit grant: it parked
@@ -3338,6 +3439,128 @@ mod tests {
 		assert!(matches!(enqueued, Poll::Ready(Ok(()))));
 	}
 
+	/// Whether a client whose renewal deadline passed before the response,
+	/// and that drains after the expiry when `drains`, admits the late
+	/// response, and whether it passes over it twice.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	fn passes_after_an_expiry(drains: bool) -> (bool, [bool; 2]) {
+		let shared = MuxShared::fixture(MuxRole::Client, &MuxSettings::budgeted(10));
+		begin_client_renewal(&shared);
+
+		let expired = shared.expire_renewal();
+		assert!(matches!(expired, Expiry::Expired { .. }));
+
+		if drains {
+			shared.finish_renewal();
+		}
+
+		let admitted = shared.admit_rekey_response();
+		let passes = [shared.pass_abandoned_response(), shared.pass_abandoned_response()];
+		(admitted, passes)
+	}
+
+	// The response of a renewal whose deadline passed crosses the expiry on
+	// the wire, and the drain after the expiry abandons the renewal again.
+	// The client passes over that one response and refuses a second. Each
+	// case is whether the client drains after the expiry.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	crate::tb_cases! {
+		fn an_expired_renewal_passes_over_its_one_late_response(drains: bool) {
+			assert_eq!(passes_after_an_expiry(drains), (false, [true, false]));
+		}
+		cases {
+			expired => false,
+			drained_after => true,
+		}
+	}
+
+	/// A client whose renewal took its response, with its `RekeyAck` written
+	/// when `written`, and the receipt of the `RekeyDone` that the server
+	/// sends for the ack.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	async fn client_past_the_response(written: bool) -> (Arc<MuxShared>, StoredReceipt) {
+		use crate::transport::rekey::ClientRekey;
+
+		let (mut client, mut server) = ClientRekey::fixture_pair();
+		let (install, _) = client.exchange_with(&mut server).await;
+		let shared = MuxShared::fixture(MuxRole::Client, &MuxSettings::budgeted(10));
+		begin_client_renewal(&shared);
+
+		let admitted = shared.admit_rekey_response();
+		assert!(admitted);
+
+		if written {
+			shared.mark_ack_written();
+		}
+
+		(shared, install.receipt)
+	}
+
+	// A late `RekeyDone` closes an expired renewal once, and only after a
+	// written ack. Each case is (whether the ack was written, whether the done
+	// closes the renewal).
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	crate::tb_cases! {
+		async fn a_late_done_closes_an_expired_renewal_once_after_its_ack((written, closes): (bool, bool)) {
+			let (shared, receipt) = client_past_the_response(written).await;
+			let expired = shared.expire_renewal();
+			assert!(matches!(expired, Expiry::Expired { .. }));
+
+			let closed = shared.complete_renewal(receipt.clone());
+			let closed_again = shared.complete_renewal(receipt);
+			assert_eq!((closed, closed_again), (closes, false));
+		}
+		cases {
+			ack_written => (true, true),
+			ack_held => (false, false),
+		}
+	}
+
+	// A `RekeyDone` resets the send budget of a client that admits work. A
+	// client whose deadline passed drains, so it keeps the budget that its
+	// debits after the `RekeyAck` spent, as the peer counts them in the new
+	// epoch. Each case is (whether the deadline passed before the done, the
+	// budget after the done).
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	crate::tb_cases! {
+		async fn a_done_resets_the_send_budget_unless_the_client_drains((expires, budget): (bool, Option<u64>)) {
+			let (shared, receipt) = client_past_the_response(true).await;
+			if expires {
+				let expired = shared.expire_renewal();
+				assert!(matches!(expired, Expiry::Expired { .. }));
+			}
+
+			let debited = shared.debit_send_budget(4, true);
+			assert!(debited.is_ok());
+
+			let closed = shared.complete_renewal(receipt);
+			assert_eq!((closed, shared.send_budget()), (true, budget));
+		}
+		cases {
+			admits_work => (false, Some(10)),
+			drains => (true, Some(6)),
+		}
+	}
+
+	/// A refused renewal begins the shutdown under the lock of its
+	/// abandonment, so no renewal opens after it.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	#[test]
+	fn a_refused_renewal_opens_no_renewal_after_it() {
+		let shared = MuxShared::fixture(MuxRole::Client, &MuxSettings::budgeted(10));
+		begin_client_renewal(&shared);
+
+		let admitted = shared.admit_rekey_response();
+		assert!(admitted);
+
+		let last_peer = shared.refuse_renewal();
+		let reopened = shared.enter_renewal(|| Some(()));
+		assert_eq!(
+			(last_peer.is_some(), shared.rekey_phase(), reopened),
+			(true, RekeyPhase::Idle, None)
+		);
+	}
+
 	/// Fills the queue of `outbound` through a clone of it, until the queue
 	/// refuses a command.
 	fn saturate(outbound: &mpsc::Sender<Outbound>) {
@@ -3425,6 +3648,7 @@ mod tests {
 		shared.fail_all_pending();
 
 		assert!(flag.woken());
+
 		let ended = shared.poll_stream_opened(&mut noop_cx());
 		assert!(matches!(ended, Poll::Ready(Err(TransportError::ConnectionClosed))));
 	}
@@ -3444,7 +3668,6 @@ mod loom_models {
 	/// Assigns `stream_id` to `slot` on a new thread.
 	fn spawn_assign(slot: &Arc<OpenSlot>, stream_id: u32) -> JoinHandle<()> {
 		let slot = Arc::clone(slot);
-
 		thread::spawn(move || slot.assign(stream_id))
 	}
 

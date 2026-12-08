@@ -299,7 +299,9 @@ where
 	/// Writes the held `RekeyAck` once owed chunks have quiesced, and switches
 	/// the send direction to the fresh epoch cipher.
 	///
-	/// The record counter resets together with the fresh key.
+	/// - The shared state records the ack before the write, so the
+	///   `RekeyDone` that answers it finds the ack recorded.
+	/// - The record counter resets together with the fresh key.
 	///
 	/// # Sources
 	///
@@ -311,11 +313,11 @@ where
 			return Ok(());
 		};
 
+		self.shared.mark_ack_written();
 		self.writer.write_envelope(envelope).await?;
 		self.writer.install_send_cipher(*cipher)?;
 		self.epoch = EpochSpend::begin(self.writer.remaining_records());
 		self.note_epoch_spend();
-		self.shared.mark_ack_written();
 
 		Ok(())
 	}

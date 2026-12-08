@@ -485,6 +485,13 @@ impl MuxHandle {
 		self.link.shared().session_receipt()
 	}
 
+	/// The state that this handle shares with the drivers of its connection,
+	/// which the rekey model reads.
+	#[cfg(all(test, feature = "testing-fdr", mux_rekey))]
+	pub(crate) fn shared(&self) -> &Arc<MuxShared> {
+		self.link.shared()
+	}
+
 	/// Resolve once a locally-initiated stream would be admitted, on the
 	/// conditions [`MuxHandle::has_stream_headroom`] names.
 	///

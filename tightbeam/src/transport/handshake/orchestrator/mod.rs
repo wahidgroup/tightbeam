@@ -1221,5 +1221,8 @@ impl<F: ServerFlow<P>, P: HandshakeProvider> ServerHandshakeProtocol for Handsha
 	}
 }
 
+#[cfg(all(test, feature = "testing-fdr"))]
+mod model;
+
 #[cfg(test)]
 mod tests;
