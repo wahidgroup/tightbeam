@@ -876,8 +876,15 @@ mod proofs {
 		let next_cap: u8 = kani::any();
 
 		let budget = HopBudget::from_wire(WireHopBudget::new(wire), cap);
+
+		kani::cover!(budget.wire() < wire, "a cap below the wire budget clamps it");
+		kani::cover!(!budget.allows_forward(), "a spent budget allows no forward");
+
 		assert!(budget.wire() <= cap && budget.wire() <= wire);
 		if budget.allows_forward() {
+			kani::cover!(true, "a budget that allows a forward reaches the next gateway");
+			kani::cover!(!budget.is_relayed(), "an origin request reaches the next gateway");
+
 			let forwarded = WireHopBudget::new(budget.spend().wire());
 			let next = HopBudget::from_wire(forwarded, next_cap);
 			assert!(next.wire() < budget.wire());
@@ -890,6 +897,14 @@ mod proofs {
 	#[kani::proof]
 	fn a_relay_trail_affords_the_forward_at_the_relay() {
 		let budget = HopBudget::from_wire(WireHopBudget::new(kani::any()), kani::any());
+
+		kani::cover!(budget.affords(RouteKind::PeerRelay), "a budget affords a relay trail");
+		kani::cover!(!budget.affords(RouteKind::PeerRelay), "a budget falls short of a relay trail");
+		kani::cover!(
+			budget.affords(RouteKind::PeerRelay) && budget.wire() == 2,
+			"a budget of 2 affords a relay trail"
+		);
+
 		assert!(!budget.affords(RouteKind::PeerRelay) || budget.spend().affords(RouteKind::Peer));
 	}
 }

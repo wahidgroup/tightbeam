@@ -428,8 +428,15 @@ mod proofs {
 			Ratio { numerator, denominator },
 			Ratio { numerator: numerator + 1, denominator },
 		);
-		assert!(!above.at_most(limit));
-		assert!(limit.at_most(above));
+
+		let above_matches = above.at_most(limit);
+		let limit_matches = limit.at_most(above);
+
+		kani::cover!(!above_matches, "the higher ratio is above the lower");
+		kani::cover!(limit_matches, "the lower ratio is at or below the higher");
+
+		assert!(!above_matches);
+		assert!(limit_matches);
 	}
 
 	/// The two comparisons agree: two ratios are equal exactly when each is
@@ -438,6 +445,11 @@ mod proofs {
 	fn two_ratios_are_equal_when_each_is_at_or_below_the_other() {
 		let a = Ratio { numerator: kani::any(), denominator: kani::any() };
 		let b = Ratio { numerator: kani::any(), denominator: kani::any() };
-		assert_eq!(a.equals(b), a.at_most(b) && b.at_most(a));
+		let equal = a.equals(b);
+
+		kani::cover!(equal, "two ratios are equal");
+		kani::cover!(!equal, "two ratios differ");
+
+		assert_eq!(equal, a.at_most(b) && b.at_most(a));
 	}
 }

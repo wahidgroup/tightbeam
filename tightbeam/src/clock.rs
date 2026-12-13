@@ -985,6 +985,17 @@ mod proofs {
 		let now = UnixMillis::new(kani::any());
 		let earlier = UnixMillis::new(kani::any());
 		let span = now.saturating_since(earlier);
+
+		kani::cover!(span > Duration::ZERO, "a later clock reads a span");
+		kani::cover!(
+			span == Duration::ZERO && now == earlier,
+			"a clock at the instant reads a zero span"
+		);
+		kani::cover!(
+			span == Duration::ZERO && now < earlier,
+			"a clock that stepped back reads a zero span"
+		);
+
 		assert!((span == Duration::ZERO) == (now <= earlier));
 	}
 
@@ -997,9 +1008,20 @@ mod proofs {
 		let nanos = kani::any_where(|nanos: &u32| *nanos < 1_000_000_000);
 		let span = Duration::new(kani::any(), nanos);
 
+		kani::cover!(nanos == 0, "the smallest nanosecond part");
+		kani::cover!(nanos == 999_999_999, "the largest nanosecond part");
+
 		let advanced = instant.saturating_add(span);
 		let sum = u128::from(instant.get()) + span.as_millis();
 		let expected = u64::try_from(sum).unwrap_or(u64::MAX);
+
+		kani::cover!(sum <= u128::from(u64::MAX), "an advance inside the range lands at the sum");
+		kani::cover!(sum > u128::from(u64::MAX), "an advance past the last instant saturates");
+		kani::cover!(
+			span.as_millis() > u128::from(u64::MAX),
+			"a span past the last millisecond saturates"
+		);
+
 		assert!(advanced.get() == expected);
 	}
 }

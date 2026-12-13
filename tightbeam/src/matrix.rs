@@ -668,7 +668,21 @@ mod proofs {
 		let n: u8 = kani::any();
 		let len: usize = kani::any_where(|len: &usize| *len <= CELLS);
 
+		kani::cover!(len == CELLS, "the most octets of a proof matrix");
+		kani::cover!(len == 0, "no octets");
+
 		let built = MatrixDyn::from_row_major(n, vec![0u8; len]);
+
+		kani::cover!(built.is_some(), "a square matrix is built");
+		kani::cover!(
+			built.is_none() && n == 0 && len == 0,
+			"a zero dimension over no octets is refused"
+		);
+		kani::cover!(
+			built.is_none() && n != 0,
+			"octets apart from the square of the dimension are refused"
+		);
+
 		let square = usize::from(n) * usize::from(n) == len;
 		assert!(built.is_some() == (n != 0 && square));
 
@@ -688,6 +702,9 @@ mod proofs {
 			return;
 		};
 
+		kani::cover!(n == 3, "the largest proof matrix");
+		kani::cover!(n == 1, "the smallest matrix");
+
 		let (r, c): (u8, u8) = kani::any();
 		let inside = r < n && c < n;
 		let at = usize::from(r) * width + usize::from(c);
@@ -696,11 +713,19 @@ mod proofs {
 		} else {
 			0
 		};
+
+		kani::cover!(inside && r == n - 1 && c == n - 1, "the last cell is read");
+		kani::cover!(!inside, "a cell outside the matrix reads zero");
+
 		assert!(matrix.get(r, c) == expected);
 
 		let row = matrix.row(r);
 		let start = usize::from(r) * width;
 		let expected_row = (r < n).then(|| &cells[start..start + width]);
+
+		kani::cover!(row.is_some(), "a row inside the matrix is read");
+		kani::cover!(row.is_none(), "a row outside the matrix is absent");
+
 		assert!(row == expected_row);
 
 		let (written_r, written_c, value): (u8, u8, u8) = kani::any();
@@ -712,6 +737,15 @@ mod proofs {
 		} else {
 			expected
 		};
+
+		kani::cover!(
+			inside && same_cell && value != expected,
+			"a write changes the cell that it reads"
+		);
+		kani::cover!(
+			inside && !same_cell && written_r < n && written_c < n && value != expected,
+			"a write to another cell leaves the read cell"
+		);
 
 		assert!(matrix.get(r, c) == after);
 
@@ -727,8 +761,20 @@ mod proofs {
 		let len: usize = kani::any_where(|len: &usize| *len <= CELLS);
 		let matrix = MatrixDyn { n, data: vec![0u8; len] };
 
+		kani::cover!(len == CELLS, "the most octets of a proof matrix");
+		kani::cover!(len == 0, "no octets");
+
 		let (r, c): (u8, u8) = kani::any();
-		assert!(matrix.idx(r, c).is_none_or(|index| index < len));
+		let found = matrix.idx(r, c);
+
+		kani::cover!(found.is_some_and(|index| index + 1 == len), "the last octet is indexed");
+		kani::cover!(
+			found.is_none() && r < n && c < n,
+			"a cell past the octets of a broken matrix is refused"
+		);
+		kani::cover!(found.is_none() && (r >= n || c >= n), "a cell outside the dimension is refused");
+
+		assert!(found.is_none_or(|index| index < len));
 
 		core::mem::forget(matrix);
 	}

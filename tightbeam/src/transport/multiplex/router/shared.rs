@@ -3721,7 +3721,15 @@ mod proofs {
 			};
 
 			let rule = PeerOpenRule { peer, last, goaway_sent };
-			match rule.admit(stream_id) {
+			let admitted = rule.admit(stream_id);
+
+			kani::cover!(matches!(admitted, Ok(PeerStream::Accept)), "an admitted ID is accepted");
+			kani::cover!(matches!(admitted, Ok(PeerStream::RejectDraining)), "a draining ID is rejected");
+			kani::cover!(admitted.is_ok() && last > 0, "a second ID above the first is admitted");
+			kani::cover!(admitted.is_err() && !parity, "an ID of the wrong parity is refused");
+			kani::cover!(admitted.is_err() && parity, "an old or reused ID is refused");
+
+			match admitted {
 				Ok(disposition) => {
 					assert!(parity && stream_id > last);
 

@@ -690,8 +690,22 @@ mod proofs {
 
 			let undelivered: bool = kani::any();
 			selection = current.after(undelivered);
+
+			kani::cover!(
+				selection == Some(Selection::Retry),
+				"an undelivered first answer selects the retry"
+			);
+			kani::cover!(selection.is_none() && !undelivered, "a delivered answer settles the forward");
+			kani::cover!(
+				selection.is_none() && undelivered,
+				"an undelivered answer to the retry settles the forward"
+			);
+
 			assert!(selection.is_none() || undelivered);
 		}
+
+		kani::cover!(attempts == 1, "a forward settles after one attempt");
+		kani::cover!(attempts == 2, "a forward settles after the retry");
 
 		assert!(attempts <= 2);
 	}

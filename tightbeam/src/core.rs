@@ -1030,11 +1030,17 @@ mod proofs {
 			|requirement| index(requirement).is_some_and(|at| set[at]),
 			|requirement| index(requirement).is_some_and(|at| met[at]),
 		);
+
 		let open = |at: usize| set[at] && !met[at];
+
+		kani::cover!(unmet.is_none() && set.contains(&true), "every given requirement is met");
+		kani::cover!(unmet.is_some(), "a given requirement is unmet");
 
 		match unmet.and_then(index) {
 			None => assert!(!(0..Requirement::ALL.len()).any(open)),
 			Some(at) => {
+				kani::cover!(at == Requirement::ALL.len() - 1, "the last requirement is named");
+
 				assert!(open(at));
 				assert!(!(0..at).any(open));
 			}

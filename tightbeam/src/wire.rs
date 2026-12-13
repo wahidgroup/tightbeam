@@ -470,10 +470,20 @@ mod proofs {
 			return;
 		};
 
+		kani::cover!(number == 30, "the highest field number of one octet");
+		kani::cover!(number == 0, "the lowest field number");
+
 		let verdict = refuse_lower_context(&mut reader, TagNumber::new(number), constructed);
 
 		let context = present && octet & 0xC0 == 0x80;
 		let field = octet & 0x1F;
+
+		kani::cover!(verdict.is_ok(), "the guard admits");
+		kani::cover!(verdict.is_err(), "the guard refuses");
+		kani::cover!(context && field < number, "a lower context field is ahead");
+		kani::cover!(context && number <= field && field <= 30, "the field or a later one is ahead");
+		kani::cover!(!present, "the input is at its end");
+
 		if context && field < number {
 			assert!(verdict.is_err());
 		}
@@ -523,6 +533,10 @@ mod proofs {
 		let default = Octet(kani::any());
 
 		let written = default_field(&value, default);
+
+		kani::cover!(written.is_none(), "a value equal to the default is omitted");
+		kani::cover!(written.is_some(), "a value apart from the default is written");
+
 		assert!(decode_field(written, default) == Ok(value));
 		assert!(decode_field(Some(default), default).is_err());
 	}

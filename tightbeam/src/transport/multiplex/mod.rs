@@ -836,11 +836,20 @@ mod proofs {
 			MuxRole::Server
 		};
 		let stream_id: u32 = kani::any();
+
+		kani::cover!(role.initiates(stream_id), "the role initiates the ID");
+		kani::cover!(stream_id != 0 && !role.initiates(stream_id), "the peer initiates the ID");
+		kani::cover!(stream_id == 0, "the reserved ID 0");
+
 		assert!(role.initiates(stream_id) != role.peer().initiates(stream_id) || stream_id == 0);
 		assert!(!role.initiates(0));
 		assert!(role.initiates(role.first_local_stream_id()));
 		if role.initiates(stream_id) {
 			let next = stream_id.checked_add(2);
+
+			kani::cover!(next.is_some(), "the ID two above is in range");
+			kani::cover!(next.is_none(), "the ID two above passes the largest ID");
+
 			assert!(next.is_none_or(|next| role.initiates(next)));
 		}
 	}

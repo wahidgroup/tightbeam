@@ -257,6 +257,15 @@ mod proofs {
 		let full: usize = kani::any_where(|full: &usize| *full <= FULL_CHUNKS);
 		let rest: usize = kani::any_where(|rest: &usize| *rest < chunk.get());
 
+		kani::cover!(chunk.get() == BYTES, "the widest chunk");
+		kani::cover!(chunk.get() == 1, "a chunk of one byte");
+		kani::cover!(unit.get() == BYTES as u32, "the widest credit unit");
+		kani::cover!(unit.get() == 1, "a credit unit of one byte");
+		kani::cover!(full == FULL_CHUNKS, "the most full chunks");
+		kani::cover!(full == 0, "a payload with no full chunk");
+		kani::cover!(rest + 1 == chunk.get(), "the longest remainder");
+		kani::cover!(rest == 0, "a payload with no remainder");
+
 		let payload = full * chunk.get() + rest;
 		let full_debit = len_as_u64(full) * chunk.credits(chunk.get(), unit);
 		assert!(chunk.credits(payload, unit) == full_debit + chunk.credits(rest, unit));
@@ -272,9 +281,16 @@ mod proofs {
 		let limit: u64 = kani::any();
 
 		let grant = grantor.replenish(StreamId::new(1), received, limit);
+
+		kani::cover!(grant.is_some(), "a sender at its low-water mark draws a grant");
+		kani::cover!(grant.is_none(), "the grantor grants nothing");
+
 		assert!(grant.is_none_or(|grant| grant > limit && grant - received <= grantor.window));
 
 		let stalled = received >= limit && received.checked_add(grantor.window).is_some();
+
+		kani::cover!(stalled, "a sender stalls at its limit");
+
 		assert!(!stalled || grant.is_some());
 	}
 }
