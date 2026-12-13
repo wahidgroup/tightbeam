@@ -108,6 +108,11 @@ impl<M: Model> Graph<M> {
 		&self.states
 	}
 
+	/// The states in which `holds` is true, in the order of [`Graph::states`].
+	pub fn states_where(&self, holds: impl Fn(&M::Reached) -> bool) -> Vec<&M::Reached> {
+		self.states.iter().filter(|state| holds(state)).collect()
+	}
+
 	/// Every edge of the graph, as the index in [`Graph::states`] of the
 	/// state it leaves, its step, and the index of the state it reaches. A
 	/// step that leaves the facts as they were is no edge.

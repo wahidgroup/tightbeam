@@ -7,7 +7,7 @@
 //!
 //! [`TableState`] keeps its tables private and holds the bounds it was built
 //! with. [`TableState::admit`] is therefore the only insert into either
-//! learned table, and no code outside this file can skip a bound (CWE-770).
+//! learned table, and no code outside this module can skip a bound (CWE-770).
 
 use core::cmp::Reverse;
 use core::num::NonZeroUsize;
@@ -79,13 +79,34 @@ impl PeerEntry {
 ///
 /// [`GuardedTable::new`] gives a table its bounds, and the table keeps them,
 /// so every later admission meets those same bounds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Bounds {
 	/// The configured anchors, which admission keeps out of both learned
 	/// tables.
 	pub anchors: HashSet<AdmittedDial>,
 	/// Cap on the tried entries one signer holds, where `None` sets no cap.
 	pub tried_per_signer: Option<NonZeroUsize>,
+	/// Cap on the entries of the new table.
+	pub max_new: usize,
+	/// Cap on the entries of the tried table.
+	pub max_tried: usize,
+	/// Cap on the entries of one table that share one prefix bucket.
+	pub max_per_bucket: usize,
+}
+
+impl Default for Bounds {
+	/// Returns the house caps of each table ([`MAX_PEER_TABLE_NEW`] and
+	/// [`MAX_PEER_TABLE_TRIED`]) and of each prefix bucket
+	/// ([`MAX_PEER_BUCKET`]), with no anchor and no signer cap.
+	fn default() -> Self {
+		Self {
+			anchors: HashSet::new(),
+			tried_per_signer: None,
+			max_new: MAX_PEER_TABLE_NEW,
+			max_tried: MAX_PEER_TABLE_TRIED,
+			max_per_bucket: MAX_PEER_BUCKET,
+		}
+	}
 }
 
 /// The peer table's mutable state, reachable only through [`GuardedTable`].
@@ -155,8 +176,8 @@ impl TableState {
 		}
 
 		if tried {
-			let within_table = self.tried.len() < MAX_PEER_TABLE_TRIED;
-			let within_bucket = bucket_len(&self.tried, group) < MAX_PEER_BUCKET;
+			let within_table = self.tried.len() < self.bounds.max_tried;
+			let within_bucket = bucket_len(&self.tried, group) < self.bounds.max_per_bucket;
 			let within_signer = !signer_at_cap(&self.tried, self.bounds.tried_per_signer, entry.peer_id.as_deref());
 			if !(within_table && within_bucket && within_signer) {
 				return false;
@@ -172,8 +193,8 @@ impl TableState {
 			return false;
 		}
 
-		let within_table = self.new.len() < MAX_PEER_TABLE_NEW;
-		let within_bucket = bucket_len(&self.new, group) < MAX_PEER_BUCKET;
+		let within_table = self.new.len() < self.bounds.max_new;
+		let within_bucket = bucket_len(&self.new, group) < self.bounds.max_per_bucket;
 		if !(within_table && within_bucket) {
 			// A full bucket yields the slot of a candidate that failed a probe
 			// and of no other, so a dead address never blocks a newcomer and a
@@ -545,3 +566,6 @@ impl GuardedTable {
 			.collect()
 	}
 }
+
+#[cfg(all(test, feature = "testing-fdr"))]
+mod model;

@@ -289,7 +289,7 @@ fn the_guard_model_reaches_each_hazard_after_a_short_step_back() {
 #[test]
 fn the_guard_model_admits_each_frame_once() {
 	let graph = graph(Rules::HOUSE);
-	let twice: Vec<&Snapshot> = graph.states().iter().filter(|state| state.admissions.frame_twice).collect();
+	let twice = graph.states_where(|state| state.admissions.frame_twice);
 	assert!(twice.is_empty(), "{twice:?}");
 }
 
@@ -297,7 +297,7 @@ fn the_guard_model_admits_each_frame_once() {
 #[test]
 fn the_guard_model_admits_one_frame_at_each_order() {
 	let graph = graph(Rules::HOUSE);
-	let twice: Vec<&Snapshot> = graph.states().iter().filter(|state| state.admissions.order_twice).collect();
+	let twice = graph.states_where(|state| state.admissions.order_twice);
 	assert!(twice.is_empty(), "{twice:?}");
 }
 

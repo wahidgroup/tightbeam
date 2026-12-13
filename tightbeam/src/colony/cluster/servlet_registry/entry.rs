@@ -748,6 +748,31 @@ impl ServletEntry {
 		ServletEntry::peer(route, super::DEFAULT_INITIAL_PHEROMONE, super::DEFAULT_ABANDONMENT_LIMIT)
 	}
 
+	/// The route of `servlet_type` at `address` that the hive `hive`
+	/// registers under the fixture signer, at the default pheromone and
+	/// abandonment limit.
+	pub(crate) fn local_fixture(
+		address: impl AsRef<[u8]>,
+		servlet_type: impl AsRef<[u8]>,
+		hive: impl AsRef<[u8]>,
+	) -> Self {
+		use std::sync::OnceLock;
+
+		use crate::colony::protocol::ServletInfo;
+
+		// Each call of the fixture signer signs a certificate, so every
+		// fixture route shares the one signer it returns.
+		static SIGNER: OnceLock<SignerIdentifier> = OnceLock::new();
+		let route = LocalRoute {
+			address: Arc::from(address.as_ref()),
+			servlet_type: Arc::from(servlet_type.as_ref()),
+			hive_id: Arc::from(hive.as_ref()),
+			signer: SIGNER.get_or_init(ServletInfo::fixture_signer).clone(),
+		};
+
+		ServletEntry::local(route, super::DEFAULT_INITIAL_PHEROMONE, super::DEFAULT_ABANDONMENT_LIMIT)
+	}
+
 	/// Returns this entry with an abandonment limit of `limit` failures.
 	pub(crate) fn with_abandonment_limit(mut self, limit: NonZeroU32) -> Self {
 		self.abandonment_limit = limit;
