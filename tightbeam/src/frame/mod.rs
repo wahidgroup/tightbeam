@@ -3,8 +3,7 @@
 //! [`Frame`] and [`Metadata`] keep their fields private to this module, so a
 //! frame carries only the fields its version allows:
 //!
-//! - A frame enters through [`FrameBuilder`](crate::builder::frame::FrameBuilder)
-//!   or through the DER decoder, and both run the §5.6 version check.
+//! - A frame enters through [`FrameBuilder`](crate::builder::frame::FrameBuilder) or through the DER decoder.
 //! - Every in-place change runs through a method defined in this module or its children.
 
 use core::fmt;
@@ -629,7 +628,6 @@ fn first_forbidden<const N: usize>(version: Version, present: [(GatedField, bool
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::asn1::admission::fixtures::der_refusal;
 	use crate::der::{Decode, Encode, ErrorKind};
 	use crate::testing::fixtures::TestEnvelope;
 	use crate::testing::{TestDigest, TestResult, TestSigner};
@@ -663,45 +661,34 @@ mod tests {
 		WireDer::new(TestEnvelope::empty_auth_enveloped(crate::oids::DATA)).expect("the envelope encodes")
 	}
 
-	// The decoder refuses a frame that carries a field below the version
-	// that introduced it. Each case is (the field, a version below its own).
+	// At each version, the decoder and a frame in memory refuse a frame that
+	// carries a gated field exactly when the version lies below the one that
+	// introduces the field, and the decoder decodes an accepted frame whole.
 	crate::tb_cases! {
-		fn the_decoder_refuses_a_field_below_its_version((field, forbidding): (GatedField, Version)) -> TestResult {
-			let encoded = carrying(forbidding, field).to_der()?;
-			let refused = der_refusal(Frame::from_der(&encoded));
-			assert_eq!(refused, Some(ErrorKind::Value { tag: Tag::Sequence }));
-			Ok(())
-		}
-		cases {
-			message_integrity => (GatedField::MessageIntegrity, Version::V0),
-			confidentiality => (GatedField::Confidentiality, Version::V0),
-			frame_integrity => (GatedField::FrameIntegrity, Version::V0),
-			nonrepudiation => (GatedField::Nonrepudiation, Version::V0),
-			priority => (GatedField::Priority, Version::V1),
-			lifetime => (GatedField::Lifetime, Version::V1),
-			previous_frame => (GatedField::PreviousFrame, Version::V1),
-			matrix => (GatedField::Matrix, Version::V2),
-		}
-	}
+		fn each_version_carries_the_fields_of_section_5_6((field, introduced): (GatedField, Version)) -> TestResult {
+			for version in [Version::V0, Version::V1, Version::V2, Version::V3] {
+				let frame = carrying(version, field);
+				let forbidden = version < introduced;
+				let decoded = Frame::from_der(&frame.to_der()?);
 
-	// The decoder accepts a frame that carries a field at the version that
-	// introduced it, and decodes it whole.
-	crate::tb_cases! {
-		fn the_decoder_accepts_a_field_at_its_version(field: GatedField) -> TestResult {
-			let frame = carrying(field.since(), field);
-			let decoded = Frame::from_der(&frame.to_der()?)?;
-			assert_eq!(decoded, frame);
+				assert_eq!(frame.forbidden_field(), forbidden.then_some(field));
+				match decoded {
+					Ok(decoded) => assert!(!forbidden && decoded == frame),
+					Err(error) => assert!(forbidden && error.kind() == ErrorKind::Value { tag: Tag::Sequence }),
+				}
+			}
+
 			Ok(())
 		}
 		cases {
-			message_integrity => GatedField::MessageIntegrity,
-			confidentiality => GatedField::Confidentiality,
-			frame_integrity => GatedField::FrameIntegrity,
-			nonrepudiation => GatedField::Nonrepudiation,
-			priority => GatedField::Priority,
-			lifetime => GatedField::Lifetime,
-			previous_frame => GatedField::PreviousFrame,
-			matrix => GatedField::Matrix,
+			message_integrity => (GatedField::MessageIntegrity, Version::V1),
+			confidentiality => (GatedField::Confidentiality, Version::V1),
+			frame_integrity => (GatedField::FrameIntegrity, Version::V1),
+			nonrepudiation => (GatedField::Nonrepudiation, Version::V1),
+			priority => (GatedField::Priority, Version::V2),
+			lifetime => (GatedField::Lifetime, Version::V2),
+			previous_frame => (GatedField::PreviousFrame, Version::V2),
+			matrix => (GatedField::Matrix, Version::V3),
 		}
 	}
 
@@ -746,7 +733,6 @@ mod proofs {
 		let version: Version = kani::any();
 		let present: [(GatedField, bool); N] = kani::any();
 		let forbids = |&(field, is_present): &(GatedField, bool)| is_present && !version.allows(field);
-
 		let named = first_forbidden(version, present);
 
 		kani::cover!(

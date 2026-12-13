@@ -3622,10 +3622,12 @@ mod tests {
 			let opener = &shared;
 			scope.spawn(move || {
 				let state = opener.lock();
+
 				locked.send(()).expect("the test waits for the lock");
 				// The GoAway reaches the lock while the Open registers.
 				std::thread::sleep(core::time::Duration::from_millis(50));
 				opener.insert_duplex(3, above);
+
 				drop(state);
 			});
 
@@ -3684,6 +3686,7 @@ mod loom_models {
 			let slot = OpenSlot::vacant();
 			let assigning = spawn_assign(&slot, STREAM_ID);
 			let raced = slot.get();
+
 			joined(assigning);
 
 			assert!(matches!(raced, None | Some(STREAM_ID)));
@@ -3693,53 +3696,118 @@ mod loom_models {
 }
 
 /// Code proofs of the rule for a stream the peer opens, which `cargo kani`
-/// runs over both roles, every GoAway mark, and every run of two opens.
+/// runs over both roles, every last peer ID, every GoAway mark, and every
+/// stream ID. One open from any state that holds the invariant keeps it, and
+/// the start state of a connection holds it, so the rule holds over every
+/// run of opens.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
 
-	/// Each admitted stream ID has the parity of the peer, is nonzero, and is
-	/// above every earlier admitted ID, so no ID is admitted twice. An
-	/// admitted ID above the GoAway mark draws `RejectDraining`, and every
-	/// other admitted ID draws `Accept`.
-	#[kani::proof]
-	#[kani::unwind(3)]
-	fn a_peer_opens_each_stream_id_once_and_in_order() {
-		let peer = if kani::any() {
+	/// Returns either role, so a proof runs over both roles of the peer.
+	fn any_peer() -> MuxRole {
+		if kani::any() {
 			MuxRole::Client
 		} else {
 			MuxRole::Server
-		};
-
-		let goaway_sent: Option<u32> = kani::any();
-		let mut last = 0;
-		for _ in 0..2 {
-			let stream_id: u32 = kani::any();
-			let parity = match peer {
-				MuxRole::Client => stream_id % 2 == 1,
-				MuxRole::Server => stream_id % 2 == 0 && stream_id != 0,
-			};
-
-			let rule = PeerOpenRule { peer, last, goaway_sent };
-			let admitted = rule.admit(stream_id);
-
-			kani::cover!(matches!(admitted, Ok(PeerStream::Accept)), "an admitted ID is accepted");
-			kani::cover!(matches!(admitted, Ok(PeerStream::RejectDraining)), "a draining ID is rejected");
-			kani::cover!(admitted.is_ok() && last > 0, "a second ID above the first is admitted");
-			kani::cover!(admitted.is_err() && !parity, "an ID of the wrong parity is refused");
-			kani::cover!(admitted.is_err() && parity, "an old or reused ID is refused");
-
-			match admitted {
-				Ok(disposition) => {
-					assert!(parity && stream_id > last);
-
-					let draining = goaway_sent.is_some_and(|mark| stream_id > mark);
-					assert!(matches!(disposition, PeerStream::RejectDraining) == draining);
-
-					last = stream_id;
-				}
-				Err(InvalidPeerStream) => assert!(!parity || stream_id <= last),
-			}
 		}
+	}
+
+	/// Whether `peer` opens `stream_id` by the HTTP/2 convention, stated apart
+	/// from [`MuxRole::initiates`]: a client opens the odd IDs, and a server
+	/// opens the even IDs above 0.
+	fn opened_by(peer: MuxRole, stream_id: u32) -> bool {
+		match peer {
+			MuxRole::Client => stream_id % 2 == 1,
+			MuxRole::Server => stream_id % 2 == 0 && stream_id != 0,
+		}
+	}
+
+	/// The invariant of the opens of the peer: before the first open the last
+	/// ID is 0, and after it the last ID is an ID that the peer opens.
+	fn holds_the_invariant(rule: PeerOpenRule) -> bool {
+		rule.last == 0 || opened_by(rule.peer, rule.last)
+	}
+
+	/// The rule of one open by the peer, from any last ID that holds the
+	/// invariant and any GoAway mark, as [`PeerOpenRule::admit`] and its
+	/// control decide it (RFC 9113 §5.1.1):
+	///
+	/// - An open passes exactly when the peer opens its ID and the ID lies above the last ID.
+	/// - An open that passes is accepted at or below the GoAway mark, and it
+	///   is refused as draining above the mark.
+	/// - The ID of an open that passes becomes the last ID, as
+	///   [`MuxShared::register_peer_stream`] records it, and the state holds
+	///   the invariant again.
+	///
+	/// So the last ID rises with each open that passes, and no run of opens
+	/// passes one ID twice.
+	fn admits_each_peer_id_in_order(admit: impl Fn(PeerOpenRule, u32) -> Result<PeerStream, InvalidPeerStream>) {
+		let peer = any_peer();
+		let rule = PeerOpenRule { peer, last: kani::any(), goaway_sent: kani::any() };
+		kani::assume(holds_the_invariant(rule));
+
+		let stream_id: u32 = kani::any();
+		let opened = opened_by(peer, stream_id);
+		let passes = opened && stream_id > rule.last;
+		let draining = rule.goaway_sent.is_some_and(|mark| stream_id > mark);
+
+		kani::cover!(rule.last == 0, "the state before the first open");
+		kani::cover!(rule.last > u32::MAX - 2, "the last ID is the largest ID that the peer opens");
+		kani::cover!(passes && peer == MuxRole::Client, "a client peer opens an odd ID");
+		kani::cover!(passes && peer == MuxRole::Server, "a server peer opens an even ID");
+		kani::cover!(passes && rule.last != 0, "an open above an earlier open");
+		kani::cover!(passes && rule.goaway_sent.is_none(), "an open before a GoAway");
+		kani::cover!(passes && rule.goaway_sent == Some(stream_id), "an open at the GoAway mark");
+		kani::cover!(passes && draining, "an open above the GoAway mark");
+		kani::cover!(stream_id == 0, "the reserved ID 0");
+		kani::cover!(stream_id != 0 && !opened, "an ID that this endpoint opens");
+		kani::cover!(opened && stream_id == rule.last, "the last ID again");
+		kani::cover!(opened && stream_id < rule.last, "an ID below the last");
+
+		let admitted = admit(rule, stream_id);
+		let next = match &admitted {
+			Ok(_) => PeerOpenRule { last: stream_id, ..rule },
+			Err(InvalidPeerStream) => rule,
+		};
+		assert!(holds_the_invariant(next));
+		match admitted {
+			Ok(disposition) => {
+				assert!(passes && next.last > rule.last);
+				assert!(matches!(disposition, PeerStream::RejectDraining) == draining);
+			}
+			Err(InvalidPeerStream) => assert!(!passes),
+		}
+	}
+
+	/// [`PeerOpenRule`] holds the rule of [`admits_each_peer_id_in_order`].
+	#[kani::proof]
+	fn a_peer_opens_each_stream_id_once_and_in_order() {
+		admits_each_peer_id_in_order(PeerOpenRule::admit);
+	}
+
+	/// A connection starts with no open by the peer and no GoAway, as
+	/// [`MuxShared::new`] sets it, and this state holds the invariant of
+	/// [`admits_each_peer_id_in_order`].
+	#[kani::proof]
+	fn the_start_of_a_connection_holds_the_invariant() {
+		let peer = any_peer();
+		let start = PeerOpenRule { peer, last: 0, goaway_sent: None };
+
+		kani::cover!(peer == MuxRole::Client, "a client peer");
+		kani::cover!(peer == MuxRole::Server, "a server peer");
+
+		assert!(holds_the_invariant(start));
+	}
+
+	/// The control: an endpoint that reads the last ID one lower, so the last
+	/// ID passes once more, breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn an_endpoint_that_admits_the_last_id_again_breaks_the_rule() {
+		admits_each_peer_id_in_order(|rule: PeerOpenRule, stream_id: u32| {
+			let lowered = PeerOpenRule { last: rule.last.saturating_sub(1), ..rule };
+			lowered.admit(stream_id)
+		});
 	}
 }
