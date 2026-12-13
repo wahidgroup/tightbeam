@@ -395,9 +395,9 @@ async fn the_handshake_model_moves_each_role_in_its_order<F: TestFlow>() -> Test
 /// A step that the phase refuses leaves the phase as it was.
 async fn the_handshake_model_keeps_the_phase_of_a_refused_step<F: TestFlow>() -> TestResult {
 	let graph = graph::<F>();
-	let moved = |state: &&Facts| state.ledgers.0.refusal_moved || state.ledgers.1.refusal_moved;
+	let moved = |state: &Facts| state.ledgers.0.refusal_moved || state.ledgers.1.refusal_moved;
 
-	let refused: Vec<&Facts> = graph.states().iter().filter(moved).collect();
+	let refused = graph.states_where(moved);
 	assert!(refused.is_empty(), "{refused:?}");
 	Ok(())
 }

@@ -377,7 +377,11 @@ impl PeerTable {
 	pub(in crate::colony::cluster) fn new(peer: &PeerConfig, store: Arc<dyn PeerStore>) -> Self {
 		let anchors: Vec<AdmittedDial> = peer.peers().to_vec();
 		let anchor_set: HashSet<AdmittedDial> = anchors.iter().copied().collect();
-		let bounds = Bounds { anchors: anchor_set, tried_per_signer: peer.tried_per_signer };
+		let bounds = Bounds {
+			anchors: anchor_set,
+			tried_per_signer: peer.tried_per_signer,
+			..Bounds::default()
+		};
 
 		let records = store.hydrate().unwrap_or_default();
 		let persisted = records.into_iter().filter_map(|record| {
@@ -742,7 +746,8 @@ mod tests {
 
 	use super::*;
 	use crate::constants::{
-		MAX_PEER_BUCKET, MAX_PEER_TRIED_FAILURES, PEER_PROBE_BACKOFF_MAX_MS, PEER_PROBE_BACKOFF_MS, PEER_PROBE_PER_BEAT,
+		MAX_PEER_BUCKET, MAX_PEER_TABLE_NEW, MAX_PEER_TABLE_TRIED, MAX_PEER_TRIED_FAILURES, PEER_PROBE_BACKOFF_MAX_MS,
+		PEER_PROBE_BACKOFF_MS, PEER_PROBE_PER_BEAT,
 	};
 	use crate::tb_cases;
 	use crate::testing::TestResult;
@@ -1060,6 +1065,28 @@ mod tests {
 
 		let promoted = table.promote(AdmittedDial::fixture("10.0.9.9:9000"), None, UnixMillis::new(2_000))?;
 		assert_eq!((promoted, table.learned()?), (false, (1, MAX_PEER_BUCKET)));
+		Ok(())
+	}
+
+	/// The default table holds at most [`MAX_PEER_TABLE_NEW`] candidates and
+	/// [`MAX_PEER_TABLE_TRIED`] tried peers, even when no two of them share a
+	/// prefix bucket.
+	#[test]
+	fn the_default_table_holds_each_table_to_its_house_cap() -> TestResult {
+		let table = PeerTable::default();
+		let spread = |prefix: usize| format!("{}.{}.0.1:9000", 10 + prefix / 256, prefix % 256);
+		let hints: Vec<PeerHint> = (0..=MAX_PEER_TABLE_NEW)
+			.map(|prefix| PeerHint::fixture(spread(prefix)))
+			.collect();
+
+		table.learn(hints, UnixMillis::default())?;
+
+		for prefix in 0..=MAX_PEER_TABLE_TRIED {
+			let peer = AdmittedDial::fixture(format!("172.{prefix}.0.1:9000"));
+			table.promote(peer, None, UnixMillis::new(1_000))?;
+		}
+
+		assert_eq!(table.learned()?, (MAX_PEER_TABLE_NEW, MAX_PEER_TABLE_TRIED));
 		Ok(())
 	}
 

@@ -9,6 +9,9 @@ mod entry;
 mod index;
 mod select;
 
+#[cfg(all(test, feature = "testing-fdr"))]
+mod model;
+
 #[cfg(test)]
 mod tests;
 
