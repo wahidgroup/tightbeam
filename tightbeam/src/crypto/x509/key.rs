@@ -1275,6 +1275,10 @@ mod proofs {
 		let uncompressed = [0x04, x[0], x[1], y[0], y[1]];
 		let short = Sec1Point::read(&compressed);
 		let long = Sec1Point::read(&uncompressed);
+
+		kani::cover!(short.is_some_and(|point| point.odd), "an odd point reads in both forms");
+		kani::cover!(short.is_some_and(|point| !point.odd), "an even point reads in both forms");
+
 		assert!(short == Some(Sec1Point { odd, x: &x }));
 		assert!(short == long);
 
@@ -1290,6 +1294,8 @@ mod proofs {
 			Some((0, form)) => Sec1Point::read(form) == short,
 			_ => false,
 		});
+
+		kani::cover!(written.is_ok() && reads_back, "the canonical encoding reads back as the point");
 
 		assert!(written.is_ok() && reads_back);
 	}

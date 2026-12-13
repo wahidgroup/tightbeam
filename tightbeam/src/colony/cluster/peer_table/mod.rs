@@ -1752,6 +1752,9 @@ mod proofs {
 		let ip = Ipv6Addr::from(octets);
 		kani::assume(ip.to_ipv4_mapped().is_none());
 
+		kani::cover!(ip == Ipv6Addr::UNSPECIFIED, "the smallest unmapped address");
+		kani::cover!(octets == [0xff; 16], "the largest unmapped address");
+
 		let (first_scope, second_scope): (u32, u32) = (kani::any(), kani::any());
 		let first = SocketAddrV6::new(ip, port, kani::any(), first_scope);
 		let second = SocketAddrV6::new(ip, port, kani::any(), second_scope);
@@ -1759,7 +1762,15 @@ mod proofs {
 		let multicast = octets[0] == 0xff;
 		let scoped = link_local || multicast;
 
+		kani::cover!(link_local && first_scope != second_scope, "a link-local address in two scopes");
+		kani::cover!(multicast && first_scope != second_scope, "a multicast address in two scopes");
+		kani::cover!(!scoped && first_scope != second_scope, "an unscoped address in two scopes");
+
 		let one = PeerAddress::from(SocketAddr::V6(first)) == PeerAddress::from(SocketAddr::V6(second));
+
+		kani::cover!(one, "two spellings read as one address");
+		kani::cover!(!one, "two spellings read as two addresses");
+
 		assert!(one == (!scoped || first_scope == second_scope));
 	}
 }

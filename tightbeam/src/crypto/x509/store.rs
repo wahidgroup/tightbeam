@@ -2955,7 +2955,16 @@ mod proofs {
 		let leaf = length - 1;
 		let between = (0..length).filter(|at| index < *at && *at < leaf).count();
 
+		kani::cover!(length == 8, "the longest chain");
+		kani::cover!(length == 1, "a chain of one certificate");
+		kani::cover!(index == 0, "the root place");
+		kani::cover!(index == leaf, "the leaf place");
+
 		let admitted = ChainPosition { index, length }.admits(max_intermediates);
+
+		kani::cover!(admitted, "a place within the constraint is admitted");
+		kani::cover!(!admitted, "a place past the constraint is refused");
+
 		assert!(admitted == (between <= usize::from(max_intermediates)));
 	}
 }

@@ -748,10 +748,20 @@ mod proofs {
 		let forbids = |&(field, is_present): &(GatedField, bool)| is_present && !version.allows(field);
 
 		let named = first_forbidden(version, present);
+
+		kani::cover!(
+			named.is_none() && present.iter().any(|&(_, is_present)| is_present),
+			"every present field is one that the version allows"
+		);
+		kani::cover!(named.is_some(), "a present field that the version forbids is named");
+
 		match named {
 			None => assert!(!present.iter().any(forbids)),
 			Some(field) => {
 				let index = present.iter().position(|pair| *pair == (field, true));
+
+				kani::cover!(index == Some(N - 1), "the last field is named");
+
 				assert!(!version.allows(field));
 				assert!(index.is_some());
 				assert!(index.is_none_or(|index| !present[..index].iter().any(forbids)));

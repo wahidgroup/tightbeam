@@ -357,7 +357,16 @@ mod proofs {
 	#[kani::proof]
 	fn a_prune_reads_no_earlier_than_the_wall_clock() {
 		let (clock, now) = any_reading();
-		assert!(clock.reading(now) >= now);
+		let reading = clock.reading(now);
+
+		kani::cover!(reading > now, "a prune reads its own clock ahead of the wall clock");
+		kani::cover!(reading < clock.at, "a prune clock past its window moves back to the wall clock");
+		kani::cover!(
+			reading == now && reading >= clock.at,
+			"a prune reads a wall clock at or past its own clock"
+		);
+
+		assert!(reading >= now);
 	}
 
 	/// A prune clock moves back only when the wall clock lies more than the
@@ -367,6 +376,11 @@ mod proofs {
 	fn a_prune_clock_moves_back_only_past_its_window() {
 		let (clock, now) = any_reading();
 		let reading = clock.reading(now);
+
+		kani::cover!(reading < clock.at, "a prune clock moves back past its window");
+		kani::cover!(reading == clock.at, "a prune clock holds its instant");
+		kani::cover!(reading > clock.at, "a prune clock moves forward to the wall clock");
+
 		assert!(reading >= clock.at || !clock.window.admits(now, clock.at));
 	}
 
@@ -375,7 +389,19 @@ mod proofs {
 	#[kani::proof]
 	fn a_prune_reads_a_clock_inside_the_window_of_the_wall_clock() {
 		let (clock, now) = any_reading();
-		assert!(clock.window.admits(now, clock.reading(now)));
+		let reading = clock.reading(now);
+
+		kani::cover!(reading > now, "a prune keeps its own clock ahead of the wall clock");
+		kani::cover!(
+			reading < clock.at,
+			"a prune clock past the window moves back with the wall clock"
+		);
+		kani::cover!(
+			reading == now && reading >= clock.at,
+			"a prune reads a wall clock at or past its own clock"
+		);
+
+		assert!(clock.window.admits(now, reading));
 	}
 
 	/// A window of whole milliseconds admits an instant exactly when the
@@ -389,6 +415,10 @@ mod proofs {
 		let now: u64 = kani::any();
 
 		let admitted = window.admits(UnixMillis::new(order), UnixMillis::new(now));
+
+		kani::cover!(admitted, "an instant inside the window is admitted");
+		kani::cover!(!admitted, "an instant past the window is refused");
+
 		assert!(admitted == (order.abs_diff(now) <= span));
 	}
 }

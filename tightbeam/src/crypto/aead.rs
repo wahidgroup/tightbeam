@@ -1910,7 +1910,23 @@ mod proofs {
 			None
 		};
 
-		match progress.admit(sequence, record_bytes) {
+		let admission = progress.admit(sequence, record_bytes);
+
+		kani::cover!(admission.is_ok(), "a record at the next sequence is admitted");
+		kani::cover!(
+			matches!(admission, Err(RecordRefusal::Bound)) && sequence >= DEFAULT_REKEY_RECORD_LIMIT,
+			"a sequence at the record bound is refused"
+		);
+		kani::cover!(
+			matches!(admission, Err(RecordRefusal::Replayed { .. })),
+			"a sequence other than the next is refused"
+		);
+		kani::cover!(
+			matches!(admission, Err(RecordRefusal::Bound)) && sequence < DEFAULT_REKEY_RECORD_LIMIT,
+			"bytes past the volume are refused"
+		);
+
+		match admission {
 			Err(refused) => assert!(refusal == Some(refused)),
 			Ok(next) => {
 				assert!(refusal.is_none());
@@ -1942,11 +1958,19 @@ mod proofs {
 			}
 		}
 
+		kani::cover!(limit.volume_bound < DEFAULT_REKEY_RECORD_LIMIT, "a volume bound is lowered");
+		kani::cover!(limit.records < configured, "a record count is clamped to the volume bound");
+
 		assert!(limit.volume_bound == lowest_volume);
 		assert!(limit.records == configured.min(limit.volume_bound));
 
 		let used: u64 = kani::any();
-		match limit.reserve(used) {
+		let reserved = limit.reserve(used);
+
+		kani::cover!(reserved.is_some(), "a counter below the limit is reserved");
+		kani::cover!(reserved.is_none(), "a counter at the limit is refused");
+
+		match reserved {
 			Some(next) => assert!(used < limit.records && next == used + 1),
 			None => assert!(used >= limit.records),
 		}

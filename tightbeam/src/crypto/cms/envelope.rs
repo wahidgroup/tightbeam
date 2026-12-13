@@ -1097,7 +1097,23 @@ mod proofs {
 		let part_end = part.start as u128 + part.len as u128;
 		let inside = whole.start <= part.start && part_end <= whole_end;
 
-		match part.within(whole) {
+		let range = part.within(whole);
+
+		kani::cover!(range.is_some(), "a part inside the whole has a range");
+		kani::cover!(
+			range.is_none() && part.start < whole.start,
+			"a part that starts before the whole has no range"
+		);
+		kani::cover!(
+			range.is_none() && part.start >= whole.start && (part_end - whole.start as u128) > usize::MAX as u128,
+			"a part whose offset and length overflow has no range"
+		);
+		kani::cover!(
+			range.is_none() && part.start >= whole.start && (part_end - whole.start as u128) <= usize::MAX as u128,
+			"a part that ends past the whole has no range"
+		);
+
+		match range {
 			Some(range) => {
 				assert!(inside);
 				assert!(range.start == part.start - whole.start);

@@ -139,6 +139,17 @@ mod proofs {
 
 		kani::assume(earlier <= later);
 
+		kani::cover!(earlier == later, "one version is both the earlier and the later");
+		kani::cover!(
+			earlier == Version::V0 && later == Version::V3,
+			"the base version and the last version"
+		);
+		kani::cover!(earlier.allows(field), "the earlier version allows the field");
+		kani::cover!(
+			!earlier.allows(field) && later.allows(field),
+			"the later version alone allows the field"
+		);
+
 		assert!(!earlier.allows(field) || later.allows(field));
 	}
 
@@ -147,6 +158,10 @@ mod proofs {
 	#[kani::proof]
 	fn the_base_version_carries_no_gated_field() {
 		let field: GatedField = kani::any();
+
+		kani::cover!(field.since() == Version::V1, "a field of the first gated version");
+		kani::cover!(field.since() == Version::V3, "a field of the last version");
+
 		assert!(!Version::V0.allows(field));
 	}
 }

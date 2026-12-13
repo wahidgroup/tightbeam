@@ -1152,6 +1152,10 @@ mod proofs {
 		let start = kani::any_where(|start: &u32| *start <= 3);
 		let mut budget = CancelBudget(start);
 		let mut rapid_cancels = 0;
+
+		kani::cover!(start == 3, "the largest budget");
+		kani::cover!(start == 0, "an empty budget");
+
 		for _ in 0..5 {
 			let rapid: bool = kani::any();
 
@@ -1159,10 +1163,15 @@ mod proofs {
 
 			match budget.after(rapid) {
 				Ok(next) => {
+					kani::cover!(rapid, "a rapid cancel inside the budget passes");
+					kani::cover!(!rapid, "a cancel that is not rapid passes");
+
 					assert!(rapid_cancels <= start);
 					budget = next;
 				}
 				Err(CancelAbuse) => {
+					kani::cover!(true, "a rapid cancel past the budget is refused");
+
 					assert!(rapid && rapid_cancels == start + 1);
 					return;
 				}

@@ -660,6 +660,11 @@ mod proofs {
 		let elapsed = Duration::from_millis(kani::any::<u32>().into());
 
 		let rapid = Pulse::is_rapid(elapsed, interval);
+
+		kani::cover!(rapid, "a cancel inside the window is rapid");
+		kani::cover!(!rapid && elapsed < MUX_RAPID_CANCEL_WINDOW, "a short interval ends the window");
+		kani::cover!(!rapid && elapsed < interval, "a cancel past the window is not rapid");
+
 		assert!(rapid == (elapsed < interval && elapsed < MUX_RAPID_CANCEL_WINDOW));
 	}
 }
