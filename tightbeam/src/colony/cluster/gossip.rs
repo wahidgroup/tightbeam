@@ -352,6 +352,7 @@ impl WantList {
 /// - Anti-entropy repair offers a retained rumor of either reach to each
 ///   reconcile peer that lacks it, and the peer refloods a rumor that floods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(crate) enum RumorReach {
 	/// Each gateway that takes the rumor in consumes it and refloods none of
 	/// it.
@@ -2345,42 +2346,87 @@ mod tests {
 mod proofs {
 	use super::*;
 
-	/// The lifetime of a rumor that floods.
-	const FLOOD: u64 = GOSSIP_FLOOD_LIFETIME as u64;
-
-	/// For every lifetime, a rumor frame reads as local at 0, as the flood at
-	/// the flood lifetime, and as none at any other, so no cast wraps a
-	/// lifetime back to an encoding.
-	#[kani::proof]
-	fn a_lifetime_reads_as_a_reach_at_zero_and_the_flood_lifetime_alone() {
+	/// The rule of the reach of a rumor frame over its lifetime, as
+	/// [`RumorReach::read`] and its control decide it:
+	///
+	/// - The lifetime that a reach stamps reads back as that reach.
+	/// - A lifetime that reads as a reach is the one that reach stamps, and a
+	///   lifetime that no reach stamps reads as none.
+	///
+	/// So no cast wraps a lifetime back to an encoding.
+	fn each_lifetime_reads_as_the_reach_that_stamps_it(read: impl Fn(u64) -> Option<RumorReach>) {
+		let reach: RumorReach = kani::any();
 		let lifetime: u64 = kani::any();
-		let reach = RumorReach::read(lifetime);
 
-		kani::cover!(reach == Some(RumorReach::Local), "a lifetime reads as the local reach");
-		kani::cover!(reach == Some(RumorReach::Flood), "a lifetime reads as the flood");
-		kani::cover!(reach.is_none(), "a lifetime reads as no reach");
+		kani::cover!(reach == RumorReach::Local, "the local reach");
+		kani::cover!(reach == RumorReach::Flood, "the flood");
+		kani::cover!(lifetime == reach.lifetime(), "the lifetime that a reach stamps");
+		kani::cover!(
+			lifetime != reach.lifetime() && lifetime % 256 == reach.lifetime(),
+			"a lifetime past an octet of a stamp"
+		);
 
-		match reach {
-			Some(RumorReach::Local) => assert!(lifetime == 0),
-			Some(RumorReach::Flood) => assert!(lifetime == FLOOD),
-			None => assert!(lifetime != 0 && lifetime != FLOOD),
+		let round_trip = read(reach.lifetime());
+		let read_reach = read(lifetime);
+
+		assert!(round_trip == Some(reach));
+		match read_reach {
+			Some(read_reach) => assert!(read_reach.lifetime() == lifetime),
+			None => assert!(reach.lifetime() != lifetime),
 		}
 	}
 
-	/// For every request, a publish stays local exactly when it asks for a
-	/// lifetime of 0.
+	/// A rumor frame holds the rule of
+	/// [`each_lifetime_reads_as_the_reach_that_stamps_it`].
 	#[kani::proof]
-	fn a_publish_stays_local_at_a_lifetime_of_zero_alone() {
-		let requested: Option<u64> = kani::any();
-		let local = RumorReach::requested(requested) == RumorReach::Local;
+	fn a_lifetime_reads_as_a_reach_at_zero_and_the_flood_lifetime_alone() {
+		each_lifetime_reads_as_the_reach_that_stamps_it(RumorReach::read);
+	}
 
-		kani::cover!(local, "a publish stays local");
-		kani::cover!(!local && requested.is_none(), "a publish that asks for no lifetime floods");
+	/// The control: a reader that keeps the low octet of a lifetime breaks the
+	/// rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_reader_of_the_low_octet_breaks_the_rule() {
+		each_lifetime_reads_as_the_reach_that_stamps_it(|lifetime: u64| RumorReach::read(lifetime % 256));
+	}
+
+	/// The rule of the reach of a publish, as [`RumorReach::requested`] and
+	/// its control decide it: a publish that asks for a lifetime that a reach
+	/// stamps takes that reach, and a publish that asks for no lifetime or for
+	/// one that no reach stamps floods. So a publish and the admission of its
+	/// frame read one reach.
+	fn a_publish_takes_the_reach_that_its_frame_reads(requested: impl Fn(Option<u64>) -> RumorReach) {
+		let lifetime: Option<u64> = kani::any();
+		let stamped = lifetime.and_then(RumorReach::read);
+
+		kani::cover!(lifetime == Some(0), "a publish that asks for a lifetime of 0");
+		kani::cover!(stamped == Some(RumorReach::Flood), "a publish that asks for the flood lifetime");
+		kani::cover!(lifetime.is_none(), "a publish that asks for no lifetime");
 		kani::cover!(
-			!local && requested.is_some(),
-			"a publish that asks for a lifetime other than 0 floods"
+			lifetime.is_some() && stamped.is_none(),
+			"a publish that asks for a lifetime that no reach stamps"
 		);
 
-		assert!(local == (requested == Some(0)));
+		let reach = requested(lifetime);
+		assert!(reach == stamped.unwrap_or(RumorReach::Flood));
+	}
+
+	/// A publish holds the rule of
+	/// [`a_publish_takes_the_reach_that_its_frame_reads`].
+	#[kani::proof]
+	fn a_publish_stays_local_at_a_lifetime_of_zero_alone() {
+		a_publish_takes_the_reach_that_its_frame_reads(RumorReach::requested);
+	}
+
+	/// The control: a publish that stays local at a lifetime of 1 breaks the
+	/// rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_publish_local_at_a_lifetime_of_one_breaks_the_rule() {
+		a_publish_takes_the_reach_that_its_frame_reads(|lifetime: Option<u64>| match lifetime {
+			Some(1) => RumorReach::Local,
+			_ => RumorReach::requested(lifetime),
+		});
 	}
 }

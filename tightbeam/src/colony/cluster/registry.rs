@@ -1038,6 +1038,55 @@ mod tests {
 		}
 	}
 
+	/// Over every run of eight beats under each bound up to four, a lease ends
+	/// on the failure that makes its bound of failures in a row and not
+	/// before, and a live beat clears the count. Each beat ends at the instant
+	/// of the grant, so no timeout ends a lease here.
+	#[test]
+	fn a_lease_ends_at_its_bound_of_failures_in_a_row_over_every_run() {
+		const BEATS: u32 = 8;
+		let now = TestClock::manual().monotonic();
+
+		for bound in 1..=4 {
+			let policy = LeasePolicy::new(Duration::from_secs(2), bound);
+			for run in 0..1u32 << BEATS {
+				let mut lease = Lease::granted(now);
+				let mut in_a_row = 0;
+				for beat in 0..BEATS {
+					let live = run & 1 << beat != 0;
+					let answer = if live {
+						Ok(BasisPoints::default())
+					} else {
+						Err(REFUSED)
+					};
+
+					in_a_row = if live {
+						0
+					} else {
+						in_a_row + 1
+					};
+
+					match lease.after(answer, now, policy) {
+						LeaseStep::Renewed(renewed) => {
+							assert!(live);
+							lease = renewed;
+						}
+						LeaseStep::Counted(counted) => {
+							assert!(!live && in_a_row < bound);
+							lease = counted;
+						}
+						LeaseStep::Retired => {
+							assert!(!live && in_a_row == bound);
+							break;
+						}
+					}
+
+					assert_eq!(lease.failures(), in_a_row);
+				}
+			}
+		}
+	}
+
 	/// A second claim to one hive id: the signer that claims it first, the
 	/// signer that claims it second, and the refusal of the second claim.
 	type Rebind = (&'static [u8], &'static [u8], Option<ClusterError>);

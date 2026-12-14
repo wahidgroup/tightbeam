@@ -1886,93 +1886,184 @@ mod tests {
 mod proofs {
 	use super::*;
 
-	/// A record is admitted exactly at the next sequence number under both
-	/// bounds, and the admitted position reads one record further and counts
-	/// its bytes. A refused record names the first refusal of these:
+	/// The rule of a receive key over one record from any position, as
+	/// [`Progress::admit`] and its control decide it:
 	///
-	/// 1. A sequence number at the record bound.
-	/// 2. A sequence number other than the next.
-	/// 3. Bytes past the volume.
-	#[kani::proof]
-	fn a_record_is_admitted_at_the_next_sequence_alone() {
+	/// - A record passes exactly when it carries the next sequence number, the
+	///   number lies below the record bound, and its bytes stay inside the
+	///   volume.
+	/// - The position it passes to expects the number after it, and counts its bytes.
+	/// - A refusal names a cause that holds.
+	///
+	/// So the numbers that pass rise one at a time, and no run of records
+	/// passes one number twice.
+	fn admits_each_sequence_number_once(admit: impl Fn(Progress, u64, u64) -> Result<Progress, RecordRefusal>) {
 		let progress = Progress { counter: kani::any(), opened_bytes: kani::any() };
 		let sequence: u64 = kani::any();
 		let record_bytes: u64 = kani::any();
-		let opened = progress.opened_bytes.checked_add(record_bytes);
-		let within_volume = opened.is_some_and(|bytes| bytes <= RENEWAL_VOLUME_BYTES);
-		let refusal = if sequence >= DEFAULT_REKEY_RECORD_LIMIT {
-			Some(RecordRefusal::Bound)
-		} else if sequence != progress.counter {
-			Some(RecordRefusal::Replayed { carried: sequence, expected: progress.counter })
-		} else if !within_volume {
-			Some(RecordRefusal::Bound)
-		} else {
-			None
-		};
+		let opened = u128::from(progress.opened_bytes) + u128::from(record_bytes);
+		let next_number = sequence == progress.counter;
+		let below_bound = sequence < DEFAULT_REKEY_RECORD_LIMIT;
+		let within_volume = opened <= u128::from(RENEWAL_VOLUME_BYTES);
+		let passes = next_number && below_bound && within_volume;
 
-		let admission = progress.admit(sequence, record_bytes);
-
-		kani::cover!(admission.is_ok(), "a record at the next sequence is admitted");
 		kani::cover!(
-			matches!(admission, Err(RecordRefusal::Bound)) && sequence >= DEFAULT_REKEY_RECORD_LIMIT,
-			"a sequence at the record bound is refused"
+			passes && sequence == DEFAULT_REKEY_RECORD_LIMIT - 1,
+			"the last number below the bound"
 		);
 		kani::cover!(
-			matches!(admission, Err(RecordRefusal::Replayed { .. })),
-			"a sequence other than the next is refused"
+			passes && opened == u128::from(RENEWAL_VOLUME_BYTES),
+			"a record that fills the volume"
 		);
+		kani::cover!(!next_number && below_bound && within_volume, "a number other than the next");
+		kani::cover!(next_number && !below_bound, "the next number at the bound");
 		kani::cover!(
-			matches!(admission, Err(RecordRefusal::Bound)) && sequence < DEFAULT_REKEY_RECORD_LIMIT,
-			"bytes past the volume are refused"
+			next_number && below_bound && !within_volume,
+			"the next number with bytes past the volume"
 		);
 
+		let admission = admit(progress, sequence, record_bytes);
+
+		assert!(admission.is_ok() == passes);
 		match admission {
-			Err(refused) => assert!(refusal == Some(refused)),
 			Ok(next) => {
-				assert!(refusal.is_none());
-				assert!(next.counter == sequence + 1);
-				assert!(next.opened_bytes == progress.opened_bytes + record_bytes);
+				assert!(u128::from(next.counter) == u128::from(sequence) + 1);
+				assert!(u128::from(next.opened_bytes) == opened);
 			}
+			Err(RecordRefusal::Replayed { carried, expected }) => {
+				assert!(!next_number);
+				assert!(carried == sequence && expected == progress.counter);
+			}
+			Err(RecordRefusal::Bound) => assert!(!below_bound || !within_volume),
 		}
 	}
 
-	/// Over any two steps, a send limit keeps its volume bound at the lowest
-	/// volume it took, and its record count at the count it took, clamped to
-	/// that bound. A reserve admits a counter below the limit alone and moves
-	/// it one on, so each record takes its own sequence number below the
-	/// receive bound.
+	/// A receive key holds the rule of [`admits_each_sequence_number_once`].
 	#[kani::proof]
-	#[kani::unwind(3)]
-	fn a_send_key_reserves_each_sequence_once_below_the_receive_bound() {
-		let mut limit = SendLimit::DEFAULT;
-		let mut configured = DEFAULT_REKEY_RECORD_LIMIT;
-		let mut lowest_volume = DEFAULT_REKEY_RECORD_LIMIT;
-		for _ in 0..2 {
-			let value: u64 = kani::any();
-			if kani::any() {
-				limit = limit.with_records(value);
-				configured = value;
+	fn a_record_is_admitted_at_the_next_sequence_alone() {
+		admits_each_sequence_number_once(Progress::admit);
+	}
+
+	/// The control: a key that passes the record before the next once more, as
+	/// a replay window of one record does, breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_key_that_passes_its_last_record_again_breaks_the_rule() {
+		admits_each_sequence_number_once(|progress: Progress, sequence: u64, record_bytes: u64| {
+			let last = sequence.checked_add(1) == Some(progress.counter);
+			let read = if last {
+				progress.counter
 			} else {
-				limit = limit.with_volume_records(value);
-				lowest_volume = lowest_volume.min(value);
+				sequence
+			};
+
+			progress.admit(read, record_bytes)
+		});
+	}
+
+	/// Whether `limit` holds the invariant of a send limit: its record count
+	/// lies at or below its volume bound, and the volume bound at or below
+	/// [`DEFAULT_REKEY_RECORD_LIMIT`], the bound below which a receiver admits
+	/// a sequence number.
+	fn holds(limit: SendLimit) -> bool {
+		limit.records <= limit.volume_bound && limit.volume_bound <= DEFAULT_REKEY_RECORD_LIMIT
+	}
+
+	/// The limit after one step of configuration: a record count of `value`
+	/// when `records` is true, and a volume of `value` otherwise.
+	fn configured(limit: SendLimit, records: bool, value: u64) -> SendLimit {
+		if records {
+			limit.with_records(value)
+		} else {
+			limit.with_volume_records(value)
+		}
+	}
+
+	/// The step rule of a send limit, as [`SendLimit`] and its controls decide
+	/// it. From any limit that holds the invariant of [`holds`]:
+	///
+	/// - A new record count or a new volume keeps the invariant, and no step raises the volume bound.
+	/// - A record count at or below the volume bound takes effect as asked, and
+	///   a volume at or above the bound changes nothing.
+	/// - A reserve passes a counter below the record count alone, and moves it one on.
+	///
+	/// With the start harness, each limit that a send key reaches holds the
+	/// invariant. So each record takes its own sequence number below the
+	/// receive bound.
+	fn reserves_each_sequence_below_the_receive_bound(
+		configure: impl Fn(SendLimit, bool, u64) -> SendLimit,
+		reserve: impl Fn(SendLimit, u64) -> Option<u64>,
+	) {
+		let limit = SendLimit { records: kani::any(), volume_bound: kani::any() };
+		kani::assume(holds(limit));
+		let (records_step, value, used): (bool, u64, u64) = kani::any();
+
+		kani::cover!(limit.volume_bound == DEFAULT_REKEY_RECORD_LIMIT, "the default volume bound");
+		kani::cover!(limit.records == 0, "a record count of 0");
+		kani::cover!(
+			limit.records == limit.volume_bound && limit.records > 0,
+			"a record count at the volume bound"
+		);
+		kani::cover!(!records_step && value < limit.records, "a volume below the record count");
+		kani::cover!(
+			records_step && value > limit.volume_bound,
+			"a record count past the volume bound"
+		);
+		kani::cover!(
+			used.checked_add(1) == Some(limit.records),
+			"the last counter below the record count"
+		);
+		kani::cover!(used == limit.records, "the counter at the record count");
+
+		let next = configure(limit, records_step, value);
+		let reserved = reserve(limit, used);
+		assert!(holds(next));
+		assert!(next.volume_bound <= limit.volume_bound);
+		if records_step && value <= limit.volume_bound {
+			assert!(next.records == value);
+		}
+		if !records_step && value >= limit.volume_bound {
+			assert!(next == limit);
+		}
+		assert!(reserved.is_some() == (used < limit.records));
+		assert!(reserved.is_none_or(|counter| u128::from(counter) == u128::from(used) + 1));
+	}
+
+	/// A send limit holds the rule of
+	/// [`reserves_each_sequence_below_the_receive_bound`].
+	#[kani::proof]
+	fn a_send_key_reserves_each_sequence_once_below_the_receive_bound() {
+		reserves_each_sequence_below_the_receive_bound(configured, SendLimit::reserve);
+	}
+
+	/// The limit of a new send key holds the invariant of [`holds`].
+	#[kani::proof]
+	fn a_new_send_key_starts_below_the_receive_bound() {
+		assert!(holds(SendLimit::DEFAULT));
+	}
+
+	/// The control: a volume that lowers the bound and keeps the record count
+	/// breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_volume_that_keeps_the_record_count_breaks_the_rule() {
+		let keeps_the_count = |limit: SendLimit, records: bool, value: u64| {
+			if records {
+				limit.with_records(value)
+			} else {
+				SendLimit { volume_bound: limit.volume_bound.min(value), ..limit }
 			}
-		}
+		};
 
-		kani::cover!(limit.volume_bound < DEFAULT_REKEY_RECORD_LIMIT, "a volume bound is lowered");
-		kani::cover!(limit.records < configured, "a record count is clamped to the volume bound");
+		reserves_each_sequence_below_the_receive_bound(keeps_the_count, SendLimit::reserve);
+	}
 
-		assert!(limit.volume_bound == lowest_volume);
-		assert!(limit.records == configured.min(limit.volume_bound));
-
-		let used: u64 = kani::any();
-		let reserved = limit.reserve(used);
-
-		kani::cover!(reserved.is_some(), "a counter below the limit is reserved");
-		kani::cover!(reserved.is_none(), "a counter at the limit is refused");
-
-		match reserved {
-			Some(next) => assert!(used < limit.records && next == used + 1),
-			None => assert!(used >= limit.records),
-		}
+	/// The control: a reserve that passes the counter at the record count
+	/// breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_reserve_at_the_record_count_breaks_the_rule() {
+		let at_the_count = |limit: SendLimit, used: u64| (used <= limit.records).then_some(used)?.checked_add(1);
+		reserves_each_sequence_below_the_receive_bound(configured, at_the_count);
 	}
 }

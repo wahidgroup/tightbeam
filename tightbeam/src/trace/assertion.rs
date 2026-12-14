@@ -416,6 +416,7 @@ mod proofs {
 	/// ratio one step above another is never at or below it, and the lower
 	/// ratio is at or below the higher.
 	#[kani::proof]
+	#[kani::solver(kissat)]
 	fn a_ratio_above_its_limit_never_matches_it() {
 		let numerator: u64 = kani::any();
 		let index: usize = kani::any();

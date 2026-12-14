@@ -373,6 +373,7 @@ mod proofs {
 	/// window behind it, so a short step back keeps refusing each instant that
 	/// a prune at the latest clock may have dropped.
 	#[kani::proof]
+	#[kani::solver(kissat)]
 	fn a_prune_clock_moves_back_only_past_its_window() {
 		let (clock, now) = any_reading();
 		let reading = clock.reading(now);
@@ -387,6 +388,7 @@ mod proofs {
 	/// A prune reads a clock inside the window of the wall clock, so a clock
 	/// that stepped back past the window moves back with it.
 	#[kani::proof]
+	#[kani::solver(kissat)]
 	fn a_prune_reads_a_clock_inside_the_window_of_the_wall_clock() {
 		let (clock, now) = any_reading();
 		let reading = clock.reading(now);
@@ -408,6 +410,7 @@ mod proofs {
 	/// instant lies at most the span of the window from the clock on either
 	/// side, so the one freshness rule is symmetric and inclusive at its edge.
 	#[kani::proof]
+	#[kani::solver(kissat)]
 	fn a_window_admits_each_instant_at_most_its_span_away() {
 		let span: u64 = kani::any();
 		let window = FreshnessWindow::new(Duration::from_millis(span));
