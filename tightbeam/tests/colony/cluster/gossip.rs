@@ -25,6 +25,7 @@ use tightbeam::{compose, server};
 use super::common::*;
 use super::federation::{drive_until_advertised, federation_conf, flood_ad_rumor};
 use crate::common::clock::ParkingClock;
+use crate::common::hive::issue_order;
 use crate::common::poll::within_hang_guard;
 use crate::common::result::TestResult;
 use crate::seams::outside_identity_of;
@@ -136,7 +137,7 @@ async fn signed_relay_gossip(
 	let mut signed = Version::V2
 		.compose()
 		.with_id(id)
-		.with_order(UnixMillis::now().get())
+		.with_order(issue_order())
 		.with_message(ClusterRequest::Gossip(Box::new(rumor)))
 		.build()?;
 
@@ -225,7 +226,7 @@ async fn signed_reconcile_gossip(
 	let mut signed = Version::V2
 		.compose()
 		.with_id(id)
-		.with_order(UnixMillis::now().get())
+		.with_order(issue_order())
 		.with_message(ClusterRequest::ReconcileGossip(GossipReconciliation { held }))
 		.build()?;
 

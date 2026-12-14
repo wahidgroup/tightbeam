@@ -861,7 +861,7 @@ mod proofs {
 		let grant = GrantWindow { limit, window };
 		kani::assume(within_window(consumed, received, grant));
 
-		let (events, _receiver) = mpsc::channel(0);
+		let (events, receiver) = mpsc::channel(0);
 		let mut stream = ForwardedStream { events, received, grant };
 		let step: Step = kani::any();
 		let noted = kani::any_where(|noted: &u64| *noted <= consumed);
@@ -929,6 +929,10 @@ mod proofs {
 		assert!(stream.limits().limit >= limit);
 		assert!(within_window(taken, stream.received, stream.limits()));
 		assert!(u128::from(stream.received) <= u128::from(taken) + u128::from(window));
+
+		// The drop of a channel end takes Kani past the 12 GB cap, so the proof
+		// forgets both ends.
+		core::mem::forget((stream, receiver));
 	}
 
 	/// A streaming body holds the rule of [`a_body_stays_within_its_window`].
@@ -944,7 +948,7 @@ mod proofs {
 	#[kani::proof]
 	fn a_body_starts_within_its_window() {
 		let window = kani::any_where(|window: &u64| (1..=MAX_MUX_STREAM_CREDIT).contains(window));
-		let (drained, _notes) = mpsc::channel(0);
+		let (drained, notes) = mpsc::channel(0);
 		let budget = Arc::new(ReassemblyBudget::default());
 
 		kani::cover!(window == 1, "the smallest window");
@@ -953,6 +957,10 @@ mod proofs {
 		let (body, stream) = StreamBody::pair(OpenSlot::assigned(1), window, drained, budget);
 		assert!(stream.limits() == GrantWindow { limit: window, window });
 		assert!(within_window(body.consumed, stream.received, stream.limits()));
+
+		// The drop of a channel end takes Kani past the 12 GB cap, so the proof
+		// forgets the body, its forwarder, and the drain notes.
+		core::mem::forget((body, stream, notes));
 	}
 
 	/// The control: a forwarder that passes a chunk at its limit breaks the
