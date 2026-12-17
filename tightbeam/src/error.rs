@@ -253,7 +253,7 @@ pub enum TightBeamError {
 	#[error("Unsupported protocol version: {0}")]
 	UnsupportedVersion(ReceivedExpectedError<Version, Version>),
 
-	/// A frame carries a field that its version forbids (README §5.6).
+	/// A frame carries a field that its version forbids.
 	///
 	/// `field` names the field, and `version` names the frame version, which
 	/// is below [`GatedField::since`](crate::asn1::GatedField::since) of the

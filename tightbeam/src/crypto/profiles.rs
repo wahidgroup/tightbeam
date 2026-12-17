@@ -1208,8 +1208,8 @@ mod proofs {
 	///   row of the table.
 	///
 	/// So a curve whose order holds fewer than 256 bits, as P-192 and P-224
-	/// do, falls below the floor, and no part below the floor passes on the
-	/// strength of another.
+	/// do, falls below the floor, and no part of a [`ProfileStrength`] below
+	/// the floor passes on the strength of another.
 	fn passes_at_256_bit_keys_and_a_128_bit_exchange(floor: impl Fn(&ProfileStrength) -> bool) {
 		let aead_key_bytes: usize = kani::any();
 		let digest_bytes: usize = kani::any();

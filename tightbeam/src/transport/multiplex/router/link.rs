@@ -654,8 +654,8 @@ mod proofs {
 	use crate::clock::UnixMillis;
 	use crate::marker::MaybeSendFuture;
 
-	/// A clock that the rule reads no instant from. Its unix reading is the
-	/// epoch, and each of its sleeps ends at once.
+	/// A clock for a rule that reads spans alone. Its unix reading is the
+	/// epoch, each of its sleeps ends at once, and a monotonic read panics.
 	#[derive(Debug)]
 	struct StillClock;
 
@@ -708,7 +708,7 @@ mod proofs {
 		let before_window = since < MUX_RAPID_CANCEL_WINDOW.as_nanos();
 
 		kani::cover!(
-			before_window && before_interval && (since + 2) * probes > deadline,
+			deadline >= probes && before_window && before_interval && (since + 2) * probes > deadline,
 			"the last nanosecond before the interval"
 		);
 		kani::cover!(

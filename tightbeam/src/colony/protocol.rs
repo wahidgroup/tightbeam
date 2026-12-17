@@ -172,8 +172,8 @@ pub enum GossipRumorKind {
 /// - A publisher sends it as [`ClusterRequest::PublishGossip`] to ask for a flood.
 /// - The origin gateway embeds the same DER as the `message` of a rumor
 ///   [`Frame`] it signs with its cluster key. That signature covers the
-///   version, the metadata, and the message (§5.7.5), so it binds the payload
-///   at every later hop.
+///   version, the metadata, and the message, so it binds the payload at every
+///   later hop.
 ///
 /// # Scope
 ///
@@ -188,8 +188,8 @@ pub enum GossipRumorKind {
 /// # Frame fields
 ///
 /// - The rumor frame's `metadata.id` is the rumor identity, and its
-///   `metadata.order` the issue time in Unix milliseconds (§5.7.1 permits a
-///   time-based order). The origin gateway copies both from the publish frame.
+///   `metadata.order` the issue time in Unix milliseconds. The origin gateway
+///   copies both from the publish frame.
 /// - The rumor frame's `metadata.lifetime`, a field of V2 and later, MUST
 ///   carry the reach that the origin chose, by the rule of
 ///   [`GOSSIP_FLOOD_LIFETIME`]. The origin signature binds it, so no relay can
@@ -1010,9 +1010,8 @@ impl ClusterCommandResponse {
 ///
 /// The frame layer leaves `metadata.order` protocol-opaque. Colony control
 /// frames, rumors, and advertisements all put their issue time there as unix
-/// milliseconds (§5.7.1 permits a time-based order). It is the one place
-/// that reads it, so every freshness and replay decision compares the same
-/// instant.
+/// milliseconds. It is the one place that reads it, so every freshness and
+/// replay decision compares the same instant.
 pub(crate) trait IssuedAt {
 	/// The issue time this frame states.
 	fn issued_at(&self) -> UnixMillis;
@@ -1028,9 +1027,9 @@ impl IssuedAt for Frame {
 ///
 /// Each stamp is the clock's reading, or one millisecond past the stamp
 /// before it while the clock has not passed that stamp. The stamps of one
-/// sender so increase strictly (README §5.7.1), and a receiver, whose replay
-/// guard refuses a second frame of one signer at one order, admits each frame
-/// the sender issues.
+/// sender so increase strictly, and a receiver, whose replay guard refuses a
+/// second frame of one signer at one order, admits each frame the sender
+/// issues.
 pub(crate) struct IssueClock {
 	clock: Arc<dyn Clock>,
 	/// The least instant the next stamp may take.
@@ -1061,8 +1060,7 @@ impl IssueClock {
 /// states in `metadata.order`.
 ///
 /// [`IssueClock::issue`] alone makes one, so a control frame that a builder
-/// stamps from it takes the strictly increasing order of its sender (README
-/// §5.7.1).
+/// stamps from it takes the strictly increasing order of its sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IssuedOrder(UnixMillis);
 
@@ -1094,7 +1092,7 @@ mod tests {
 	}
 
 	/// Two control frames issued at one clock reading take two orders, one
-	/// millisecond apart, so a receiver admits both (README §5.7.1).
+	/// millisecond apart, so a receiver admits both.
 	#[test]
 	fn two_frames_issued_at_one_instant_take_two_orders() {
 		let (issue, clock) = issue_clock();

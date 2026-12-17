@@ -2450,6 +2450,20 @@ mod tests {
 		}
 	}
 
+	// A new connection starts with no open by the peer and no GoAway, which is
+	// the start that the proof of the peer open rule builds by hand.
+	crate::tb_cases! {
+		fn a_new_connection_starts_with_no_peer_open_and_no_goaway(role: MuxRole) {
+			let shared = MuxShared::fixture(role, &MuxSettings::symmetric(8));
+			assert_eq!(shared.last_peer_stream_id(), 0);
+			assert!(!shared.shutdown_begun());
+		}
+		cases {
+			client => MuxRole::Client,
+			server => MuxRole::Server,
+		}
+	}
+
 	// A link at its cap refuses an open as exhausted, and a link that drains
 	// or failed refuses it by its end.
 	crate::tb_cases! {
@@ -3704,15 +3718,6 @@ mod loom_models {
 mod proofs {
 	use super::*;
 
-	/// Returns either role, so a proof runs over both roles of the peer.
-	fn any_peer() -> MuxRole {
-		if kani::any() {
-			MuxRole::Client
-		} else {
-			MuxRole::Server
-		}
-	}
-
 	/// Whether `peer` opens `stream_id` by the HTTP/2 convention, stated apart
 	/// from [`MuxRole::initiates`]: a client opens the odd IDs, and a server
 	/// opens the even IDs above 0.
@@ -3743,7 +3748,7 @@ mod proofs {
 	/// So the last ID rises with each open that passes, and no run of opens
 	/// passes one ID twice.
 	fn admits_each_peer_id_in_order(admit: impl Fn(PeerOpenRule, u32) -> Result<PeerStream, InvalidPeerStream>) {
-		let peer = any_peer();
+		let peer: MuxRole = kani::any();
 		let rule = PeerOpenRule { peer, last: kani::any(), goaway_sent: kani::any() };
 		kani::assume(holds_the_invariant(rule));
 
@@ -3786,12 +3791,13 @@ mod proofs {
 		admits_each_peer_id_in_order(PeerOpenRule::admit);
 	}
 
-	/// A connection starts with no open by the peer and no GoAway, as
-	/// [`MuxShared::new`] sets it, and this state holds the invariant of
-	/// [`admits_each_peer_id_in_order`].
+	/// A connection starts with no open by the peer and no GoAway, and this
+	/// state holds the invariant of [`admits_each_peer_id_in_order`]. Kani
+	/// does not model the OS random source that the hash tables of
+	/// [`MuxShared::new`] read, so a unit test checks the start that it sets.
 	#[kani::proof]
 	fn the_start_of_a_connection_holds_the_invariant() {
-		let peer = any_peer();
+		let peer: MuxRole = kani::any();
 		let start = PeerOpenRule { peer, last: 0, goaway_sent: None };
 
 		kani::cover!(peer == MuxRole::Client, "a client peer");

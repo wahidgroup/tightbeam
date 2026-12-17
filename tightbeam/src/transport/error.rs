@@ -1010,6 +1010,40 @@ mod tests {
 		}
 	}
 
+	// A send that never left, a failed write, a refusal before the write, and
+	// the peer's `Unavailable` prove the frame never reached a handler. A fault
+	// after the write, from a timer or the peer, leaves open whether it did.
+	crate::tb_cases! {
+		fn proves_unsent_of((error, expected): (TransportError, bool)) {
+			assert_eq!(error.proves_unsent(), expected);
+		}
+		cases {
+			a_send_that_never_left_proves_it => (
+				TransportFailure::Unavailable.with_frame(crate::testing::TestFrame::prioritized()),
+				true
+			),
+			a_failed_write_proves_it => (TransportError::SendFailed, true),
+			a_peer_unavailable_proves_it => (TransportError::OperationFailed(TransportFailure::Unavailable), true),
+			a_full_stream_table_proves_it => (TransportError::OperationFailed(TransportFailure::StreamsExhausted), true),
+			a_spent_budget_proves_it => (TransportError::OperationFailed(TransportFailure::BudgetExhausted), true),
+			an_unencodable_frame_proves_it => (TransportError::OperationFailed(TransportFailure::EncodingFailed), true),
+			a_missing_encryptor_proves_it => (
+				TransportError::OperationFailed(TransportFailure::EncryptorUnavailable),
+				true
+			),
+			a_failed_nonce_proves_it => (
+				TransportError::OperationFailed(TransportFailure::NonceGenerationFailed),
+				true
+			),
+			a_reply_deadline_does_not => (TransportError::OperationFailed(TransportFailure::DeadlineExceeded), false),
+			a_cancel_does_not => (TransportError::OperationFailed(TransportFailure::Cancelled), false),
+			an_exhausted_peer_does_not => (TransportError::OperationFailed(TransportFailure::ResourceExhausted), false),
+			a_closed_connection_does_not => (TransportError::ConnectionClosed, false),
+			an_invalid_reply_does_not => (TransportError::InvalidReply, false),
+			a_draining_peer_does_not => (TransportError::Draining, false),
+		}
+	}
+
 	/// A failure local to this endpoint has no status on the wire.
 	#[test]
 	fn local_failures_have_no_wire_status() {

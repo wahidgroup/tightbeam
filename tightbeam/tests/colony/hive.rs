@@ -249,8 +249,8 @@ where
 		.build()
 }
 
-/// A [`command_frame_with_order`] frame issued at the time of the call, at an
-/// order of its own.
+/// Builds a [`command_frame_with_order`] frame issued at the time of the call,
+/// at an order of its own.
 ///
 /// # Errors
 ///

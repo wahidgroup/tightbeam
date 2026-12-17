@@ -637,7 +637,7 @@ pub async fn signed_control_frame_with_order(
 }
 
 /// Signs a control frame of `request` with `key`, issued at the time of the
-/// call.
+/// call, at an order of its own.
 ///
 /// # Errors
 ///

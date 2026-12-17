@@ -422,8 +422,7 @@ impl SeenSignatures {
 /// - The guard tracks signatures per signer, so a signer that saturates its partition blocks only itself.
 /// - Each record keeps its frame's order, so it lives exactly as long as its frame is fresh (CWE-294).
 /// - The orders of each signer are one message namespace, so a second frame
-///   of one signer at one order is a duplicate whatever its signature (README
-///   §5.7.1).
+///   of one signer at one order is a duplicate whatever its signature.
 /// - Each insert prunes that signer's entries more than the window from the
 ///   clock, so [`REPLAY_GUARD_CAPACITY`] per trusted signer bounds the memory.
 /// - Each prune reads the latest clock that any prune read. A clock that
@@ -456,7 +455,7 @@ impl ReplayGuard {
 	/// - `order` lies inside the window, as [`ReplayGuard::is_fresh`] answers,
 	///   and no prune may have dropped a record at `order`.
 	/// - No live record holds `signature`, as [`ReplayGuard::is_replay`] answers.
-	/// - `signer` holds no live record at `order`, as [`ReplayGuard::holds_order`] answers (README §5.7.1).
+	/// - `signer` holds no live record at `order`, as [`ReplayGuard::holds_order`] answers.
 	/// - `signer` holds fewer than [`REPLAY_GUARD_CAPACITY`] live records.
 	///
 	/// It is read-only, so a verdict asks it and the admission spends the
@@ -523,9 +522,9 @@ impl ReplayGuard {
 	/// that states `order` (`Frame.metadata.order`).
 	///
 	/// The orders of each signer are one message namespace, so a second frame
-	/// of `signer` at `order` is a duplicate whatever its signature (README
-	/// §5.7.1). It is read-only, as [`ReplayGuard::is_replay`] is, and a
-	/// poisoned lock answers `true`.
+	/// of `signer` at `order` is a duplicate whatever its signature. It is
+	/// read-only, as [`ReplayGuard::is_replay`] is, and a poisoned lock
+	/// answers `true`.
 	///
 	/// # Examples
 	///
@@ -573,8 +572,8 @@ impl ReplayGuard {
 	///   (CWE-294).
 	/// - It returns `true` for a fresh frame with a new signature at a new order, which it records.
 	/// - It returns `false` for a stale order, a replay, and a second frame of
-	///   `signer` at `order` (README §5.7.1), and fails closed on a full
-	///   partition or a poisoned lock.
+	///   `signer` at `order`, and fails closed on a full partition or a
+	///   poisoned lock.
 	///
 	/// # Examples
 	///
@@ -652,7 +651,7 @@ impl ReplayGuard {
 /// | 5 | The signature verifies under that certificate | `PermissionDenied`, **counted** |
 /// | 6 | The verified signer is the handshake-proven peer | `PermissionDenied` |
 /// | 7 | `Frame.metadata.order` is fresh | `PermissionDenied` |
-/// | 8 | The signature and the order are new, and the partition has room (README §5.7.1) | `PermissionDenied` |
+/// | 8 | The signature and the order are new, and the partition has room | `PermissionDenied` |
 ///
 /// On success the breaker admits the command and closes the circuit of its
 /// peer in one step.
@@ -1672,10 +1671,9 @@ mod tests {
 	// The guard records the first spend, and judges a second spend by its
 	// signature, its signer, its order, and the window. A signature the guard
 	// recorded is a replay under any signer, and a second signature of one
-	// signer at a recorded order is a duplicate (README §5.7.1). A record
-	// leaves the guard once its order leaves the window, whichever way the
-	// clock moved, and a record whose order leads the clock stays while that
-	// order is fresh.
+	// signer at a recorded order is a duplicate. A record leaves the guard once
+	// its order leaves the window, whichever way the clock moved, and a record
+	// whose order leads the clock stays while that order is fresh.
 	tb_cases! {
 		fn replay_guard_judges_a_second_spend((window_ms, first, second, admitted): (u64, Spend, Spend, bool)) {
 			let guard = ReplayGuard::new(Duration::from_millis(window_ms));
@@ -2122,7 +2120,7 @@ mod tests {
 	}
 
 	/// The gate refuses a second command of one signer at the order of an
-	/// admitted one (README §5.7.1), though its signature is new.
+	/// admitted one, though its signature is new.
 	#[test]
 	fn a_second_command_at_an_admitted_order_is_refused() {
 		let VerifiedGate { gate, sender, signed, clock } = verified_gate();

@@ -44,9 +44,9 @@ pub fn servlet_urn(name: &(impl AsRef<str> + ?Sized)) -> Urn<'static> {
 /// or one above the last order that the suite issued when the clock has not
 /// passed it.
 ///
-/// A replay guard reads two frames of one signer at one order as one message
-/// (README §5.7.1), and two frames that a test builds inside one millisecond
-/// read one clock value.
+/// A replay guard reads two frames of one signer at one order as one message,
+/// and two frames that a test builds inside one millisecond read one clock
+/// value.
 pub fn issue_order() -> u64 {
 	static LAST: Mutex<u64> = Mutex::new(0);
 

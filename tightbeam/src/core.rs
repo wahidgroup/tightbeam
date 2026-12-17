@@ -30,7 +30,7 @@ use crate::spki::AlgorithmIdentifierRef;
 ///
 /// A receiver inflates a body only when the `CompressedData` that describes
 /// it names [`Self::algorithm_oid`], with parameters that
-/// [`Self::admits_parameters`] admits (README §5.7.2).
+/// [`Self::admits_parameters`] admits.
 ///
 /// # Examples
 ///

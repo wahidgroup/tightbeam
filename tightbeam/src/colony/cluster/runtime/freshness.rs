@@ -207,7 +207,7 @@ impl GatewayReplayGuard {
 	///
 	/// - A signature it holds. It keys on the canonical form, so a capture
 	///   with `s` flipped to `n - s` finds the slot its original spent.
-	/// - A second frame of the signer at an order it holds, whatever its signature (README §5.7.1).
+	/// - A second frame of the signer at an order it holds, whatever its signature.
 	pub(crate) fn admits(&self, frame: &Frame, signature: &VerifiedSignature) -> TransitStatus {
 		let Some(signer_id) = frame.signer_id() else {
 			return TransitStatus::PermissionDenied;
@@ -326,7 +326,7 @@ mod tests {
 	}
 
 	/// A second control frame of one signer at the order of an admitted one
-	/// is a duplicate (README §5.7.1), though its signature is new.
+	/// is a duplicate, though its signature is new.
 	#[test]
 	fn a_second_control_frame_at_an_admitted_order_is_refused() {
 		let clock = TestClock::manual();
