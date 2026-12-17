@@ -288,6 +288,11 @@ pub struct MuxResponder {
 struct CancelBudget(u32);
 
 impl CancelBudget {
+	/// A budget of `budget` rapid cancels with none spent.
+	const fn unspent(budget: u32) -> Self {
+		Self(budget)
+	}
+
 	/// The budget after a cancel, which spends one when it is `rapid`.
 	///
 	/// # Errors
@@ -386,13 +391,14 @@ impl MuxResponder {
 	/// Assembles the responder over the inbound event queue, at the
 	/// default cancel budget ([`DEFAULT_MUX_CANCEL_BUDGET`]).
 	pub(crate) fn new(inbound: mpsc::Receiver<InboundEvent>, link: MuxLink, peer_cap: u32) -> Self {
-		Self { inbound, link, peer_cap, cancel_budget: CancelBudget(DEFAULT_MUX_CANCEL_BUDGET) }
+		let cancel_budget = CancelBudget::unspent(DEFAULT_MUX_CANCEL_BUDGET);
+		Self { inbound, link, peer_cap, cancel_budget }
 	}
 
 	/// Overrides the peer cancel budget, which hardens the connection against
 	/// CVE-2023-44487 Rapid Reset.
 	pub fn set_cancel_budget(&mut self, budget: u32) {
-		self.cancel_budget = CancelBudget(budget);
+		self.cancel_budget = CancelBudget::unspent(budget);
 	}
 
 	/// Runs the responder until the connection ends, and routes each peer
@@ -1204,13 +1210,18 @@ mod proofs {
 	}
 
 	/// A responder starts its cancel budget at any budget with no rapid cancel
-	/// passed, as [`MuxResponder::new`] and [`MuxResponder::set_cancel_budget`]
-	/// build it. So its start holds the rule of
-	/// [`no_rapid_cancel_passes_past_the_budget`].
+	/// passed, as [`CancelBudget::unspent`] builds it for
+	/// [`MuxResponder::new`] and [`MuxResponder::set_cancel_budget`]. So its
+	/// start holds the rule of [`no_rapid_cancel_passes_past_the_budget`].
 	#[kani::proof]
 	fn a_budget_starts_with_no_rapid_cancel_spent() {
 		let start: u32 = kani::any();
-		assert!(accounts_for_each_rapid_cancel(start, CancelBudget(start), 0));
+		let budget = CancelBudget::unspent(start);
+
+		kani::cover!(start == 0, "a budget of 0");
+		kani::cover!(start == u32::MAX, "the largest budget");
+
+		assert!(accounts_for_each_rapid_cancel(start, budget, 0));
 	}
 
 	/// The control: a budget that saturates at zero, and so passes each rapid

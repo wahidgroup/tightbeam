@@ -2392,10 +2392,12 @@ mod proofs {
 	}
 
 	/// The rule of the reach of a publish, as [`RumorReach::requested`] and
-	/// its control decide it: a publish that asks for a lifetime that a reach
-	/// stamps takes that reach, and a publish that asks for no lifetime or for
-	/// one that no reach stamps floods. So a publish and the admission of its
-	/// frame read one reach.
+	/// its control decide it:
+	///
+	/// - A publish that asks for a lifetime that a reach stamps takes that reach.
+	/// - A publish that asks for no lifetime, or for one that no reach stamps, floods.
+	///
+	/// So a publish and the admission of its frame read one reach.
 	fn a_publish_takes_the_reach_that_its_frame_reads(requested: impl Fn(Option<u64>) -> RumorReach) {
 		let lifetime: Option<u64> = kani::any();
 		let stamped = lifetime.and_then(RumorReach::read);

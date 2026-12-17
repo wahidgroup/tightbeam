@@ -230,7 +230,7 @@ impl<P> ColonyConfig<P> {
 	}
 
 	/// The issue time of the next signed control frame of this gateway, which
-	/// [`Self::control_frame`] states in `metadata.order` (README §5.7.1).
+	/// [`Self::control_frame`] states in `metadata.order`.
 	pub(crate) fn issue_order(&self) -> IssuedOrder {
 		self.issue_clock.issue()
 	}
@@ -306,8 +306,7 @@ impl<P: ColonyDialProtocol> ColonyConfig<P> {
 	/// the colony digest, and `issued` in `metadata.order`.
 	///
 	/// - The replay guard of a receiver refuses a second frame of one signer
-	///   at one order, so the order comes from the issue clock of the gateway
-	///   (README §5.7.1).
+	///   at one order, so the order comes from the issue clock of the gateway.
 	/// - Priority is a metadata field of V2 or later, so the frame is V2.
 	pub(crate) fn control_frame<T>(&self, id: impl AsRef<[u8]>, issued: IssuedOrder, message: T) -> FrameBuilder<T>
 	where

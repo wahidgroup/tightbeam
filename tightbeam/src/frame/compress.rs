@@ -9,7 +9,7 @@ use crate::{Frame, TightBeamError};
 
 impl Metadata {
 	/// Refuse a `compactness` that `inflator` does not reverse, before any
-	/// work on the body (README §5.7.2).
+	/// work on the body.
 	///
 	/// Metadata with no `compactness` passes. A `CompressedData` passes when
 	/// each of these holds:

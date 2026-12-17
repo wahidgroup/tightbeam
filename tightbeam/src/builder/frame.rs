@@ -521,7 +521,7 @@ impl<T: Message> TypeBuilder<Frame> for FrameBuilder<T> {
 	/// - [`TightBeamError::InvalidBody`] -- no message is set.
 	/// - [`TightBeamError::BuildError`] -- the metadata has no id or no order.
 	/// - [`TightBeamError::UnsupportedField`] -- a metadata field, the FI
-	///   digest, or the signature is gated above the version (§5.6).
+	///   digest, or the signature is gated above the version.
 	/// - [`TightBeamError::InvalidMetadata`] -- the compressor describes its
 	///   output at a version other than 0, or with an `eContent`.
 	/// - The error of the configured signer, when the signature fails.
@@ -608,7 +608,7 @@ impl<T: Message> FrameBuilder<T> {
 		)?;
 
 		// The assembly refuses a metadata field and a frame field that the
-		// version forbids with one error (§5.6).
+		// version forbids with one error.
 		let tbs = Frame::assemble(version, metadata, message_bytes, integrity)?;
 
 		// 5. Sign the frame when a signer is set.
@@ -1636,11 +1636,16 @@ mod tests {
 				};
 
 				let plain = set_up(TestMessage::sample(None), &setup).build()?;
-				assert_eq!(guarded.is_ok(), missing.is_none());
-				assert_eq!(refusal, missing.map(|missing| (missing.marker(), missing.builder_call())));
+				assert_eq!(guarded.is_ok(), missing.is_none(), "{setup:?}");
+				assert_eq!(
+					refusal,
+					missing.map(|missing| (missing.marker(), missing.builder_call())),
+					"{setup:?}"
+				);
 				assert_eq!(
 					plain.validate_for::<GuardedNote>().err(),
-					missing.map(RequirementError::Unprotected)
+					missing.map(RequirementError::Unprotected),
+					"{setup:?}"
 				);
 				if let Ok(frame) = guarded {
 					frame.validate_for::<GuardedNote>()?;

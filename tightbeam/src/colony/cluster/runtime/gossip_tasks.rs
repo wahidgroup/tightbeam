@@ -767,7 +767,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 	async fn reconcile_round(&self, peer_addr: P::Address, peer: AdmittedDial) -> Result<Round, LoopFault> {
 		// The round reads one instant, its issue time, which its order states:
 		// the clock reading, or one millisecond past the last stamp of the
-		// gateway while the clock has not passed it (README §5.7.1).
+		// gateway while the clock has not passed it.
 		let issued = self.config.issue_order();
 		let now = issued.instant();
 		// A journal fault is local, so the peer stays unscored.
@@ -1896,7 +1896,7 @@ mod tests {
 
 	/// Two control frames that the gateway builds at one clock reading state
 	/// two orders, one millisecond apart, so the replay guard of a receiver
-	/// admits both (README §5.7.1).
+	/// admits both.
 	#[test]
 	fn two_control_frames_at_one_instant_state_two_orders() -> TestResult {
 		let clock = TestClock::manual();

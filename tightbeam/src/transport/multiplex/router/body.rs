@@ -817,7 +817,7 @@ mod proofs {
 	use super::*;
 	use crate::constants::MAX_MUX_STREAM_CREDIT;
 
-	/// One step of a streaming body.
+	/// One step that a proof draws for a streaming body.
 	#[derive(Clone, Copy, PartialEq, Eq, kani::Arbitrary)]
 	enum Step {
 		/// A chunk arrives from the sender.
@@ -848,7 +848,7 @@ mod proofs {
 	///
 	/// Each step keeps the body within its window and lowers no limit. So over
 	/// any run of steps under any grantor, the chunks that wait in the body
-	/// channel never pass the window, and a credited chunk always finds room.
+	/// channel never pass the window.
 	fn a_body_stays_within_its_window(
 		accept: impl Fn(&mut ForwardedStream) -> bool,
 		raise: impl Fn(GrantWindow, u64, u64) -> Option<u64>,
@@ -955,6 +955,7 @@ mod proofs {
 		kani::cover!(window == MAX_MUX_STREAM_CREDIT, "the largest window");
 
 		let (body, stream) = StreamBody::pair(OpenSlot::assigned(1), window, drained, budget);
+		assert!(body.consumed == 0 && stream.received == 0);
 		assert!(stream.limits() == GrantWindow { limit: window, window });
 		assert!(within_window(body.consumed, stream.received, stream.limits()));
 

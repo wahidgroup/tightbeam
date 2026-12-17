@@ -257,7 +257,7 @@ impl TryFrom<MetadataBuilder> for Metadata {
 /// The signature covers the version, the metadata, the message, and the
 /// frame integrity.
 ///
-/// No frame carries a field its version forbids (§5.6):
+/// No frame carries a field its version forbids:
 ///
 /// - [`FrameBuilder`](crate::builder::FrameBuilder) and the DER decoder refuse one.
 /// - Every method that changes a frame in place refuses one too.
@@ -431,8 +431,8 @@ impl Frame {
 
 	/// A V0 hop-local frame that carries already-encoded bytes.
 	///
-	/// A V0 frame with no optional field is valid under every §5.6 rule, so
-	/// this constructor is infallible.
+	/// A V0 frame with no optional field passes every version gate, so this
+	/// constructor is infallible.
 	#[cfg(feature = "colony-wire")]
 	pub(crate) fn v0(id: impl AsRef<[u8]>, message: impl Into<Vec<u8>>) -> Self {
 		let mut metadata = Metadata::empty();
@@ -584,7 +584,7 @@ impl Frame {
 
 	/// Refuse `forbidden` when it names a field this frame's version forbids.
 	///
-	/// It is the one refusal of the §5.6 rule for a frame in memory, so the
+	/// It is the one refusal of the version gate for a frame in memory, so the
 	/// build and every change in place refuse with one error.
 	///
 	/// # Errors
@@ -600,7 +600,7 @@ impl Frame {
 	}
 
 	/// The decoder check that rejects a frame that carries a forbidden field,
-	/// as §5.6 requires.
+	/// as [`GatedField`] requires.
 	fn refuse_forbidden(&self) -> crate::der::Result<()> {
 		match self.forbidden_field() {
 			Some(_) => Err(Tag::Sequence.value_error()),
@@ -661,20 +661,22 @@ mod tests {
 		WireDer::new(TestEnvelope::empty_auth_enveloped(crate::oids::DATA)).expect("the envelope encodes")
 	}
 
-	// At each version, the decoder and a frame in memory refuse a frame that
-	// carries a gated field exactly when the version lies below the one that
-	// introduces the field, and the decoder decodes an accepted frame whole.
+	// At each version, the decoder and the version gate of a frame in memory
+	// refuse a frame that carries a gated field exactly when the version lies
+	// below the one that introduces the field. The decoder decodes an accepted
+	// frame whole.
 	crate::tb_cases! {
-		fn each_version_carries_the_fields_of_section_5_6((field, introduced): (GatedField, Version)) -> TestResult {
+		fn each_version_carries_the_fields_that_it_allows((field, introduced): (GatedField, Version)) -> TestResult {
 			for version in [Version::V0, Version::V1, Version::V2, Version::V3] {
 				let frame = carrying(version, field);
 				let forbidden = version < introduced;
 				let decoded = Frame::from_der(&frame.to_der()?);
+				let at = format!("{field:?} at {version:?}");
 
-				assert_eq!(frame.forbidden_field(), forbidden.then_some(field));
+				assert_eq!(frame.forbidden_field(), forbidden.then_some(field), "{at}");
 				match decoded {
-					Ok(decoded) => assert!(!forbidden && decoded == frame),
-					Err(error) => assert!(forbidden && error.kind() == ErrorKind::Value { tag: Tag::Sequence }),
+					Ok(decoded) => assert!(!forbidden && decoded == frame, "{at}"),
+					Err(error) => assert!(forbidden && error.kind() == ErrorKind::Value { tag: Tag::Sequence }, "{at}"),
 				}
 			}
 
@@ -757,7 +759,7 @@ mod proofs {
 
 	/// The gate holds that rule over the six fields of the metadata and the
 	/// two fields of the frame, so a frame below a field's version never
-	/// carries it (§5.6).
+	/// carries it.
 	#[kani::proof]
 	#[kani::unwind(7)]
 	fn the_gate_names_the_first_present_field_that_the_version_forbids() {

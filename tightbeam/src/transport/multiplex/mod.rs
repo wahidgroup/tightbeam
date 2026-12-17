@@ -284,6 +284,7 @@ pub enum StreamState {
 /// The endpoint role on a multiplexed connection, which fixes the parity of
 /// its stream IDs by the HTTP/2 convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum MuxRole {
 	/// The handshake initiator, which allocates odd stream IDs.
 	Client,
@@ -830,11 +831,7 @@ mod proofs {
 	/// relies on these rules when it steps by `checked_add(2)`.
 	#[kani::proof]
 	fn each_stream_id_has_one_initiator() {
-		let role = if kani::any() {
-			MuxRole::Client
-		} else {
-			MuxRole::Server
-		};
+		let role: MuxRole = kani::any();
 		let stream_id: u32 = kani::any();
 
 		kani::cover!(role.initiates(stream_id), "the role initiates the ID");

@@ -1041,9 +1041,9 @@ mod tests {
 	/// Over every run of eight beats under each bound up to four, a lease ends
 	/// on the failure that makes its bound of failures in a row and not
 	/// before, and a live beat clears the count. Each beat ends at the instant
-	/// of the grant, so no timeout ends a lease here.
+	/// of the grant, so a lease ends on its count of failures alone.
 	#[test]
-	fn a_lease_ends_at_its_bound_of_failures_in_a_row_over_every_run() {
+	fn a_lease_ends_at_its_bound_over_every_run_of_eight_beats() {
 		const BEATS: u32 = 8;
 		let now = TestClock::manual().monotonic();
 
@@ -1053,6 +1053,7 @@ mod tests {
 				let mut lease = Lease::granted(now);
 				let mut in_a_row = 0;
 				for beat in 0..BEATS {
+					let at = format!("bound {bound}, run {run:#010b}, beat {beat}");
 					let live = run & 1 << beat != 0;
 					let answer = if live {
 						Ok(BasisPoints::default())
@@ -1068,20 +1069,20 @@ mod tests {
 
 					match lease.after(answer, now, policy) {
 						LeaseStep::Renewed(renewed) => {
-							assert!(live);
+							assert!(live, "{at}");
 							lease = renewed;
 						}
 						LeaseStep::Counted(counted) => {
-							assert!(!live && in_a_row < bound);
+							assert!(!live && in_a_row < bound, "{at}");
 							lease = counted;
 						}
 						LeaseStep::Retired => {
-							assert!(!live && in_a_row == bound);
+							assert!(!live && in_a_row == bound, "{at}");
 							break;
 						}
 					}
 
-					assert_eq!(lease.failures(), in_a_row);
+					assert_eq!(lease.failures(), in_a_row, "{at}");
 				}
 			}
 		}

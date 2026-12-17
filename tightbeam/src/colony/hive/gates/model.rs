@@ -15,7 +15,7 @@
 //!
 //! - The guard admits a frame again only after its release, or after a spend
 //!   reads a clock that stepped back past the window, as a restart does.
-//! - The guard admits one frame at each order under the same terms (README §5.7.1).
+//! - The guard admits one frame at each order under the same terms.
 //!
 //! The control forgets the latest clock before each spend, as a guard without
 //! a prune clock does, and the check finds the state that admits a capture

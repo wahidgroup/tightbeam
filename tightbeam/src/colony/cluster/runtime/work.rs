@@ -670,55 +670,55 @@ mod tests {
 /// Code proofs of the selection of a work forward, which `cargo kani` runs
 /// over every run of answers.
 ///
-/// An answer is the outcome of an answered forward, or a fault of the forward.
-/// The proofs leave out a fault that holds a transport fault or a crate error,
-/// because a proof that builds one passes the 12 GB cap of a run. Each proof
-/// forgets its answers, so it leaves out the drop of a [`ClusterError`], which
-/// reaches the recursive drop of [`TightBeamError`].
+/// A proof that holds a [`ClusterError`] stalls in CBMC past 40 minutes, so a
+/// fault reads as the answer of [`ClusterError::proves_undelivered`]. The
+/// `proves_undelivered_of` cases of the cluster errors and the
+/// `proves_unsent_of` cases of the transport errors pin that answer.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
 
-	/// The answer of one forward attempt: the outcome of an answered forward,
-	/// or the fault of a forward that failed.
-	type Answer = Result<ForwardOutcome, ClusterError>;
+	/// The answer of one forward attempt, as the forward loop reads it.
+	enum Answer {
+		/// The outcome of an answered forward.
+		Outcome(ForwardOutcome),
+		/// A fault of the forward, and whether it proves that the frame never
+		/// ran, as [`ClusterError::proves_undelivered`] decides it.
+		Fault { undelivered: bool },
+	}
 
 	/// Any answer of one forward attempt in the domain of the proofs, and
-	/// whether it proves that the frame never ran, as the docs of
-	/// [`ForwardOutcome::proves_undelivered`] and
-	/// [`ClusterError::proves_undelivered`] state it:
+	/// whether it proves that the frame never ran. The doc of
+	/// [`ForwardOutcome::proves_undelivered`] states the rule of an outcome,
+	/// and the cases of the fault deciders pin the rule of a fault:
 	///
 	/// - A peer's [`TransitStatus::Unavailable`] proves it.
-	/// - A refused connect, an answer from another identity, and an address
-	///   that the protocol cannot dial prove it.
-	/// - A local servlet's reply, a garbled reply, a peer's other statuses, and
-	///   each other fault can follow a frame that ran.
-	///
-	/// A reply that never came stands for each fault that can follow a frame
-	/// that ran, because a proof over each such fault runs past 25 minutes.
+	/// - A local servlet's reply, a garbled reply, and a peer's other statuses can follow a frame that ran.
+	/// - A fault proves it when its decider answers so.
 	fn any_answer() -> (Answer, bool) {
 		let status: TransitStatus = kani::any();
 		let response = ClusterWorkResponse { status, payload: None };
+		let undelivered: bool = kani::any();
 
 		match kani::any::<u8>() {
-			0 => (Ok(ForwardOutcome::Local(Vec::new())), false),
-			1 => (Ok(ForwardOutcome::PeerGarbled), false),
-			2 => (Ok(ForwardOutcome::Peer(response)), status == TransitStatus::Unavailable),
-			3 => (Err(ClusterError::ConnectFailed), true),
-			4 => (Err(ClusterError::PeerMismatch), true),
-			5 => (Err(ClusterError::InvalidAddress(Vec::new())), true),
-			_ => (Err(ClusterError::NoResponse), false),
+			0 => (Answer::Outcome(ForwardOutcome::Local(Vec::new())), false),
+			1 => (Answer::Outcome(ForwardOutcome::PeerGarbled), false),
+			2 => (
+				Answer::Outcome(ForwardOutcome::Peer(response)),
+				status == TransitStatus::Unavailable,
+			),
+			_ => (Answer::Fault { undelivered }, undelivered),
 		}
 	}
 
 	/// The selection that follows `selection` after `answer`, as the forward
 	/// loop of [`GatewayRuntimeCtx::handle_work`] reads each answer: an
 	/// outcome through [`ForwardOutcome::proves_undelivered`], and a fault
-	/// through [`ClusterError::proves_undelivered`].
+	/// through the answer of [`ClusterError::proves_undelivered`].
 	fn after_answer(selection: Selection, answer: &Answer) -> Option<Selection> {
 		let undelivered = match answer {
-			Ok(outcome) => outcome.proves_undelivered(),
-			Err(error) => error.proves_undelivered(),
+			Answer::Outcome(outcome) => outcome.proves_undelivered(),
+			Answer::Fault { undelivered } => *undelivered,
 		};
 
 		selection.after(undelivered)
@@ -745,8 +745,10 @@ mod proofs {
 
 			let (answer, never_ran) = any_answer();
 			let first = current == Selection::First;
-			let peer = matches!(answer, Ok(ForwardOutcome::Peer(_)));
-			let fault = answer.is_err();
+			let local = matches!(answer, Answer::Outcome(ForwardOutcome::Local(_)));
+			let garbled = matches!(answer, Answer::Outcome(ForwardOutcome::PeerGarbled));
+			let peer = matches!(answer, Answer::Outcome(ForwardOutcome::Peer(_)));
+			let fault = matches!(answer, Answer::Fault { .. });
 
 			kani::cover!(first && never_ran, "a first answer that proves the frame never ran");
 			kani::cover!(first && !never_ran, "a first answer after which the frame may have run");
@@ -755,14 +757,14 @@ mod proofs {
 				!first && !never_ran,
 				"an answer to the retry after which the frame may have run"
 			);
+			kani::cover!(local, "a local servlet's reply");
+			kani::cover!(garbled, "a garbled reply");
 			kani::cover!(peer && never_ran, "a peer that answers unavailable");
 			kani::cover!(peer && !never_ran, "a peer that answers another status");
 			kani::cover!(fault && never_ran, "a fault that proves the frame never ran");
 			kani::cover!(fault && !never_ran, "a fault that can follow a frame that ran");
 
 			selection = next(current, &answer);
-			core::mem::forget(answer);
-
 			assert!(selection.is_none() || never_ran);
 			assert!(selection.is_some() || !(first && never_ran));
 		}
@@ -778,27 +780,27 @@ mod proofs {
 		fails_over_once_and_only_when_the_frame_never_ran(after_answer);
 	}
 
-	/// The control: a forward that retries after a reply that never came, a
+	/// The control: a forward that retries after each fault, so also after a
 	/// fault that can follow a frame that ran, breaks the rule.
 	#[kani::proof]
 	#[kani::unwind(4)]
 	#[kani::should_panic]
-	fn a_forward_that_retries_after_a_reply_that_never_came_breaks_the_rule() {
+	fn a_forward_that_retries_after_each_fault_breaks_the_rule() {
 		fails_over_once_and_only_when_the_frame_never_ran(|selection: Selection, answer: &Answer| match answer {
-			Err(ClusterError::NoResponse) => selection.after(true),
-			_ => after_answer(selection, answer),
+			Answer::Fault { .. } => selection.after(true),
+			Answer::Outcome(_) => after_answer(selection, answer),
 		});
 	}
 
-	/// The control: a forward that settles at a refused connect, a fault that
-	/// proves the frame never ran, breaks the rule.
+	/// The control: a forward that settles at each fault, so also at a fault
+	/// that proves the frame never ran, breaks the rule.
 	#[kani::proof]
 	#[kani::unwind(4)]
 	#[kani::should_panic]
-	fn a_forward_that_settles_at_a_refused_connect_breaks_the_rule() {
+	fn a_forward_that_settles_at_each_fault_breaks_the_rule() {
 		fails_over_once_and_only_when_the_frame_never_ran(|selection: Selection, answer: &Answer| match answer {
-			Err(ClusterError::ConnectFailed) => selection.after(false),
-			_ => after_answer(selection, answer),
+			Answer::Fault { .. } => selection.after(false),
+			Answer::Outcome(_) => after_answer(selection, answer),
 		});
 	}
 

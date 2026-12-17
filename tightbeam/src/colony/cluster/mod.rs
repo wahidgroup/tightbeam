@@ -663,7 +663,7 @@ pub struct ClusterConfig {
 	///
 	/// The gateway refuses a stale or replayed registration or update frame
 	/// (CWE-294), and a second frame of one signer at one `order` inside the
-	/// window (README §5.7.1).
+	/// window.
 	pub control_freshness_window: Duration,
 	/// The gateway bind address, parsed through the protocol address `FromStr`.
 	/// `None` binds the protocol default. A stable address lets hives register

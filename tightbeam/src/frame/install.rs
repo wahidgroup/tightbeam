@@ -4,7 +4,7 @@
 //! A caller with its own hasher, cipher, or compressor, such as a browser
 //! client, builds a frame in steps. The caller hashes or transforms the body,
 //! then installs the result here. A step that installs a gated field refuses
-//! one the frame's version forbids, as the builder and the decoder do (§5.6).
+//! one the frame's version forbids, as the builder and the decoder do.
 //! [`InstallStep`] states the order of the steps.
 
 use core::fmt;
