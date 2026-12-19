@@ -231,6 +231,24 @@ impl TransportOffer {
 		self.initial_stream_credit = credit;
 		self
 	}
+
+	/// Returns the budgets that a server grants for this offer under `bound`,
+	/// which is its local ceiling or the grant of its authorizer. The grant is
+	/// the componentwise minimum of the request and `bound`, clamped to
+	/// [`MAX_MUX_SESSION_BUDGET`]. Without both a request and a bound, the
+	/// server grants none.
+	///
+	/// - The grant clamps before the accept carries it, so the accept equals
+	///   what the transport enforces and what the session receipt attests
+	///   (SSOT, CWE-770).
+	/// - The minimum with the request binds the client's countersignature to figures it asked for.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	fn grant_within(&self, bound: Option<MuxBudgets>) -> Option<MuxBudgets> {
+		match (self.requested_budgets, bound) {
+			(Some(requested), Some(bound)) => Some(requested.min(bound).clamped()),
+			_ => None,
+		}
+	}
 }
 
 /// Server transport capability accept for multiplexing.
@@ -258,6 +276,44 @@ pub struct TransportAccept {
 	/// is unmetered.
 	#[asn1(optional = "true")]
 	pub granted_budgets: Option<MuxBudgets>,
+}
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl TransportAccept {
+	/// Decides whether [`MuxSettings::for_client`] admits the grant of this
+	/// accept against `offer`, the mux offer that the client sent.
+	///
+	/// The grant of a conforming server, [`TransportOffer::grant_within`],
+	/// passes the first three checks.
+	///
+	/// # Errors
+	///
+	/// The first check that fails, in this order, names the refusal:
+	///
+	/// 1. [`GrantRefusal::Unsolicited`] -- the accept grants budgets the client never requested.
+	/// 2. [`GrantRefusal::BeyondCap`] -- the grant exceeds [`MAX_MUX_SESSION_BUDGET`] in either direction.
+	/// 3. [`GrantRefusal::BeyondRequest`] -- the grant exceeds the request in either direction.
+	/// 4. [`GrantRefusal::Withheld`] -- the client requested budgets and the accept grants none.
+	fn admit_grant(&self, offer: &TransportOffer) -> Result<(), GrantRefusal> {
+		let granted = self.granted_budgets;
+		let requested = offer.requested_budgets;
+		if granted.is_some() && requested.is_none() {
+			return Err(GrantRefusal::Unsolicited);
+		}
+		if granted.is_some_and(|granted| granted != granted.clamped()) {
+			return Err(GrantRefusal::BeyondCap);
+		}
+		if let (Some(granted), Some(requested)) = (granted, requested) {
+			if granted != granted.min(requested) {
+				return Err(GrantRefusal::BeyondRequest);
+			}
+		}
+		if granted.is_none() && requested.is_some() {
+			return Err(GrantRefusal::Withheld);
+		}
+
+		Ok(())
+	}
 }
 
 /// Negotiated multiplexing settings for one connection endpoint.
@@ -651,21 +707,13 @@ impl<'a> TransportNegotiation<'a> {
 			return None;
 		}
 
-		// The grant clamps here, before the accept carries it, so the accept
-		// equals what the transport enforces and what the session receipt
-		// attests (SSOT, CWE-770).
-		let granted_budgets = match (offer.requested_budgets, local.requested_budgets) {
-			(Some(requested), Some(ceiling)) => Some(requested.min(ceiling).clamped()),
-			_ => None,
-		};
-
 		let accept = TransportAccept {
 			mux: true,
 			max_peer_initiated_streams: local.max_peer_initiated_streams,
 			chunk_payload_size: local.chunk_payload_size,
 			credit_unit: clamp_credit_unit(local.credit_unit).get(),
 			initial_stream_credit: local.initial_stream_credit,
-			granted_budgets,
+			granted_budgets: offer.grant_within(local.requested_budgets),
 		};
 		Some((offer, accept))
 	}
@@ -700,15 +748,7 @@ impl<'a> TransportNegotiation<'a> {
 		};
 
 		let grant = authorizer.authorize(offer).await?;
-		// The grant takes the minimum with the request and then the session
-		// cap (SSOT, CWE-770). A grant beyond the request would bind the
-		// client's countersignature to figures it never asked for.
-		let granted_budgets = match (offer.requested_budgets, grant.budgets) {
-			(Some(requested), Some(granted)) => Some(granted.min(requested).clamped()),
-			_ => None,
-		};
-
-		accept.granted_budgets = granted_budgets;
+		accept.granted_budgets = offer.grant_within(grant.budgets);
 
 		let challenge = grant.challenge;
 		if challenge.is_some() && accept.granted_budgets.is_none() {
@@ -1035,20 +1075,7 @@ impl MuxSettings {
 			Some(offer) if offer.mux => offer,
 			_ => return Err(NegotiationError::UnsolicitedTransportAccept),
 		};
-		if accept.granted_budgets.is_some() && offer.requested_budgets.is_none() {
-			return Err(NegotiationError::UnsolicitedTransportAccept);
-		}
-		if accept.granted_budgets.is_some_and(|granted| granted != granted.clamped()) {
-			return Err(NegotiationError::BudgetBeyondCap);
-		}
-		if let (Some(granted), Some(requested)) = (accept.granted_budgets, offer.requested_budgets) {
-			if granted != granted.min(requested) {
-				return Err(NegotiationError::BudgetBeyondRequest);
-			}
-		}
-		if accept.granted_budgets.is_none() && offer.requested_budgets.is_some() {
-			return Err(NegotiationError::BudgetGrantWithheld);
-		}
+		accept.admit_grant(offer)?;
 
 		let settings = LocalRole::Client.mux_settings(offer, accept);
 		Ok(Some(settings))
@@ -1127,6 +1154,40 @@ impl From<AuthorizationRefusal> for NegotiationError {
 impl From<DerDecodeError> for NegotiationError {
 	fn from(e: DerDecodeError) -> Self {
 		Self::DerError(e)
+	}
+}
+
+/// The refusal of a client to the grant of a server's accept, which
+/// [`MuxSettings::for_client`] reports as the [`NegotiationError`] each
+/// variant names.
+///
+/// Each refusal is a plain tag, so a code proof reads it.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GrantRefusal {
+	/// The accept grants budgets the client never requested, reported as
+	/// [`NegotiationError::UnsolicitedTransportAccept`].
+	Unsolicited,
+	/// The grant exceeds [`MAX_MUX_SESSION_BUDGET`], reported as
+	/// [`NegotiationError::BudgetBeyondCap`].
+	BeyondCap,
+	/// The grant exceeds the request, reported as
+	/// [`NegotiationError::BudgetBeyondRequest`].
+	BeyondRequest,
+	/// The client requested budgets and the accept grants none, reported as
+	/// [`NegotiationError::BudgetGrantWithheld`].
+	Withheld,
+}
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl From<GrantRefusal> for NegotiationError {
+	fn from(refusal: GrantRefusal) -> Self {
+		match refusal {
+			GrantRefusal::Unsolicited => Self::UnsolicitedTransportAccept,
+			GrantRefusal::BeyondCap => Self::BudgetBeyondCap,
+			GrantRefusal::BeyondRequest => Self::BudgetBeyondRequest,
+			GrantRefusal::Withheld => Self::BudgetGrantWithheld,
+		}
 	}
 }
 
@@ -2280,5 +2341,386 @@ mod tests {
 				NegotiationError::BelowStrengthFloor,
 			),
 		}
+	}
+}
+
+/// Code proofs of the transport terms of one negotiation, which `cargo kani`
+/// runs over every client offer, every server configuration, and every grant
+/// of an authorizer.
+///
+/// A settlement token is opaque to these terms and its type holds a heap
+/// buffer, so each offer of the proofs carries none.
+#[cfg(all(kani, any(feature = "transport-cms", feature = "transport-hpke")))]
+mod proofs {
+	use core::ops::RangeInclusive;
+
+	use super::*;
+
+	/// Returns any budgets, or none.
+	fn any_budgets() -> Option<MuxBudgets> {
+		let budgets = MuxBudgets { client_to_server: kani::any(), server_to_client: kani::any() };
+		kani::any::<bool>().then_some(budgets)
+	}
+
+	/// Any transport offer that enables multiplexing and carries no settlement
+	/// token. A client offer and a server configuration both take this form.
+	fn any_mux_offer() -> TransportOffer {
+		TransportOffer {
+			mux: true,
+			max_peer_initiated_streams: kani::any(),
+			chunk_payload_size: kani::any(),
+			credit_unit: kani::any(),
+			initial_stream_credit: kani::any(),
+			requested_budgets: any_budgets(),
+			authorization: None,
+		}
+	}
+
+	/// The accept a server sends for `offer` under its configuration `local`,
+	/// before any authorizer runs.
+	fn accept_of(offer: &TransportOffer, local: &TransportOffer) -> TransportAccept {
+		let negotiation = TransportNegotiation { offer: Some(offer), local: Some(local) };
+		let Some((_, accept)) = negotiation.offered_accept() else {
+			unreachable!("an offer and a configuration that both enable multiplexing take an accept")
+		};
+
+		accept
+	}
+
+	/// The grant of a server under the rule of [`TransportAuthorizer`]: in
+	/// each direction the least of the request, the bound of the server, and
+	/// [`MAX_MUX_SESSION_BUDGET`]. A server grants nothing without both a
+	/// request and a bound.
+	fn rule_grant(requested: Option<MuxBudgets>, bound: Option<MuxBudgets>) -> Option<MuxBudgets> {
+		let (requested, bound) = (requested?, bound?);
+		let least = |asked: u64, allowed: u64| asked.min(allowed).min(MAX_MUX_SESSION_BUDGET);
+
+		Some(MuxBudgets {
+			client_to_server: least(requested.client_to_server, bound.client_to_server),
+			server_to_client: least(requested.server_to_client, bound.server_to_client),
+		})
+	}
+
+	/// Whether `kept`, the figure an end holds for an `advertised` figure,
+	/// keeps an advertised figure inside `range` and takes the nearer bound
+	/// for one outside it.
+	fn kept_inside<T: Ord + Copy>(advertised: T, kept: T, range: &RangeInclusive<T>) -> bool {
+		let (low, high) = (*range.start(), *range.end());
+		if advertised < low {
+			return kept == low;
+		}
+		if advertised > high {
+			return kept == high;
+		}
+
+		kept == advertised
+	}
+
+	/// The rule of the settings of the two ends of one negotiation, from the
+	/// docs of [`TransportOffer`] and [`MuxSettings`], as
+	/// [`LocalRole::mux_settings`] and its controls decide it, for any client
+	/// offer and any server configuration:
+	///
+	/// - Each end receives under the figures it advertised: the client under
+	///   its offer, and the server under its configuration.
+	/// - Each figure lies inside its clamp range, and a figure the range holds stays as advertised.
+	/// - The send figures of each end are the receive figures of the other.
+	/// - Both ends take the credit unit that the server configured, at least one byte.
+	/// - The client spends the grant from client to server and the server
+	///   meters it, and the reverse holds for the other grant.
+	///
+	/// So each end enforces what it advertised and respects what its peer
+	/// enforces.
+	fn the_two_ends_mirror_each_other(settings: impl Fn(LocalRole, &TransportOffer, &TransportAccept) -> MuxSettings) {
+		let offer = any_mux_offer();
+		let local = any_mux_offer();
+		let accept = accept_of(&offer, &local);
+		let grant = rule_grant(offer.requested_budgets, local.requested_budgets);
+
+		kani::cover!(
+			offer.max_peer_initiated_streams > MAX_MUX_STREAM_CAP,
+			"a client cap past the clamp"
+		);
+		kani::cover!(
+			local.chunk_payload_size < MIN_MUX_CHUNK_SIZE,
+			"a server chunk size below the floor"
+		);
+		kani::cover!(
+			offer.chunk_payload_size > MAX_MUX_CHUNK_SIZE,
+			"a client chunk size past the ceiling"
+		);
+		kani::cover!(
+			(MIN_MUX_CHUNK_SIZE..=MAX_MUX_CHUNK_SIZE).contains(&offer.chunk_payload_size),
+			"a client chunk size inside the range"
+		);
+		kani::cover!(local.credit_unit == 0, "a credit unit of 0");
+		kani::cover!(offer.initial_stream_credit == 0, "a client stream credit of 0");
+		kani::cover!(
+			local.initial_stream_credit > MAX_MUX_STREAM_CREDIT,
+			"a server stream credit past the clamp"
+		);
+		kani::cover!(grant.is_some(), "a grant");
+		kani::cover!(offer.requested_budgets.is_some() && grant.is_none(), "a request with no grant");
+
+		let client = settings(LocalRole::Client, &offer, &accept);
+		let server = settings(LocalRole::Server, &offer, &accept);
+
+		// 1. Each end receives under its own advertisement, inside the clamp.
+		let caps = 0..=MAX_MUX_STREAM_CAP;
+		let chunks = MIN_MUX_CHUNK_SIZE..=MAX_MUX_CHUNK_SIZE;
+		let credits = 1..=MAX_MUX_STREAM_CREDIT;
+		let units = 1..=u32::MAX;
+		assert!(kept_inside(offer.max_peer_initiated_streams, client.peer_initiated_cap, &caps));
+		assert!(kept_inside(local.max_peer_initiated_streams, server.peer_initiated_cap, &caps));
+		assert!(kept_inside(offer.chunk_payload_size, client.recv_chunk_size, &chunks));
+		assert!(kept_inside(local.chunk_payload_size, server.recv_chunk_size, &chunks));
+		assert!(kept_inside(offer.initial_stream_credit, client.initial_recv_credit, &credits));
+		assert!(kept_inside(local.initial_stream_credit, server.initial_recv_credit, &credits));
+		assert!(kept_inside(local.credit_unit, client.credit_unit.get(), &units));
+
+		// 2. Each end sends under the receive figures of the other.
+		assert!(client.local_initiated_cap == server.peer_initiated_cap);
+		assert!(server.local_initiated_cap == client.peer_initiated_cap);
+		assert!(client.send_chunk_size == server.recv_chunk_size);
+		assert!(server.send_chunk_size == client.recv_chunk_size);
+		assert!(client.initial_send_credit == server.initial_recv_credit);
+		assert!(server.initial_send_credit == client.initial_recv_credit);
+		assert!(client.credit_unit == server.credit_unit);
+
+		// 3. The sender of each direction spends its grant, and the other end
+		// meters it.
+		let client_to_server = grant.map(|grant| grant.client_to_server);
+		let server_to_client = grant.map(|grant| grant.server_to_client);
+		assert!(client.send_budget == client_to_server);
+		assert!(server.recv_budget == client_to_server);
+		assert!(server.send_budget == server_to_client);
+		assert!(client.recv_budget == server_to_client);
+	}
+
+	/// The settings of the two ends of a negotiation hold the rule of
+	/// [`the_two_ends_mirror_each_other`].
+	#[kani::proof]
+	fn the_settings_of_the_two_ends_mirror_each_other() {
+		the_two_ends_mirror_each_other(LocalRole::mux_settings);
+	}
+
+	/// The control: a server that sends chunks of the size it receives breaks
+	/// the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_server_that_sends_its_own_chunk_size_breaks_the_rule() {
+		the_two_ends_mirror_each_other(|role, offer, accept| {
+			let settings = role.mux_settings(offer, accept);
+			match role {
+				LocalRole::Client => settings,
+				LocalRole::Server => MuxSettings { send_chunk_size: settings.recv_chunk_size, ..settings },
+			}
+		});
+	}
+
+	/// The control: an end that admits each stream cap it advertised, past
+	/// [`MAX_MUX_STREAM_CAP`], breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn an_unclamped_stream_cap_breaks_the_rule() {
+		the_two_ends_mirror_each_other(|role, offer, accept| {
+			let settings = role.mux_settings(offer, accept);
+			let advertised = match role {
+				LocalRole::Client => offer.max_peer_initiated_streams,
+				LocalRole::Server => accept.max_peer_initiated_streams,
+			};
+
+			MuxSettings { peer_initiated_cap: advertised, ..settings }
+		});
+	}
+
+	/// The rule of the budget grant of one negotiation, from the docs of
+	/// [`TransportAuthorizer`] and [`MuxSettings::for_client`], as
+	/// [`TransportOffer::grant_within`] and [`TransportAccept::admit_grant`]
+	/// and their controls decide it, for any request, any ceiling of the
+	/// server, and any grant of an authorizer or none:
+	///
+	/// - The bound of the server is the grant of its authorizer, or its ceiling when it runs no authorizer.
+	/// - The server grants the budgets of [`rule_grant`] for the request under that bound.
+	/// - The client admits the accept, and refuses it with
+	///   [`GrantRefusal::Withheld`] exactly when it requested budgets and the
+	///   server had no bound.
+	fn the_client_admits_the_grant_of_the_server(
+		grant: impl Fn(&TransportOffer, Option<MuxBudgets>) -> Option<MuxBudgets>,
+		admit: impl Fn(&TransportAccept, &TransportOffer) -> Result<(), GrantRefusal>,
+	) {
+		let offer = any_mux_offer();
+		let local = any_mux_offer();
+		let authorized = kani::any::<bool>().then(any_budgets);
+		let mut accept = accept_of(&offer, &local);
+		if let Some(verdict) = authorized {
+			accept.granted_budgets = grant(&offer, verdict);
+		}
+
+		let requested = offer.requested_budgets;
+		let bound = authorized.unwrap_or(local.requested_budgets);
+		let withheld = requested.is_some() && bound.is_none();
+		let both = requested.zip(bound);
+
+		kani::cover!(
+			authorized.is_none() && bound.is_some(),
+			"a server that grants under its ceiling"
+		);
+		kani::cover!(
+			authorized.is_some() && bound.is_some(),
+			"a server that grants under its authorizer"
+		);
+		kani::cover!(withheld && authorized.is_none(), "a request to a server with no ceiling");
+		kani::cover!(withheld && authorized.is_some(), "a request that an authorizer grants nothing");
+		kani::cover!(requested.is_none(), "a client that requests no budgets");
+		kani::cover!(
+			both.is_some_and(|(requested, bound)| bound.client_to_server < requested.client_to_server),
+			"a bound below the request"
+		);
+		kani::cover!(
+			both.is_some_and(|(requested, bound)| requested.server_to_client < bound.server_to_client),
+			"a request below the bound"
+		);
+		kani::cover!(
+			both.is_some_and(|(requested, bound)| {
+				requested.client_to_server.min(bound.client_to_server) > MAX_MUX_SESSION_BUDGET
+			}),
+			"a grant past the session cap"
+		);
+
+		assert!(accept.granted_budgets == rule_grant(requested, bound));
+
+		let admitted = admit(&accept, &offer);
+		let refusal = withheld.then_some(GrantRefusal::Withheld);
+
+		kani::cover!(admitted.is_ok(), "a client that admits the grant");
+
+		assert!(admitted.err() == refusal);
+	}
+
+	/// A server and a client hold the rule of
+	/// [`the_client_admits_the_grant_of_the_server`].
+	#[kani::proof]
+	fn a_client_admits_each_grant_of_its_server() {
+		the_client_admits_the_grant_of_the_server(TransportOffer::grant_within, TransportAccept::admit_grant);
+	}
+
+	/// The control: a server that grants its whole bound, past the request,
+	/// breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_grant_past_the_request_breaks_the_rule() {
+		let grant = |offer: &TransportOffer, bound: Option<MuxBudgets>| {
+			let bound = offer.requested_budgets.and(bound);
+			bound.map(MuxBudgets::clamped)
+		};
+
+		the_client_admits_the_grant_of_the_server(grant, TransportAccept::admit_grant);
+	}
+
+	/// The control: a client that refuses a grant of its whole request breaks
+	/// the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_client_that_refuses_a_grant_of_its_whole_request_breaks_the_rule() {
+		let admit = |accept: &TransportAccept, offer: &TransportOffer| {
+			let whole = accept.granted_budgets.is_some() && accept.granted_budgets == offer.requested_budgets;
+			if whole {
+				return Err(GrantRefusal::BeyondRequest);
+			}
+
+			accept.admit_grant(offer)
+		};
+
+		the_client_admits_the_grant_of_the_server(TransportOffer::grant_within, admit);
+	}
+
+	/// The rule of the verdict of a client on any accept, from the doc of
+	/// [`TransportAccept::admit_grant`], as it and its control decide it. The
+	/// first of these that holds names the refusal, and the client admits the
+	/// accept when none holds:
+	///
+	/// 1. The accept grants budgets and the client requested none.
+	/// 2. The grant passes [`MAX_MUX_SESSION_BUDGET`] in either direction.
+	/// 3. The grant passes the request in either direction.
+	/// 4. The client requested budgets and the accept grants none.
+	fn the_client_refuses_each_grant_that_departs_from_its_offer(
+		admit: impl Fn(&TransportAccept, &TransportOffer) -> Result<(), GrantRefusal>,
+	) {
+		let offer = any_mux_offer();
+		let accept = TransportAccept {
+			mux: true,
+			max_peer_initiated_streams: kani::any(),
+			chunk_payload_size: kani::any(),
+			credit_unit: kani::any(),
+			initial_stream_credit: kani::any(),
+			granted_budgets: any_budgets(),
+		};
+
+		let granted = accept.granted_budgets;
+		let requested = offer.requested_budgets;
+
+		let past_cap = |budgets: MuxBudgets| {
+			let client_to_server = budgets.client_to_server > MAX_MUX_SESSION_BUDGET;
+			let server_to_client = budgets.server_to_client > MAX_MUX_SESSION_BUDGET;
+			(client_to_server, server_to_client)
+		};
+		let past_request = |(granted, requested): (MuxBudgets, MuxBudgets)| {
+			let client_to_server = granted.client_to_server > requested.client_to_server;
+			let server_to_client = granted.server_to_client > requested.server_to_client;
+			(client_to_server, server_to_client)
+		};
+
+		let either = |(one, other): (bool, bool)| one || other;
+		let beyond_cap = granted.map(past_cap);
+		let beyond_request = granted.zip(requested).map(past_request);
+
+		let rule = if granted.is_some() && requested.is_none() {
+			Err(GrantRefusal::Unsolicited)
+		} else if beyond_cap.is_some_and(either) {
+			Err(GrantRefusal::BeyondCap)
+		} else if beyond_request.is_some_and(either) {
+			Err(GrantRefusal::BeyondRequest)
+		} else if granted.is_none() && requested.is_some() {
+			Err(GrantRefusal::Withheld)
+		} else {
+			Ok(())
+		};
+
+		kani::cover!(rule == Ok(()) && granted.is_some(), "a grant inside the request");
+		kani::cover!(rule == Ok(()) && granted.is_none(), "no request and no grant");
+		kani::cover!(rule == Err(GrantRefusal::Unsolicited), "an unsolicited grant");
+		kani::cover!(beyond_cap == Some((true, false)), "a grant past the cap from the client alone");
+		kani::cover!(beyond_cap == Some((false, true)), "a grant past the cap to the client alone");
+		kani::cover!(
+			rule == Err(GrantRefusal::BeyondRequest) && beyond_request == Some((true, false)),
+			"a grant past the request from the client alone"
+		);
+		kani::cover!(
+			rule == Err(GrantRefusal::BeyondRequest) && beyond_request == Some((false, true)),
+			"a grant past the request to the client alone"
+		);
+		kani::cover!(rule == Err(GrantRefusal::Withheld), "a withheld grant");
+
+		assert!(admit(&accept, &offer) == rule);
+	}
+
+	/// The verdict of a client holds the rule of
+	/// [`the_client_refuses_each_grant_that_departs_from_its_offer`].
+	#[kani::proof]
+	fn a_client_refuses_each_grant_that_departs_from_its_offer() {
+		the_client_refuses_each_grant_that_departs_from_its_offer(TransportAccept::admit_grant);
+	}
+
+	/// The control: a client that reads the grant from the server to the
+	/// client alone breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_client_that_reads_one_direction_of_the_grant_breaks_the_rule() {
+		the_client_refuses_each_grant_that_departs_from_its_offer(|accept, offer| {
+			let one_way = |granted: MuxBudgets| MuxBudgets { client_to_server: 0, ..granted };
+			let narrowed = TransportAccept { granted_budgets: accept.granted_budgets.map(one_way), ..*accept };
+			narrowed.admit_grant(offer)
+		});
 	}
 }

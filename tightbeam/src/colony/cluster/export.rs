@@ -317,8 +317,7 @@ pub trait ExportGate: Send + Sync {
 	/// - `planes`: the two federation trust planes, for a gate that reuses the
 	///   first-party classifier ([`TrustPlanes::classify_session`]) beside its
 	///   own rules.
-	/// - `relayed`: `true` when the request already spent relay budget, so it
-	///   entered through a peer gateway.
+	/// - `relayed`: `true` when the request already spent relay budget, so it entered through a peer gateway.
 	fn evaluate(
 		&self,
 		target: &Urn<'_>,
@@ -660,11 +659,49 @@ impl<'a> TrustPlanes<'a> {
 	}
 }
 
+/// The export fixtures that the tests of the cluster share.
+#[cfg(test)]
+pub(crate) mod fixtures {
+	use std::sync::Arc;
+
+	use super::{ExportGate, TrustPlanes};
+	use crate::policy::{SessionContext, TransitStatus};
+	use crate::urn::Urn;
+
+	/// An export gate that answers every target with the status it holds.
+	///
+	/// The crate holds no house export gate, so a gate is an implementor's
+	/// own.
+	pub(crate) struct GateAnswering(pub(crate) TransitStatus);
+
+	impl GateAnswering {
+		/// The gate that answers `status`, as the gate list of a policy holds
+		/// it.
+		pub(crate) fn shared(status: TransitStatus) -> Arc<dyn ExportGate> {
+			Arc::new(Self(status))
+		}
+	}
+
+	impl ExportGate for GateAnswering {
+		fn evaluate(
+			&self,
+			_target: &Urn<'_>,
+			_session: &SessionContext,
+			_planes: &TrustPlanes<'_>,
+			_relayed: bool,
+		) -> TransitStatus {
+			self.0
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::panic::{catch_unwind, AssertUnwindSafe};
+	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::Arc;
 
+	use super::fixtures::GateAnswering;
 	use super::*;
 	use crate::colony::urn::ColonyNamespace;
 	use crate::tb_cases;
@@ -780,6 +817,70 @@ mod tests {
 	fn first_party_rejects_anonymous_session() {
 		let planes = no_planes();
 		assert_eq!(planes.classify_session(&SessionContext::default()), Party::Untrusted);
+	}
+
+	/// What one plane store holds of the caller.
+	#[derive(Debug, Clone, Copy)]
+	enum Holding {
+		/// The plane has no store.
+		Absent,
+		/// The store holds the key of the caller.
+		Holds,
+		/// The store holds another key alone.
+		Misses,
+	}
+
+	impl Holding {
+		/// The certificate that a store of this holding anchors for a caller
+		/// that presents `caller`, or `None` for no store.
+		fn anchor(self, caller: &Certificate) -> Option<Certificate> {
+			match self {
+				Self::Absent => None,
+				Self::Holds => Some(caller.clone()),
+				Self::Misses => Some(foreign_certificate()),
+			}
+		}
+	}
+
+	/// The address of `store`, so that two borrows of one store compare equal.
+	fn address(store: Option<&dyn CertificateTrust>) -> Option<*const ()> {
+		store.map(|store| core::ptr::from_ref(store).cast::<()>())
+	}
+
+	/// What the hive store and the peer store hold of the caller, and the
+	/// party that the caller classifies as.
+	type Placed = (Holding, Holding, Party);
+
+	// The peer store wins, a caller is the first party only when the hive
+	// store alone holds it, and a caller that no store holds is untrusted.
+	// Each party verifies on the store of its own plane, and an untrusted
+	// caller verifies on none.
+	tb_cases! {
+		fn a_caller_classifies_and_verifies_by_the_stores_that_hold_it((hive, peer, party): Placed) {
+			let caller = TestCertificate::insecure_fixed();
+			let boundary = Boundary::of(None, hive.anchor(&caller).as_ref(), peer.anchor(&caller).as_ref());
+			let planes = boundary.planes();
+			let plane_store = match party {
+				Party::FirstParty => boundary.hive.as_deref(),
+				Party::Peer => boundary.peer.as_deref(),
+				Party::Untrusted => None,
+			};
+
+			assert_eq!(planes.classify(Some(&caller)), party);
+			assert_eq!(planes.classify_session(&session_of(&caller)), party);
+			assert_eq!(address(planes.store(party)), address(plane_store));
+		}
+		cases {
+			no_store => (Holding::Absent, Holding::Absent, Party::Untrusted),
+			peer_holds => (Holding::Absent, Holding::Holds, Party::Peer),
+			peer_misses => (Holding::Absent, Holding::Misses, Party::Untrusted),
+			hive_holds => (Holding::Holds, Holding::Absent, Party::FirstParty),
+			both_hold => (Holding::Holds, Holding::Holds, Party::Peer),
+			hive_holds_and_peer_misses => (Holding::Holds, Holding::Misses, Party::FirstParty),
+			hive_misses => (Holding::Misses, Holding::Absent, Party::Untrusted),
+			hive_misses_and_peer_holds => (Holding::Misses, Holding::Holds, Party::Peer),
+			both_miss => (Holding::Misses, Holding::Misses, Party::Untrusted),
+		}
 	}
 
 	/// The boundary of `exported` over `planes`, with no grant and no gate.
@@ -969,6 +1070,144 @@ mod tests {
 			a_named_target => (vec![Arc::new(GrantTarget)], "ledger", true),
 			an_unnamed_target => (vec![Arc::new(GrantTarget)], "ping", false),
 			no_grants => (Vec::new(), "ledger", false),
+		}
+	}
+
+	/// A grant that answers every ask with the answer it holds, and records
+	/// that it was asked.
+	///
+	/// The crate holds no house grant, so a grant is an implementor's own.
+	struct ScriptedGrant {
+		answer: bool,
+		asked: AtomicBool,
+	}
+
+	impl ScriptedGrant {
+		/// A grant that answers `answer`, with no ask recorded.
+		fn answering(answer: bool) -> Self {
+			Self { answer, asked: AtomicBool::new(false) }
+		}
+	}
+
+	impl ExportGrant for ScriptedGrant {
+		fn grants(&self, _target: &Urn<'_>, _session: &SessionContext, _relayed: bool) -> bool {
+			self.asked.store(true, Ordering::Relaxed);
+			self.answer
+		}
+	}
+
+	/// One cell of the verdict table.
+	#[derive(Debug, Clone, Copy)]
+	struct VerdictCell {
+		/// Whether the list exports the target.
+		exported: bool,
+		/// Whether a relay carried the request.
+		relayed: bool,
+		/// The party of the session.
+		party: Party,
+		/// The answer of the one grant.
+		granted: bool,
+		/// The answer of the one gate, and `None` for no gate.
+		gate: Option<TransitStatus>,
+	}
+
+	impl VerdictCell {
+		/// Every cell of the table.
+		fn every() -> Vec<Self> {
+			let parties = [Party::FirstParty, Party::Peer, Party::Untrusted];
+			let gates = [
+				None,
+				Some(TransitStatus::Ok),
+				Some(TransitStatus::PermissionDenied),
+				Some(TransitStatus::Unknown),
+			];
+
+			let mut cells = Vec::new();
+			for exported in [false, true] {
+				for relayed in [false, true] {
+					for party in parties {
+						for granted in [false, true] {
+							for gate in gates {
+								cells.push(Self { exported, relayed, party, granted, gate });
+							}
+						}
+					}
+				}
+			}
+
+			cells
+		}
+
+		/// The verdict that the rule of the module doc gives this cell, beside
+		/// whether the grant is asked:
+		///
+		/// 1. The list passes an exported target and an origin request of the first party.
+		/// 2. The grant is asked when the list refuses, and a target that
+		///    neither passes is refused with `PermissionDenied`.
+		/// 3. A passed target meets the gate, whose `Unknown` answer reads as `Internal`.
+		fn expected(self) -> (Result<ExportDecision, TransitStatus>, bool) {
+			let listed = self.exported || (!self.relayed && self.party == Party::FirstParty);
+			let asked = !listed;
+			if !listed && !self.granted {
+				return (Err(TransitStatus::PermissionDenied), asked);
+			}
+
+			let decision = if listed {
+				ExportDecision::Allowed
+			} else {
+				ExportDecision::Granted
+			};
+			let verdict = match self.gate {
+				None | Some(TransitStatus::Ok) => Ok(decision),
+				Some(TransitStatus::Unknown) => Err(TransitStatus::Internal),
+				Some(refusal) => Err(refusal),
+			};
+
+			(verdict, asked)
+		}
+	}
+
+	/// Every cell of export, relay, party, grant, and gate gets the verdict of
+	/// the module rule: an allow source passes the target, and no gate refuses
+	/// it. The grant is asked only when the list refuses.
+	#[test]
+	fn every_cell_of_the_verdict_meets_the_module_rule() {
+		let (hive, peer) = (TestCertificate::insecure_fixed(), foreign_certificate());
+		let boundary = Boundary::of(Some(&["ping"]), Some(&hive), Some(&peer));
+		let exported = boundary.exported.as_ref().map(|list| list as &dyn ExportAllowlist);
+		let cells = VerdictCell::every();
+		assert_eq!(cells.len(), 96);
+
+		for cell in cells {
+			// 1. The planes place the session as the party of the cell.
+			let session = match cell.party {
+				Party::FirstParty => session_of(&hive),
+				Party::Peer => session_of(&peer),
+				Party::Untrusted => SessionContext::default(),
+			};
+			assert_eq!(boundary.planes().classify_session(&session), cell.party);
+
+			// 2. The policy holds the one grant of the cell and its gate.
+			let grant = Arc::new(ScriptedGrant::answering(cell.granted));
+			let grants = [Arc::clone(&grant) as Arc<dyn ExportGrant>];
+			let gates: Vec<Arc<dyn ExportGate>> = cell.gate.into_iter().map(GateAnswering::shared).collect();
+			let policy = ExportPolicy {
+				scope: ExportScope(exported),
+				planes: boundary.planes(),
+				grants: &grants,
+				gates: &gates,
+			};
+
+			// 3. The policy answers a target that the list exports or omits.
+			let target = if cell.exported {
+				servlet("ping")
+			} else {
+				servlet("ledger")
+			};
+
+			let verdict = policy.verdict(&target, &session, cell.relayed);
+			let asked = grant.asked.load(Ordering::Relaxed);
+			assert_eq!((verdict, asked), cell.expected(), "{cell:?}");
 		}
 	}
 

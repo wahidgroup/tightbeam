@@ -7,7 +7,7 @@ use crate::colony::cluster::runtime::bounds::{ColonyDialProtocol, GatewayRuntime
 use crate::colony::cluster::runtime::hop::{HivePlane, Hop, PeerPlane};
 use crate::colony::cluster::servlet_registry::RoutePlane;
 use crate::colony::cluster::{ClusterConfig, ClusterError, DialTarget, HopBudget, ServletEntry, ServletRegistry};
-use crate::colony::protocol::{ClusterRequest, ReplyForm};
+use crate::colony::protocol::ReplyForm;
 use crate::colony::urn::ServletTypeKey;
 use crate::colony::work::{ClusterWorkRequest, ClusterWorkResponse};
 use crate::decode;
@@ -82,12 +82,13 @@ impl RoutePlane {
 	/// - A local servlet receives the client's frame on the hive trust plane:
 	///   the frame `frame_cache` holds, or the decode of `payload`.
 	/// - A peer gateway receives `payload` as a Work envelope with `budget`
-	///   decremented, on the peer trust plane.
+	///   decremented, on the peer trust plane. The payload encodes into the
+	///   envelope from the bytes the gateway received.
 	async fn deliver<P: ColonyDialProtocol>(
 		&self,
 		hop: Hop<'_, P>,
 		servlet_type: &Urn<'static>,
-		payload: Vec<u8>,
+		payload: &(impl AsRef<[u8]> + ?Sized),
 		budget: HopBudget,
 		frame_cache: &mut Option<Frame>,
 	) -> Result<Frame, ClusterError> {
@@ -95,13 +96,13 @@ impl RoutePlane {
 			Self::Hive { .. } => {
 				let frame = match frame_cache.take() {
 					Some(frame) => frame,
-					None => decode(&payload)?,
+					None => decode(payload)?,
 				};
 				hop.deliver_frame(frame).await
 			}
 			Self::Peer { .. } => {
-				let work = budget.relayed_work(servlet_type.clone(), payload);
-				let envelope = encode(&ClusterRequest::Work(work))?;
+				let work = budget.relayed_work(servlet_type, payload)?;
+				let envelope = work.alternative()?;
 				hop.deliver_envelope(envelope).await
 			}
 		}
@@ -151,14 +152,33 @@ enum Selection {
 }
 
 impl Selection {
-	/// The selection that follows an attempt under this one. `undelivered`
-	/// is whether the answer of the attempt proves that the frame never ran,
-	/// and `None` settles the forward with that answer.
-	fn after(self, undelivered: bool) -> Option<Self> {
+	/// The selection that follows `answer`, the answer of an attempt under
+	/// this one. `None` settles the forward with that answer.
+	///
+	/// Only the pheromone choice retries, and only after an answer that proves
+	/// that the frame never ran, so the frame runs at most once.
+	fn after<E: ForwardFault>(self, answer: &Result<ForwardOutcome, E>) -> Option<Self> {
+		let undelivered = match answer {
+			Ok(outcome) => outcome.proves_undelivered(),
+			Err(fault) => fault.proves_undelivered(),
+		};
+
 		match self {
 			Self::First if undelivered => Some(Self::Retry),
 			Self::First | Self::Retry => None,
 		}
+	}
+}
+
+/// A fault of one forward attempt, as [`Selection::after`] reads it.
+trait ForwardFault {
+	/// Whether the fault proves that the frame never ran.
+	fn proves_undelivered(&self) -> bool;
+}
+
+impl ForwardFault for ClusterError {
+	fn proves_undelivered(&self) -> bool {
+		ClusterError::proves_undelivered(self)
 	}
 }
 
@@ -263,16 +283,15 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 	///
 	/// `frame_cache` holds the frame that admission decoded from `payload`. A
 	/// local forward consumes it, so the first local attempt adds no parse. A
-	/// retry on a second local route decodes its copy of the payload again.
+	/// retry on a second local route decodes the payload again.
 	async fn forward_attempt(
 		&self,
 		choice: &RouteChoice,
 		servlet_type: &Urn<'static>,
-		payload: impl Into<Vec<u8>>,
+		payload: &(impl AsRef<[u8]> + ?Sized),
 		budget: HopBudget,
 		frame_cache: &mut Option<Frame>,
 	) -> Result<ForwardOutcome, ClusterError> {
-		let payload: Vec<u8> = payload.into();
 		let hop = choice.hop(&self.hive_plane, &self.peer_plane);
 
 		let reply = choice.plane.deliver(hop, servlet_type, payload, budget, frame_cache).await?;
@@ -346,7 +365,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 
 		let mut frame_cache = Some(client_frame);
 		let servlet_type = request.servlet_type;
-		let mut attempt_payload = request.payload;
+		let payload = request.payload;
 		let mut selection = Selection::First;
 		let mut excluded: Option<Arc<[u8]>> = None;
 
@@ -366,12 +385,12 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 				}
 			};
 
-			// The forward consumes its payload, so the loop keeps a copy while
-			// a retry is open.
-			let retry_payload = (selection == Selection::First).then(|| attempt_payload.clone());
+			// Each attempt lends the payload, so a retry sends the bytes of the
+			// first attempt.
 			let forward_result = self
-				.forward_attempt(&choice, &servlet_type, attempt_payload, budget, &mut frame_cache)
+				.forward_attempt(&choice, &servlet_type, &payload, budget, &mut frame_cache)
 				.await;
+			let next = selection.after(&forward_result);
 
 			// The outcome feeds the pheromone scores, which steer selection
 			// toward instances that answer and away from those that fail.
@@ -380,15 +399,12 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 					// A live peer that cannot serve the type takes the same
 					// bounded failover as a fault before the write, so the
 					// trail weakens and the next-best one gets the retry.
-					let undelivered = outcome.proves_undelivered();
-					let next = selection.after(undelivered);
-					if let (Some(next), Some(retry)) = (next, retry_payload) {
+					if let Some(next) = next {
 						let status = outcome.status();
 						let registry = &self.servlet_registry;
 						registry.work_trail_weaken(&choice.route_key, status, &self.config, trace)?;
 
 						excluded = Some(choice.route_key);
-						attempt_payload = retry;
 						selection = next;
 						continue;
 					}
@@ -401,13 +417,10 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 					// A trail that proved the frame never ran weakens at once,
 					// and a frame that may have run goes back to the caller as
 					// a failure, so it runs at most once.
-					let undelivered = error.proves_undelivered();
-					let next = selection.after(undelivered);
-					if let (Some(next), Some(retry)) = (next, retry_payload) {
+					if let Some(next) = next {
 						let registry = &self.servlet_registry;
 						registry.work_trail_weaken(&choice.route_key, status, &self.config, trace)?;
 						excluded = Some(choice.route_key);
-						attempt_payload = retry;
 						selection = next;
 						continue;
 					}
@@ -670,22 +683,30 @@ mod tests {
 /// Code proofs of the selection of a work forward, which `cargo kani` runs
 /// over every run of answers.
 ///
-/// A proof that holds a [`ClusterError`] stalls in CBMC past 40 minutes, so a
-/// fault reads as the answer of [`ClusterError::proves_undelivered`]. The
-/// `proves_undelivered_of` cases of the cluster errors and the
-/// `proves_unsent_of` cases of the transport errors pin that answer.
+/// - A proof that holds a [`ClusterError`] stalls in CBMC past 40 minutes,
+///   so the proofs run [`Selection::after`] over a stand-in fault that
+///   carries the answer of [`ClusterError::proves_undelivered`].
+/// - The `proves_undelivered_of` cases of the cluster errors and the
+///   `proves_unsent_of` cases of the transport errors pin that answer.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
 
-	/// The answer of one forward attempt, as the forward loop reads it.
-	enum Answer {
-		/// The outcome of an answered forward.
-		Outcome(ForwardOutcome),
-		/// A fault of the forward, and whether it proves that the frame never
-		/// ran, as [`ClusterError::proves_undelivered`] decides it.
-		Fault { undelivered: bool },
+	/// A fault of one forward attempt in the domain of the proofs, which
+	/// carries the answer of [`ClusterError::proves_undelivered`].
+	struct Fault {
+		/// Whether the fault proves that the frame never ran.
+		undelivered: bool,
 	}
+
+	impl ForwardFault for Fault {
+		fn proves_undelivered(&self) -> bool {
+			self.undelivered
+		}
+	}
+
+	/// The answer of one forward attempt, as the forward loop holds it.
+	type Answer = Result<ForwardOutcome, Fault>;
 
 	/// Any answer of one forward attempt in the domain of the proofs, and
 	/// whether it proves that the frame never ran. The doc of
@@ -701,38 +722,22 @@ mod proofs {
 		let undelivered: bool = kani::any();
 
 		match kani::any::<u8>() {
-			0 => (Answer::Outcome(ForwardOutcome::Local(Vec::new())), false),
-			1 => (Answer::Outcome(ForwardOutcome::PeerGarbled), false),
-			2 => (
-				Answer::Outcome(ForwardOutcome::Peer(response)),
-				status == TransitStatus::Unavailable,
-			),
-			_ => (Answer::Fault { undelivered }, undelivered),
+			0 => (Ok(ForwardOutcome::Local(Vec::new())), false),
+			1 => (Ok(ForwardOutcome::PeerGarbled), false),
+			2 => (Ok(ForwardOutcome::Peer(response)), status == TransitStatus::Unavailable),
+			_ => (Err(Fault { undelivered }), undelivered),
 		}
 	}
 
-	/// The selection that follows `selection` after `answer`, as the forward
-	/// loop of [`GatewayRuntimeCtx::handle_work`] reads each answer: an
-	/// outcome through [`ForwardOutcome::proves_undelivered`], and a fault
-	/// through the answer of [`ClusterError::proves_undelivered`].
-	fn after_answer(selection: Selection, answer: &Answer) -> Option<Selection> {
-		let undelivered = match answer {
-			Answer::Outcome(outcome) => outcome.proves_undelivered(),
-			Answer::Fault { undelivered } => *undelivered,
-		};
-
-		selection.after(undelivered)
-	}
-
-	/// The rule of the selection of a work forward over any run of answers, as
-	/// [`after_answer`] and its controls decide it:
+	/// The rule of the selection of a work forward over any run of answers:
 	///
 	/// - A forward runs at most two attempts: the pheromone choice and one retry.
 	/// - An attempt after the first follows only an answer that proves that the frame never ran.
 	/// - A first answer that proves that the frame never ran takes the retry.
 	///
 	/// So the frame runs at most once, and a frame that never ran fails over
-	/// once.
+	/// once. The proof reads each answer through [`Selection::after`], as the
+	/// forward loop does, and each control reads it through a broken stand-in.
 	fn fails_over_once_and_only_when_the_frame_never_ran(next: impl Fn(Selection, &Answer) -> Option<Selection>) {
 		let mut selection = Some(Selection::First);
 		let mut attempts = 0;
@@ -745,10 +750,10 @@ mod proofs {
 
 			let (answer, never_ran) = any_answer();
 			let first = current == Selection::First;
-			let local = matches!(answer, Answer::Outcome(ForwardOutcome::Local(_)));
-			let garbled = matches!(answer, Answer::Outcome(ForwardOutcome::PeerGarbled));
-			let peer = matches!(answer, Answer::Outcome(ForwardOutcome::Peer(_)));
-			let fault = matches!(answer, Answer::Fault { .. });
+			let local = matches!(answer, Ok(ForwardOutcome::Local(_)));
+			let garbled = matches!(answer, Ok(ForwardOutcome::PeerGarbled));
+			let peer = matches!(answer, Ok(ForwardOutcome::Peer(_)));
+			let fault = answer.is_err();
 
 			kani::cover!(first && never_ran, "a first answer that proves the frame never ran");
 			kani::cover!(first && !never_ran, "a first answer after which the frame may have run");
@@ -777,7 +782,7 @@ mod proofs {
 	#[kani::proof]
 	#[kani::unwind(4)]
 	fn a_forward_retries_once_and_only_after_an_undelivered_answer() {
-		fails_over_once_and_only_when_the_frame_never_ran(after_answer);
+		fails_over_once_and_only_when_the_frame_never_ran(Selection::after);
 	}
 
 	/// The control: a forward that retries after each fault, so also after a
@@ -787,8 +792,8 @@ mod proofs {
 	#[kani::should_panic]
 	fn a_forward_that_retries_after_each_fault_breaks_the_rule() {
 		fails_over_once_and_only_when_the_frame_never_ran(|selection: Selection, answer: &Answer| match answer {
-			Answer::Fault { .. } => selection.after(true),
-			Answer::Outcome(_) => after_answer(selection, answer),
+			Err(_) => selection.after::<Fault>(&Err(Fault { undelivered: true })),
+			Ok(_) => selection.after(answer),
 		});
 	}
 
@@ -799,8 +804,8 @@ mod proofs {
 	#[kani::should_panic]
 	fn a_forward_that_settles_at_each_fault_breaks_the_rule() {
 		fails_over_once_and_only_when_the_frame_never_ran(|selection: Selection, answer: &Answer| match answer {
-			Answer::Fault { .. } => selection.after(false),
-			Answer::Outcome(_) => after_answer(selection, answer),
+			Err(_) => selection.after::<Fault>(&Err(Fault { undelivered: false })),
+			Ok(_) => selection.after(answer),
 		});
 	}
 
@@ -811,7 +816,7 @@ mod proofs {
 	#[kani::should_panic]
 	fn a_retry_that_takes_a_retry_of_its_own_breaks_the_rule() {
 		fails_over_once_and_only_when_the_frame_never_ran(|_: Selection, answer: &Answer| {
-			after_answer(Selection::First, answer)
+			Selection::First.after(answer)
 		});
 	}
 }

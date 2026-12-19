@@ -215,11 +215,11 @@ mod tests {
 #[cfg(all(test, tightbeam_loom))]
 mod loom_models {
 	use std::collections::HashSet;
-	use std::sync::Mutex;
 
 	use loom::thread::{self, JoinHandle};
 
 	use super::*;
+	use crate::testing::loom_model::{joined, outcomes_of};
 
 	/// The stream ceiling of the reassemblies under test, past every payload.
 	const CEILING: usize = 100;
@@ -245,11 +245,6 @@ mod loom_models {
 		thread::spawn(move || drop(reassembly))
 	}
 
-	/// Waits for `handle` and returns the output of its thread.
-	fn joined<T>(handle: JoinHandle<T>) -> T {
-		handle.join().expect("the model thread finishes")
-	}
-
 	/// Two appends that together pass the connection ceiling race, and the
 	/// budget admits one of them and holds its bytes alone.
 	#[test]
@@ -271,9 +266,7 @@ mod loom_models {
 	/// append alone. The race reaches both outcomes.
 	#[test]
 	fn a_release_racing_an_append_keeps_the_charge_of_the_append() {
-		let outcomes = Arc::new(Mutex::new(HashSet::new()));
-		let seen = Arc::clone(&outcomes);
-		loom::model(move || {
+		let outcomes = outcomes_of(|| {
 			let budget = Arc::new(ReassemblyBudget::with_ceiling(8));
 			let (held, _) = append(&budget, 5);
 			let releasing = spawn_drop(held);
@@ -286,11 +279,9 @@ mod loom_models {
 				0
 			};
 			assert_eq!(budget.used(), charged);
-
-			seen.lock().expect("no model thread panics").insert(admitted);
+			admitted
 		});
 
-		let outcomes = outcomes.lock().expect("no model thread panics");
-		assert_eq!(*outcomes, HashSet::from([true, false]));
+		assert_eq!(outcomes, HashSet::from([true, false]));
 	}
 }

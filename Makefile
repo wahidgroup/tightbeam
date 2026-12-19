@@ -158,9 +158,9 @@ loom:
 	@echo "Running the loom models..."
 	RUSTFLAGS="--cfg tightbeam_loom" cargo test --package tightbeam-rs --lib --release --target-dir target/loom -- loom_models::
 
-# The code proofs build with the TCP framing, one handshake protocol, and the
-# colony.
-PROOF_FEATURES := tcp,transport-hpke,colony
+# The code proofs build with the TCP framing, one handshake protocol, the
+# colony, and the bound of the decompression.
+PROOF_FEATURES := tcp,transport-hpke,colony,compress
 
 proofs: setup
 	@echo "Running the code proofs..."

@@ -12,8 +12,11 @@ use crate::der::{Encode, EncodeValue, FixedTag, Length, Tag, TagMode, TagNumber,
 use crate::policy::TransitStatus;
 use crate::urn::Urn;
 use crate::utils::{decode, encode};
-use crate::wire::{octets_ref, wire_sequence};
+use crate::wire::{default_field, octets_ref, wire_sequence};
 use crate::{Beamable, TightBeamError};
+
+#[cfg(feature = "colony")]
+use crate::der::asn1::OctetStringRef;
 
 /// The context tag of the `Work` alternative of `ClusterRequest`.
 const WORK_ALTERNATIVE: TagNumber = TagNumber::N2;
@@ -99,7 +102,7 @@ impl ClusterWorkRequest {
 	/// # Ok::<(), tightbeam::TightBeamError>(())
 	/// ```
 	pub fn transport_frame(servlet_type: Urn<'static>, work: &Frame) -> Result<Frame, TightBeamError> {
-		let lent = LentWork { servlet_type: &servlet_type, payload: FrameOctets(work) };
+		let lent = LentWork::origin(&servlet_type, FrameOctets(work));
 		lent.wrapped(work.metadata().id())
 	}
 
@@ -120,24 +123,42 @@ impl ClusterWorkRequest {
 		der: &(impl AsRef<[u8]> + ?Sized),
 	) -> Result<Frame, TightBeamError> {
 		let der = der.as_ref();
-		let lent = LentWork { servlet_type: &servlet_type, payload: octets_ref(der)? };
+		let lent = LentWork::origin(&servlet_type, octets_ref(der)?);
 		lent.wrapped(Frame::id_in(der)?)
 	}
 }
 
-/// Origin work as `ClusterRequest::Work` carries it, with the payload lent in
-/// place of the bytes that [`ClusterWorkRequest::payload`] owns.
+/// Work as `ClusterRequest::Work` carries it, with the payload lent in place
+/// of the bytes that [`ClusterWorkRequest::payload`] owns.
 ///
-/// It encodes the layout that `wire_sequence!` gives [`ClusterWorkRequest`],
-/// with the origin budget, which the wire omits as the `DEFAULT`. The macro
-/// encodes the owned type alone, and
-/// `a_transport_frame_carries_the_work_alternative` pins the two encodings.
-struct LentWork<'a, P> {
+/// It encodes the layout that `wire_sequence!` gives [`ClusterWorkRequest`].
+/// The macro encodes the owned type alone, and
+/// `a_transport_frame_carries_the_work_alternative` and
+/// `relayed_work_stamps_the_spent_budget` pin the two encodings.
+pub(crate) struct LentWork<'a, P> {
 	servlet_type: &'a Urn<'static>,
 	payload: P,
+	hops_remaining: u8,
 }
 
-impl<P: Encode> LentWork<'_, P> {
+impl<'a, P: Encode> LentWork<'a, P> {
+	/// Origin work, under the sentinel budget that the wire omits as the
+	/// `DEFAULT`.
+	fn origin(servlet_type: &'a Urn<'static>, payload: P) -> Self {
+		Self { servlet_type, payload, hops_remaining: DEFAULT_HOP_BUDGET }
+	}
+
+	/// The encoded `ClusterRequest::Work` alternative of this work.
+	///
+	/// # Errors
+	///
+	/// - [`TightBeamError::SerializationError`] -- the alternative does not encode.
+	pub(crate) fn alternative(&self) -> Result<Vec<u8>, TightBeamError> {
+		let tag_mode = TagMode::Explicit;
+		let alternative = ContextSpecificRef { tag_number: WORK_ALTERNATIVE, tag_mode, value: self };
+		encode(&alternative)
+	}
+
 	/// This work in the hop-local transport frame, under the id of the work
 	/// frame it nests.
 	///
@@ -149,22 +170,40 @@ impl<P: Encode> LentWork<'_, P> {
 	///
 	/// - [`TightBeamError::SerializationError`] -- the envelope does not encode.
 	fn wrapped(&self, correlation_id: impl AsRef<[u8]>) -> Result<Frame, TightBeamError> {
-		let tag_mode = TagMode::Explicit;
-		let alternative = ContextSpecificRef { tag_number: WORK_ALTERNATIVE, tag_mode, value: self };
-		let message = encode(&alternative)?;
-
+		let message = self.alternative()?;
 		Ok(Frame::v0(correlation_id, message))
+	}
+}
+
+#[cfg(feature = "colony")]
+impl<'a> LentWork<'a, OctetStringRef<'a>> {
+	/// Work that a gateway relays to a peer under `hops_remaining`, with
+	/// `payload`, the DER of the client's frame, lent as it arrived.
+	///
+	/// # Errors
+	///
+	/// - [`TightBeamError::SerializationError`] -- `payload` is too long for an `OCTET STRING`.
+	pub(crate) fn relayed(
+		servlet_type: &'a Urn<'static>,
+		payload: &'a (impl AsRef<[u8]> + ?Sized),
+		hops_remaining: u8,
+	) -> Result<Self, TightBeamError> {
+		let payload = octets_ref(payload)?;
+		Ok(Self { servlet_type, payload, hops_remaining })
 	}
 }
 
 impl<P: Encode> EncodeValue for LentWork<'_, P> {
 	fn value_len(&self) -> crate::der::Result<Length> {
-		self.servlet_type.encoded_len()? + self.payload.encoded_len()?
+		let budget = default_field(&self.hops_remaining, DEFAULT_HOP_BUDGET);
+		self.servlet_type.encoded_len()? + self.payload.encoded_len()? + budget.encoded_len()?
 	}
 
 	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		let budget = default_field(&self.hops_remaining, DEFAULT_HOP_BUDGET);
 		self.servlet_type.encode(writer)?;
-		self.payload.encode(writer)
+		self.payload.encode(writer)?;
+		budget.encode(writer)
 	}
 }
 
@@ -263,7 +302,6 @@ impl ClusterWorkResponse {
 	pub fn into_served_der(self) -> Result<(Frame, Vec<u8>), TightBeamError> {
 		let payload = self.served_payload()?;
 		let frame = decode(&payload)?;
-
 		Ok((frame, payload))
 	}
 
@@ -289,7 +327,6 @@ impl ClusterWorkResponse {
 	pub fn served_reply(reply: Option<Frame>) -> Result<Frame, TightBeamError> {
 		let reply = reply.ok_or(TightBeamError::MissingResponse)?;
 		let response: Self = reply.decode_message()?;
-
 		response.served()
 	}
 }

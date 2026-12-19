@@ -14,6 +14,7 @@ use crate::cms::signed_data::SignerIdentifier;
 use crate::crypto::policy::VerificationPolicy;
 use crate::crypto::x509::error::CertificateValidationError;
 use crate::crypto::x509::policy::CertificateValidation;
+use crate::crypto::x509::utils::SignerIdentifierRef;
 use crate::crypto::x509::{CanonicalKey, Certificate, ErasedSigning, PeerCertificate};
 use crate::der::Decode;
 use crate::spki::SubjectPublicKeyInfoOwned;
@@ -40,7 +41,8 @@ mod std_imports {
 	pub use crate::der::asn1::{ObjectIdentifier, OctetStringRef};
 	pub use crate::der::oid::AssociatedOid;
 	pub use crate::der::referenced::OwnedToRef;
-	pub use crate::der::{Encode, Sequence};
+	pub use crate::der::{Encode, TagNumber};
+	pub(super) use crate::wire::wire_sequence;
 	pub use crate::x509::ext::pkix::name::GeneralNames;
 	pub use crate::x509::serial_number::SerialNumber;
 }
@@ -222,7 +224,8 @@ where
 pub enum TrustVerification<'a> {
 	/// The frame carries no nonrepudiation signature.
 	MissingSignature,
-	/// The trust store holds no certificate for the signer.
+	/// The trust store holds no certificate under the `sid` of the frame, by
+	/// the rule of [`CertificateTrust::find_by_signer_info`].
 	UnknownSigner,
 	/// The store trusts the signer, and the signature fails verification.
 	Invalid,
@@ -521,9 +524,21 @@ pub trait CertificateTrust: CertificateValidation + Debug + Send + Sync {
 	/// Find a certificate admitted for signing by the `sid` of `signer_info`,
 	/// through [`Self::find_by_signer_identifier`].
 	///
-	/// Frame signature verification resolves its signer here.
+	/// Frame signature verification resolves its signer here. It answers only
+	/// under the `sid` that [`CertificateExt::signer_identifier`] gives the
+	/// certificate, so the key of [`Frame::signer_id`] names one certificate.
+	///
+	/// [`CertificateExt::signer_identifier`]: crate::crypto::x509::utils::CertificateExt::signer_identifier
+	/// [`Frame::signer_id`]: crate::Frame::signer_id
 	fn find_by_signer_info(&self, signer_info: &crate::SignerInfo) -> Option<&PeerCertificate<ErasedSigning>> {
-		self.find_by_signer_identifier(&signer_info.sid)
+		let sid = &signer_info.sid;
+		let signer = self.find_by_signer_identifier(sid)?;
+
+		// A certificate whose identifier fails to decode answers to no `sid`,
+		// so the lookup fails closed.
+		let certificate: &Certificate = signer.certificate();
+		let own = SignerIdentifierRef::try_from(certificate).ok()?;
+		(own == *sid).then_some(signer)
 	}
 
 	/// Returns the verification policy for signature operations.
@@ -859,22 +874,30 @@ struct KeyIdentifiers {
 }
 
 /// The `authorityKeyIdentifier` extension (RFC 5280 §4.2.1.1), with its
-/// `keyIdentifier` read in place. The issuer and the serial number decode as
-/// the owned extension decodes them, so this read refuses what that one
-/// refuses.
+/// `keyIdentifier` read in place.
+///
+/// - The issuer and the serial number decode as the owned extension decodes
+///   them, so this read refuses each extension that the owned decode refuses.
+/// - DER encodes each field of a SEQUENCE once, in the order of the
+///   definition (X.690 § 8.9.2). This read also refuses a repeated field, and
+///   a field after one of a higher number, which the derived decode of the
+///   owned extension skips while it looks for a field later in the definition.
 #[cfg(feature = "std")]
-#[derive(Sequence)]
 struct AuthorityKeyIdentifierRef<'a> {
-	/// The key identifier of the authority's key.
-	#[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
+	/// The key identifier of the authority's key, `[0] IMPLICIT`.
 	key_identifier: Option<OctetStringRef<'a>>,
-	/// The issuer name of the authority's certificate.
-	#[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
+	/// The issuer name of the authority's certificate, `[1] IMPLICIT`.
 	authority_cert_issuer: Option<GeneralNames>,
-	/// The serial number of the authority's certificate.
-	#[asn1(context_specific = "2", tag_mode = "IMPLICIT", optional = "true")]
+	/// The serial number of the authority's certificate, `[2] IMPLICIT`.
 	authority_cert_serial_number: Option<SerialNumber>,
 }
+
+#[cfg(feature = "std")]
+wire_sequence!(AuthorityKeyIdentifierRef<'a> {
+	key_identifier: implicit(TagNumber::N0),
+	authority_cert_issuer: implicit(TagNumber::N1),
+	authority_cert_serial_number: implicit(TagNumber::N2),
+});
 
 #[cfg(feature = "std")]
 impl AssociatedOid for AuthorityKeyIdentifierRef<'_> {
@@ -1639,6 +1662,8 @@ mod tests {
 	use core::sync::atomic::{AtomicUsize, Ordering};
 	use core::time::Duration;
 
+	use crate::asn1::admission::fixtures::tlv;
+	use crate::cms::cert::IssuerAndSerialNumber;
 	use crate::crypto::k256::sha2::{Sha256, Sha384};
 	use crate::crypto::policy::Secp256k1Policy;
 	use crate::crypto::sign::ecdsa::{Secp256k1Signature, Secp256k1SigningKey};
@@ -1650,7 +1675,7 @@ mod tests {
 	use crate::der::asn1::{GeneralizedTime, ObjectIdentifier, OctetString};
 	use crate::der::oid::db::rfc5280::{ID_CE_KEY_USAGE, ID_CE_POLICY_CONSTRAINTS, ID_CE_SUBJECT_KEY_IDENTIFIER};
 	use crate::der::oid::AssociatedOid;
-	use crate::der::Decode;
+	use crate::der::{Decode, Tag};
 	use crate::oids::{CURVE_NIST_P256, SIGNER_ECDSA_WITH_SHA256};
 	use crate::spki::SubjectPublicKeyInfoRef;
 	use crate::testing::fixtures::{TestCertificate, TestCertificateChain, TestClock, TestIdentity, TestStore};
@@ -2161,6 +2186,51 @@ mod tests {
 		let key_identifier = read.key_identifier.map(|read| read.as_bytes());
 		assert_eq!(key_identifier, Some([0x42u8; 20].as_slice()));
 		Ok(())
+	}
+
+	/// The DER of each field of an `authorityKeyIdentifier`, at the place of
+	/// its number: a one-octet `keyIdentifier`, an `authorityCertIssuer` of
+	/// the `dNSName` `a`, and the `authorityCertSerialNumber` 7 (RFC 5280
+	/// §4.2.1.1).
+	const AUTHORITY_FIELDS: [&[u8]; 3] = [&[0x80, 0x01, 0x42], &[0xA1, 0x03, 0x82, 0x01, 0x61], &[0x82, 0x01, 0x07]];
+
+	// The read of an `authorityKeyIdentifier` admits each set of its fields in
+	// the order of the definition, and refuses a repeated field or a field
+	// after one of a higher number (X.690 § 8.9.2). Each row lists the field
+	// numbers in the order of the DER.
+	crate::tb_cases! {
+		fn the_authority_identifier_read((numbers, admitted): (&'static [usize], bool)) {
+			let fields: Vec<&[u8]> = numbers.iter().map(|number| AUTHORITY_FIELDS[*number]).collect();
+			let der = tlv(Tag::Sequence, &fields.concat());
+			let read = AuthorityKeyIdentifierRef::from_der(&der);
+
+			let present = read.map(|view| {
+				let key_identifier = view.key_identifier.is_some();
+				let issuer = view.authority_cert_issuer.is_some();
+				let serial_number = view.authority_cert_serial_number.is_some();
+				[key_identifier, issuer, serial_number]
+			});
+			let listed = [0, 1, 2].map(|number| numbers.contains(&number));
+			assert_eq!(present.ok(), admitted.then_some(listed));
+		}
+		cases {
+			no_field => (&[], true),
+			the_key_identifier => (&[0], true),
+			the_issuer => (&[1], true),
+			the_serial_number => (&[2], true),
+			the_key_identifier_and_the_issuer => (&[0, 1], true),
+			the_key_identifier_and_the_serial_number => (&[0, 2], true),
+			the_issuer_and_the_serial_number => (&[1, 2], true),
+			every_field => (&[0, 1, 2], true),
+			a_repeated_key_identifier => (&[0, 0], false),
+			a_repeated_issuer => (&[1, 1], false),
+			a_repeated_serial_number => (&[2, 2], false),
+			the_key_identifier_after_the_issuer => (&[1, 0], false),
+			the_key_identifier_after_the_serial_number => (&[2, 0], false),
+			the_issuer_after_the_serial_number => (&[2, 1], false),
+			the_key_identifier_again_after_the_issuer => (&[0, 1, 0], false),
+			every_field_in_reverse => (&[2, 1, 0], false),
+		}
 	}
 
 	/// One `verify_chain` case: the store, the certificates of the presented
@@ -2693,6 +2763,52 @@ mod tests {
 		let sid = cert.signer_identifier()?;
 		let found = store.find_by_signer_identifier(&sid);
 		assert_eq!(found.map(|signer| signer.certificate().as_ref()), Some(&cert));
+		Ok(())
+	}
+
+	// An issuer-and-serial `sid` resolves to no certificate when its issuer or
+	// its serial number differs from those of the certificate the store holds.
+	crate::tb_cases! {
+		fn an_issuer_and_serial_sid_that_differs_resolves_to_no_certificate(
+			(issuer, serial_number): (Option<&str>, &[u8])
+		) -> TestResult {
+			let cert = TestCertificate::without_extension(TestCertificate::insecure_fixed(), SubjectKeyIdentifier::OID);
+			let store = TestStore::holding([cert.to_owned()]);
+
+			let issuer = match issuer {
+				Some(name) => Name::from_str(name)?,
+				None => cert.tbs_certificate.issuer.clone(),
+			};
+			let serial_number = SerialNumber::new(serial_number)?;
+			let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber { issuer, serial_number });
+			let found = store.find_by_signer_identifier(&sid);
+			assert!(found.is_none());
+			Ok(())
+		}
+		cases {
+			/// The issuer of the certificate under the serial number 2.
+			another_serial_number => (None, &[0x02]),
+			/// Another issuer under the serial number 1 of the certificate.
+			another_issuer => (Some("CN=Another"), &[0x01]),
+		}
+	}
+
+	/// A `SignerInfo` that names a certificate by its issuer and serial number
+	/// resolves no signer when the certificate carries a
+	/// `subjectKeyIdentifier`, which is then its one name.
+	#[test]
+	fn an_issuer_and_serial_sid_of_a_certificate_with_a_key_identifier_resolves_no_signer() -> TestResult {
+		let cert = TestCertificate::insecure_fixed();
+		let store = TestStore::holding([cert.to_owned()]);
+
+		let signer = TestIdentity::certified(TestKey::insecure_fixed_signing());
+		let signed = CmsSigner::sign_with::<Secp256k1Signature, _>(&signer, SignedContent::data(b"test"))?;
+		let mut signer_info = signed.into_inner();
+		let without_key_identifier = TestCertificate::without_extension(cert, SubjectKeyIdentifier::OID);
+		signer_info.sid = without_key_identifier.signer_identifier()?;
+
+		let found = store.find_by_signer_info(&signer_info);
+		assert!(found.is_none());
 		Ok(())
 	}
 

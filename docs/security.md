@@ -519,6 +519,8 @@ Certificate policies (§6.1.3 to §6.1.5) and the fetch of a CRL or an OCSP resp
 - The `issuerAndSerialNumber` form matches the issuer and the serial number.
 - The built-in store answers while each certificate of the path is within its validity period and its `RevocationChecker` admits the path.
 
+Frame verification resolves its signer through `find_by_signer_info`, which answers only under the `sid` that `CertificateExt::signer_identifier` gives the certificate: its `subjectKeyIdentifier` when it carries one, and its issuer and serial number when it carries none. The per-signer budgets, the replay partitions, and the gossip journals key on the DER of the `sid`, so each certificate holds one key in each.
+
 ### Signing identities
 
 A `SigningIdentity` holds its certificate, admitted for signing, beside an `Arc<dyn SigningKeyProvider>`. Each constructor checks the key against the certificate once:

@@ -651,31 +651,8 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
 	use super::*;
+	use crate::clock::proofs::HeldClock;
 	use crate::clock::UnixMillis;
-	use crate::marker::MaybeSendFuture;
-
-	/// A clock for a rule that reads spans alone. Its unix reading is the
-	/// epoch, each of its sleeps ends at once, and a monotonic read panics.
-	#[derive(Debug)]
-	struct StillClock;
-
-	impl Clock for StillClock {
-		fn unix(&self) -> UnixMillis {
-			UnixMillis::new(0)
-		}
-
-		fn monotonic(&self) -> MonotonicInstant {
-			unreachable!("the rule reads no instant")
-		}
-
-		fn sleep(&self, _span: Duration) -> MaybeSendFuture<'_, ()> {
-			Box::pin(core::future::ready(()))
-		}
-
-		fn timing(&self) -> Timing {
-			Timing::Parks
-		}
-	}
 
 	/// The rule of the rapid-cancel window of a pace, from the doc of
 	/// [`Pulse::is_rapid_since`], as the window and its control decide it. A
@@ -693,7 +670,7 @@ mod proofs {
 	fn rapid_inside_a_share_of_the_deadline(rapid: impl Fn(&Pulse, Duration) -> bool) {
 		let deadline_nanos: u64 = kani::any();
 		let elapsed_nanos: u64 = kani::any();
-		let clock: Arc<dyn Clock> = Arc::new(StillClock);
+		let clock: Arc<dyn Clock> = Arc::new(HeldClock(UnixMillis::new(0)));
 		let pulse = Pulse { clock, deadline: Duration::from_nanos(deadline_nanos) };
 		let elapsed = Duration::from_nanos(elapsed_nanos);
 

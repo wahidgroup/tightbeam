@@ -37,7 +37,10 @@ use alloc::vec::Vec;
 use crate::der::asn1::{ContextSpecific, OctetString, OctetStringRef};
 use crate::der::{Decode, ErrorKind, FixedTag, Reader, Result, Tag, TagNumber};
 
-#[cfg(all(feature = "transport", feature = "preview-pqc"))]
+#[cfg(any(
+	all(feature = "transport", feature = "preview-pqc"),
+	all(feature = "x509", feature = "std")
+))]
 use crate::der::DecodeValue;
 
 /// Decode one field through its own [`Decode`] impl, so a macro expansion
@@ -85,9 +88,11 @@ pub(crate) fn decode_ctx_explicit<'a, R: Reader<'a>, T: Decode<'a>>(
 /// Decode an optional IMPLICIT `[number]` field, the `implicit` kind. It
 /// refuses a context field numbered below `number` ahead of it.
 ///
-/// It sits behind the `transport` and `preview-pqc` gates of its only
-/// consumer, the prekey identifiers, so a minimal build omits it.
-#[cfg(all(feature = "transport", feature = "preview-pqc"))]
+/// It sits behind the gates of its consumers, so a minimal build omits it.
+#[cfg(any(
+	all(feature = "transport", feature = "preview-pqc"),
+	all(feature = "x509", feature = "std")
+))]
 pub(crate) fn decode_ctx_implicit<'a, R: Reader<'a>, T: DecodeValue<'a> + FixedTag>(
 	reader: &mut R,
 	number: TagNumber,
@@ -328,13 +333,24 @@ pub(crate) use wire_sequence;
 
 #[cfg(test)]
 mod tests {
-	use crate::asn1::admission::fixtures::der_refusal;
-	use crate::der::Encode;
+	use core::ops::RangeInclusive;
+
+	use crate::asn1::admission::fixtures::{der_refusal, tlv};
+	use crate::asn1::GcmParameters;
+	use crate::der::{AnyRef, Encode};
 	use crate::testing::fixtures::der_round_trip;
 	use crate::testing::TestResult;
 
+	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+	use crate::asn1::GcmParametersRef;
+	#[cfg(feature = "colony")]
+	use crate::colony::protocol::{GossipRumor, GossipRumorKind};
+	#[cfg(feature = "colony-wire")]
+	use crate::colony::work::ClusterWorkRequest;
 	#[cfg(feature = "colony")]
 	use crate::der::TagNumber;
+	#[cfg(feature = "transport-multiplex")]
+	use crate::transport::envelopes::{MuxOpenPackage, MuxStreamKind};
 	#[cfg(feature = "colony")]
 	use crate::DigestInfo;
 
@@ -445,6 +461,168 @@ mod tests {
 		let refused = BudgetProbe::from_der(&encoded);
 		assert_eq!(der_refusal(refused), Some(ErrorKind::Noncanonical { tag: Tag::Integer }));
 	}
+
+	/// One real `DEFAULT` field of a wire type, which the type holds as its
+	/// last field.
+	struct DefaultField {
+		/// Each value that the field holds.
+		values: RangeInclusive<u8>,
+		/// The default that the schema gives the field.
+		default: u8,
+		/// The DER of the type with a value in the field.
+		encode: fn(u8) -> Result<Vec<u8>>,
+		/// The field of the type that a DER decodes to.
+		decode: fn(&[u8]) -> Result<u8>,
+		/// The tag and the contents octets of the field at its default, as an
+		/// encoder that breaks ITU-T X.690 § 11.5 writes them.
+		written_default: (Tag, &'static [u8]),
+	}
+
+	/// The DER of `GCMParameters` of a 12-octet nonce with `aes_icv_len`.
+	fn gcm_parameters(aes_icv_len: u8) -> Result<Vec<u8>> {
+		let aes_nonce = OctetString::new([0x00; 12])?;
+		GcmParameters { aes_nonce, aes_icv_len }.to_der()
+	}
+
+	/// The `aes-ICVlen` of the `GCMParameters` that `der` encodes.
+	fn icv_len_of(der: &[u8]) -> Result<u8> {
+		let parameters = GcmParameters::from_der(der)?;
+		Ok(parameters.aes_icv_len)
+	}
+
+	/// The DER of the borrowed `GCMParameters` of a 12-octet nonce with
+	/// `aes_icv_len`.
+	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+	fn borrowed_gcm_parameters(aes_icv_len: u8) -> Result<Vec<u8>> {
+		let aes_nonce = OctetStringRef::new(&[0x00; 12])?;
+		GcmParametersRef { aes_nonce, aes_icv_len }.to_der()
+	}
+
+	/// The `aes-ICVlen` of the borrowed `GCMParameters` that `der` encodes.
+	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+	fn icv_len_of_borrowed(der: &[u8]) -> Result<u8> {
+		let parameters = GcmParametersRef::from_der(der)?;
+		Ok(parameters.aes_icv_len)
+	}
+
+	/// The DER of a work request of one octet to the ping servlet with
+	/// `hops_remaining`.
+	#[cfg(feature = "colony-wire")]
+	fn work_request(hops_remaining: u8) -> Result<Vec<u8>> {
+		let servlet_type = crate::urn!("tightbeam", "servlet:ping");
+		let request = ClusterWorkRequest { servlet_type, payload: Vec::from([0x01]), hops_remaining };
+		request.to_der()
+	}
+
+	/// The relay budget of the work request that `der` encodes.
+	#[cfg(feature = "colony-wire")]
+	fn hops_of_work_request(der: &[u8]) -> Result<u8> {
+		let request = ClusterWorkRequest::from_der(der)?;
+		Ok(request.hops_remaining)
+	}
+
+	/// The DER of an empty unrouted unary open with `hops_remaining`.
+	#[cfg(feature = "transport-multiplex")]
+	fn mux_open(hops_remaining: u8) -> Result<Vec<u8>> {
+		let open = MuxOpenPackage::new(1, true, MuxStreamKind::Unary, Vec::new())?;
+		open.with_route(None, hops_remaining).to_der()
+	}
+
+	/// The relay budget of the open that `der` encodes.
+	#[cfg(feature = "transport-multiplex")]
+	fn hops_of_mux_open(der: &[u8]) -> Result<u8> {
+		let open = MuxOpenPackage::from_der(der)?;
+		Ok(open.hops_remaining)
+	}
+
+	/// The DER of an empty rumor of the kind numbered `kind`.
+	#[cfg(feature = "colony")]
+	fn gossip_rumor(kind: u8) -> Result<Vec<u8>> {
+		let kind = GossipRumorKind::try_from(kind)?;
+		GossipRumor { payload: Vec::new(), kind }.to_der()
+	}
+
+	/// The number of the kind of the rumor that `der` encodes.
+	#[cfg(feature = "colony")]
+	fn kind_of_gossip_rumor(der: &[u8]) -> Result<u8> {
+		let rumor = GossipRumor::from_der(der)?;
+		Ok(rumor.kind as u8)
+	}
+
+	// Each real `DEFAULT` field of the wire types has one encoding
+	// (ITU-T X.690 § 11.5):
+	//
+	// - Each value of the field decodes from its encoding to itself.
+	// - The decode refuses the default written out as non-canonical, so the
+	//   default round-trips only when the encoder omits it.
+	crate::tb_cases! {
+		fn a_real_default_field_has_one_encoding(field: DefaultField) -> TestResult {
+			// 1. Each value round-trips.
+			for value in field.values {
+				let encoded = (field.encode)(value)?;
+				let decoded = (field.decode)(&encoded)?;
+				assert_eq!(decoded, value);
+			}
+
+			// 2. The default written after the other fields is refused.
+			let omitted = (field.encode)(field.default)?;
+			let fields = AnyRef::from_der(&omitted)?.value();
+			let (tag, contents) = field.written_default;
+			let written = tlv(Tag::Sequence, &[fields, &tlv(tag, contents)].concat());
+
+			let refused = (field.decode)(&written);
+			assert_eq!(der_refusal(refused), Some(ErrorKind::Noncanonical { tag }));
+			Ok(())
+		}
+		cases {
+			/// `aes-ICVlen` defaults to 12 (RFC 5084 §3.2).
+			in_gcm_parameters => DefaultField {
+				values: 0..=u8::MAX,
+				default: 12,
+				encode: gcm_parameters,
+				decode: icv_len_of,
+				written_default: (Tag::Integer, &[0x0C]),
+			},
+			/// The borrowed form of `GCMParameters` holds the same default.
+			#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+			in_borrowed_gcm_parameters => DefaultField {
+				values: 0..=u8::MAX,
+				default: 12,
+				encode: borrowed_gcm_parameters,
+				decode: icv_len_of_borrowed,
+				written_default: (Tag::Integer, &[0x0C]),
+			},
+			/// The relay budget defaults to the origin sentinel 255, which an
+			/// INTEGER writes with a leading zero octet (ITU-T X.690 § 8.3.3).
+			#[cfg(feature = "colony-wire")]
+			in_a_work_request => DefaultField {
+				values: 0..=u8::MAX,
+				default: u8::MAX,
+				encode: work_request,
+				decode: hops_of_work_request,
+				written_default: (Tag::Integer, &[0x00, 0xFF]),
+			},
+			/// The relay budget of an open holds the default of a work request.
+			#[cfg(feature = "transport-multiplex")]
+			in_a_mux_open => DefaultField {
+				values: 0..=u8::MAX,
+				default: u8::MAX,
+				encode: mux_open,
+				decode: hops_of_mux_open,
+				written_default: (Tag::Integer, &[0x00, 0xFF]),
+			},
+			/// The kind of a rumor takes the values 0 and 1, and defaults to
+			/// the application kind 0.
+			#[cfg(feature = "colony")]
+			in_a_gossip_rumor => DefaultField {
+				values: 0..=1,
+				default: 0,
+				encode: gossip_rumor,
+				decode: kind_of_gossip_rumor,
+				written_default: (Tag::Enumerated, &[0x00]),
+			},
+		}
+	}
 }
 
 /// Code proofs of the context-field guard and the `DEFAULT` field rule, which
@@ -501,7 +679,8 @@ mod proofs {
 	///
 	/// The proof checks the `DEFAULT` rule on this field, apart from the
 	/// INTEGER codec of `der`, because a proof of that decode passes the 12 GB
-	/// cap of a run.
+	/// cap of a run. The test table `a_real_default_field_has_one_encoding`
+	/// runs that codec on each real `DEFAULT` field.
 	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 	struct Octet(u8);
 

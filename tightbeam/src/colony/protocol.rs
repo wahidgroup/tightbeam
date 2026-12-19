@@ -1549,3 +1549,100 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the issue times of one sender, which `cargo kani` runs over
+/// every floor, every earlier stamp below it, and every clock reading.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+	use crate::clock::proofs::HeldClock;
+
+	/// The clock of an issue clock that reads `reading`.
+	fn held_at(reading: u64) -> Arc<dyn Clock> {
+		Arc::new(HeldClock(UnixMillis::new(reading)))
+	}
+
+	/// The rule of the stamps of one sender over any run of issues, which the
+	/// doc of [`IssueClock`] states. [`IssueClock::issue`] and its control
+	/// decide it for any floor and any clock reading, a step back included:
+	///
+	/// - The stamp is the clock reading when the clock has reached the floor, and the floor when it has not.
+	/// - The floor after the stamp lies past it, while the stamp is below `u64::MAX`.
+	///
+	/// Each earlier stamp lies below the floor, so the stamps of one sender
+	/// rise strictly while they stay below `u64::MAX`.
+	fn each_stamp_rises_past_the_stamps_before(issue: impl Fn(&IssueClock) -> IssuedOrder) {
+		let floor: u64 = kani::any();
+		let reading: u64 = kani::any();
+
+		kani::cover!(reading > floor, "a clock past the floor");
+		kani::cover!(reading == floor, "a clock at the floor");
+		kani::cover!(reading < floor, "a clock short of the floor");
+		kani::cover!(floor == u64::MAX, "the last floor");
+
+		let issuer = IssueClock { clock: held_at(reading), floor: AtomicU64::new(floor) };
+		let stamp = issue(&issuer).instant().get();
+		let next_floor = issuer.floor.load(Ordering::Acquire);
+
+		kani::cover!(stamp == u64::MAX, "a stamp at the last instant");
+
+		if reading >= floor {
+			assert!(stamp == reading);
+		} else {
+			assert!(stamp == floor);
+		}
+		assert!(stamp == u64::MAX || stamp < next_floor);
+	}
+
+	/// The stamps of a sender hold the rule of
+	/// [`each_stamp_rises_past_the_stamps_before`].
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn each_stamp_lies_past_the_one_before() {
+		each_stamp_rises_past_the_stamps_before(IssueClock::issue);
+	}
+
+	/// The control: an issue that leaves the floor at its own stamp, so that a
+	/// second issue at one reading repeats the stamp, breaks the rule.
+	#[kani::proof]
+	#[kani::unwind(3)]
+	#[kani::should_panic]
+	fn an_issue_that_keeps_the_floor_at_its_stamp_breaks_the_rule() {
+		each_stamp_rises_past_the_stamps_before(|issuer: &IssueClock| {
+			let stamp = issuer.clock.unix().get().max(issuer.floor.load(Ordering::Acquire));
+			issuer.floor.store(stamp, Ordering::Release);
+			IssuedOrder(UnixMillis::new(stamp))
+		});
+	}
+
+	/// The rule of the first stamp of a sender, as [`IssueClock::new`] and its
+	/// control decide it: a sender at its start holds no earlier stamp, so it
+	/// starts in a state of [`each_stamp_rises_past_the_stamps_before`], and
+	/// its first stamp is the clock reading at every reading.
+	fn a_starting_sender_stamps_the_clock_reading(new: impl Fn(Arc<dyn Clock>) -> IssueClock) {
+		let reading: u64 = kani::any();
+
+		kani::cover!(reading == 0, "a clock at the epoch");
+		kani::cover!(reading == u64::MAX, "a clock at the last instant");
+
+		let issuer = new(held_at(reading));
+		let stamp = issuer.issue().instant().get();
+		assert!(stamp == reading);
+	}
+
+	/// A sender at its start holds the rule of
+	/// [`a_starting_sender_stamps_the_clock_reading`].
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn a_first_stamp_is_the_clock_reading() {
+		a_starting_sender_stamps_the_clock_reading(IssueClock::new);
+	}
+
+	/// The control: a sender that starts at a floor of 1 breaks the rule.
+	#[kani::proof]
+	#[kani::unwind(3)]
+	#[kani::should_panic]
+	fn a_sender_that_starts_at_a_floor_of_one_breaks_the_rule() {
+		a_starting_sender_stamps_the_clock_reading(|clock| IssueClock { clock, floor: AtomicU64::new(1) });
+	}
+}

@@ -13,7 +13,12 @@ use core::cmp::Reverse;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
+
+#[cfg(not(all(test, tightbeam_loom)))]
 use std::sync::Mutex;
+
+#[cfg(all(test, tightbeam_loom))]
+use loom::sync::Mutex;
 
 use super::{AddressGroup, AdmittedDial, ClusterError, PeerAddress, PeerHint, PeerRecord};
 use crate::clock::UnixMillis;
@@ -515,9 +520,20 @@ impl GuardedTable {
 
 	/// Poisons the table lock, as a thread that panicked under the guard
 	/// leaves it.
-	#[cfg(test)]
+	#[cfg(all(test, not(tightbeam_loom)))]
 	pub fn poison(&self) {
 		crate::testing::fixtures::poison(&self.state);
+	}
+
+	/// Stands in for the poison of the house build, so a test that poisons the
+	/// table compiles in the loom build and runs outside the loom models.
+	///
+	/// # Panics
+	///
+	/// Panics on every call, because the loom lock keeps no poison flag.
+	#[cfg(all(test, tightbeam_loom))]
+	pub fn poison(&self) {
+		unreachable!("a loom model never poisons the table lock");
 	}
 
 	/// Reads the table under the guard.

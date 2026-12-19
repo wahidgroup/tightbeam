@@ -193,7 +193,8 @@ impl RequestAudit {
 pub(crate) enum VerifyRefusal {
 	/// The frame carries no signature.
 	Unsigned,
-	/// The plane's trust store holds no certificate for the signer.
+	/// The plane's trust store holds no certificate under the `sid` of the
+	/// frame.
 	UnknownSigner,
 	/// The signer is trusted, and the signature fails verification.
 	Forged,
@@ -493,18 +494,25 @@ impl<P: Protocol> ColonyConfig<P> {
 
 #[cfg(test)]
 mod tests {
-	use std::sync::Arc;
+	use std::sync::{Arc, Mutex};
 
 	use super::*;
 	use crate::builder::frame::FrameBuilder;
 	use crate::builder::TypeBuilder;
-	use crate::colony::cluster::{ExportGate, ExportGrant, StaticExportList, TrustPlanes};
+	use crate::clock::UnixMillis;
+	use crate::colony::cluster::export::fixtures::GateAnswering;
+	use crate::colony::cluster::runtime::bounds::fixtures::Audited;
+	use crate::colony::cluster::{
+		ClusterError, ExportGate, ExportGrant, GossipAdmission, ServletEntry, StaticExportList,
+	};
 	use crate::colony::urn::ColonyNamespace;
 	use crate::crypto::hash::Sha3_256;
 	use crate::crypto::sign::ecdsa::{Secp256k1Signature, Secp256k1SigningKey};
 	use crate::crypto::sign::PrehashSigner;
+	use crate::crypto::x509::ext::pkix::SubjectKeyIdentifier;
 	use crate::crypto::x509::store::CertificateTrust;
 	use crate::crypto::x509::Certificate;
+	use crate::der::oid::AssociatedOid;
 	use crate::tb_cases;
 	use crate::testing::fixtures::{TestGate, TestStore};
 	use crate::testing::{TestCertificate, TestKey, TestMessage, TestResult};
@@ -584,24 +592,6 @@ mod tests {
 		}
 	}
 
-	/// An export gate that answers every target with the status it holds.
-	///
-	/// The crate holds no house export gate, so a gate is an implementor's
-	/// own.
-	struct GateAnswering(TransitStatus);
-
-	impl ExportGate for GateAnswering {
-		fn evaluate(
-			&self,
-			_target: &Urn<'_>,
-			_session: &SessionContext,
-			_planes: &TrustPlanes<'_>,
-			_relayed: bool,
-		) -> TransitStatus {
-			self.0
-		}
-	}
-
 	/// A frame of the control shape that carries no signature.
 	fn unsigned_control_frame() -> Frame {
 		let frame = FrameBuilder::from(Version::V1)
@@ -614,20 +604,27 @@ mod tests {
 
 	/// A control frame signed by `key` under the canonical convention.
 	fn signed_control_frame(key: &Secp256k1SigningKey) -> Frame {
-		control_frame_claiming(key, key)
+		control_frame_claiming(key, &TestCertificate::self_signed(key))
 	}
 
-	/// A control frame signed with `signer` that names `claimed` as its signer.
-	fn control_frame_claiming(signer: &Secp256k1SigningKey, claimed: &Secp256k1SigningKey) -> Frame {
+	/// A control frame signed with `signer` whose `sid` names `claimed`.
+	fn control_frame_claiming(signer: &Secp256k1SigningKey, claimed: &Certificate) -> Frame {
 		let mut frame = unsigned_control_frame();
-		let claimed_certificate = TestCertificate::self_signed(claimed);
-		let draft = frame.signing_draft::<Secp256k1Signature>(&claimed_certificate);
+		let draft = frame.signing_draft::<Secp256k1Signature>(claimed);
 		let draft = draft.expect("test frame drafts its signature");
 		let signature: Secp256k1Signature = signer.sign_prehash(draft.prehash()).expect("test key signs");
 		let signer_info = draft.complete(signature.to_bytes(), None).expect("the signature completes");
 
 		frame.attach_signer_info(signer_info).expect("test signature attaches");
 		frame
+	}
+
+	/// A control frame that [`peer_key`] signs, whose `sid` names
+	/// [`peer_certificate`] by its issuer and serial number although the
+	/// certificate carries a `subjectKeyIdentifier`.
+	fn control_frame_named_by_issuer_and_serial_number() -> Frame {
+		let without_key_identifier = TestCertificate::without_extension(peer_certificate(), SubjectKeyIdentifier::OID);
+		control_frame_claiming(&peer_key(), &without_key_identifier)
 	}
 
 	/// The certificate of the fixed test key that names `cn`, under the colony
@@ -769,9 +766,190 @@ mod tests {
 		}
 	}
 
-	// The peer plane names why it refuses a frame: a signer it does not hold,
-	// a forged signature under a signer it holds, a frame with no signature,
-	// and a plane with no store.
+	/// How the rate bucket of a relay answers an ask.
+	#[derive(Debug, Clone, Copy)]
+	enum RelayBucket {
+		/// The bucket holds a token, which the ask spends.
+		Token,
+		/// The bucket is empty.
+		Empty,
+		/// The backend of the bucket faults.
+		Faulted,
+	}
+
+	/// A rate admission that answers every ask from its bucket, and keeps the
+	/// signer of each ask.
+	///
+	/// A test reads the kept signers to learn which refusal asks the bucket.
+	struct ScriptedAdmission {
+		bucket: RelayBucket,
+		asked: Mutex<Vec<Vec<u8>>>,
+	}
+
+	impl GossipAdmission for ScriptedAdmission {
+		fn allow(&self, signer: &[u8], _now: UnixMillis) -> Result<bool, ClusterError> {
+			self.asked.lock()?.push(signer.to_vec());
+			match self.bucket {
+				RelayBucket::Token => Ok(true),
+				RelayBucket::Empty => Ok(false),
+				RelayBucket::Faulted => Err(ClusterError::LockPoisoned),
+			}
+		}
+	}
+
+	/// One row of the settlement of a relayed origin.
+	struct Settlement {
+		/// The refusal of the origin.
+		refusal: VerifyRefusal,
+		/// Whether the relay signed its own frame.
+		signed: bool,
+		/// The rate bucket of the relay.
+		bucket: RelayBucket,
+		/// The status that answers the relay, and `None` for the local fault.
+		status: Option<TransitStatus>,
+		/// Whether the settlement asks the bucket under the signer of the
+		/// relay frame.
+		asks: bool,
+		/// Whether the route of the relay weakens.
+		weakens: bool,
+	}
+
+	// An unknown origin under a relay that signed its frame asks the bucket of
+	// that signer and leaves the relay unscored:
+	//
+	// - A token answers `Unauthenticated`.
+	// - An empty bucket answers `ResourceExhausted`.
+	// - A faulted bucket ends in the local fault.
+	//
+	// Every other refusal, and an unknown origin under a frame that names no
+	// signer, weakens the relay and answers with the status of the refusal.
+	tb_cases! {
+		fn settling_an_origin_answers_and_scores_the_relay(row: Settlement) -> TestResult {
+			let Settlement { refusal, signed, bucket, status, asks, weakens } = row;
+
+			// 1. The rate admission of the gateway answers from `bucket`, and
+			// the relay advertises one route.
+			let admission = Arc::new(ScriptedAdmission { bucket, asked: Mutex::default() });
+			let mut config = ClusterConfig::fixture();
+			config.gossip.admission = Arc::clone(&admission) as Arc<dyn GossipAdmission>;
+			let audited = Audited::of(config);
+			let pipeline = GossipPipelineCtx::from(audited.gateway.clone());
+			let relay = VerifiedSignerId(SharedId::from(&b"relay"[..]));
+			pipeline.servlet_registry.add(ServletEntry::peer_fixture(b"ping", b"relay", "192.0.2.7:9000"))?;
+
+			// 2. The relay signs its frame or not.
+			let frame = if signed {
+				signed_control_frame(&peer_key())
+			} else {
+				unsigned_control_frame()
+			};
+
+			// 3. The settlement answers, and the faulted bucket alone ends in a
+			// local fault.
+			let settled = refusal.settle_origin(&pipeline, &frame, &relay);
+			let answered = match settled {
+				Ok(answer) => Some(answer),
+				Err(fault) => {
+					let local = fault.local()?;
+					assert!(matches!(local, ClusterError::LockPoisoned));
+					None
+				}
+			};
+
+			// 4. The settlement asks the bucket and weakens the route of the
+			// relay, or not.
+			let asked = admission.asked.lock().expect("the admission lock is live").clone();
+			let expected_asks: Vec<Vec<u8>> = if asks {
+				frame.signer_id().into_iter().collect()
+			} else {
+				Vec::new()
+			};
+			let routes = pipeline.servlet_registry.peer_entries()?;
+			let weakened = routes.iter().any(|route| route.trial_count() > 0);
+
+			assert_eq!((answered, asked, weakened), (status, expected_asks, weakens));
+			Ok(())
+		}
+		cases {
+			unknown_signer_with_a_token => Settlement {
+				refusal: VerifyRefusal::UnknownSigner,
+				signed: true,
+				bucket: RelayBucket::Token,
+				status: Some(TransitStatus::Unauthenticated),
+				asks: true,
+				weakens: false,
+			},
+			unknown_signer_on_an_empty_bucket => Settlement {
+				refusal: VerifyRefusal::UnknownSigner,
+				signed: true,
+				bucket: RelayBucket::Empty,
+				status: Some(TransitStatus::ResourceExhausted),
+				asks: true,
+				weakens: false,
+			},
+			unknown_signer_on_a_faulted_bucket => Settlement {
+				refusal: VerifyRefusal::UnknownSigner,
+				signed: true,
+				bucket: RelayBucket::Faulted,
+				status: None,
+				asks: true,
+				weakens: false,
+			},
+			unknown_signer_under_an_unsigned_relay_frame => Settlement {
+				refusal: VerifyRefusal::UnknownSigner,
+				signed: false,
+				bucket: RelayBucket::Token,
+				status: Some(TransitStatus::PermissionDenied),
+				asks: false,
+				weakens: true,
+			},
+			unsigned => Settlement {
+				refusal: VerifyRefusal::Unsigned,
+				signed: true,
+				bucket: RelayBucket::Token,
+				status: Some(TransitStatus::Unauthenticated),
+				asks: false,
+				weakens: true,
+			},
+			forged => Settlement {
+				refusal: VerifyRefusal::Forged,
+				signed: true,
+				bucket: RelayBucket::Token,
+				status: Some(TransitStatus::PermissionDenied),
+				asks: false,
+				weakens: true,
+			},
+			wrong_plane => Settlement {
+				refusal: VerifyRefusal::WrongPlane,
+				signed: true,
+				bucket: RelayBucket::Token,
+				status: Some(TransitStatus::PermissionDenied),
+				asks: false,
+				weakens: true,
+			},
+			no_store => Settlement {
+				refusal: VerifyRefusal::NoStore,
+				signed: true,
+				bucket: RelayBucket::Token,
+				status: Some(TransitStatus::PermissionDenied),
+				asks: false,
+				weakens: true,
+			},
+			unidentifiable => Settlement {
+				refusal: VerifyRefusal::Unidentifiable,
+				signed: true,
+				bucket: RelayBucket::Token,
+				status: Some(TransitStatus::PermissionDenied),
+				asks: false,
+				weakens: true,
+			},
+		}
+	}
+
+	// The peer plane names why it refuses a frame: a signer it does not hold, a
+	// signer that the frame names by another `sid` than its certificate gives
+	// it, a forged signature under a signer it holds, a frame with no
+	// signature, and a plane with no store.
 	tb_cases! {
 		fn verify_peer_names_its_refusal(
 			(frame, config, refusal): (Frame, ColonyConfig<TokioListener>, VerifyRefusal)
@@ -786,8 +964,13 @@ mod tests {
 				anchored(None, Some(&TestCertificate::insecure_fixed())),
 				VerifyRefusal::UnknownSigner,
 			),
+			named_by_its_issuer_and_serial_number => (
+				control_frame_named_by_issuer_and_serial_number(),
+				peer_enrolling(),
+				VerifyRefusal::UnknownSigner,
+			),
 			forged => (
-				control_frame_claiming(&TestKey::insecure_fixed_signing(), &peer_key()),
+				control_frame_claiming(&TestKey::insecure_fixed_signing(), &peer_certificate()),
 				peer_enrolling(),
 				VerifyRefusal::Forged,
 			),

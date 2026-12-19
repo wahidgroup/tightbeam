@@ -3,6 +3,7 @@
 use core::str::FromStr;
 use std::sync::Arc;
 
+use super::signer::VersionParts;
 use super::*;
 use crate::asn1::admission::fixtures::{der_refusal, tlv};
 use crate::asn1::admission::DerAdmission;
@@ -752,6 +753,53 @@ crate::tb_cases! {
 			Some(CertificateSet(SetOfVec::try_from(vec![other_format(0x00)])?)),
 			CmsVersion::V5,
 		),
+	}
+}
+
+// The version rule of RFC 5652 §5.1 reads four parts, and each of their 16
+// sets takes a row, in the order other certificate, other revocation entry,
+// version 3 signer, and other content. The crate refuses an attribute
+// certificate at decode, so the rule reads:
+//
+// - 5 when a certificate or a revocation entry of type `other` is present.
+// - Else 3 when a `SignerInfo` is version 3, or the `eContentType` is other than `id-data`.
+// - Else 1.
+crate::tb_cases! {
+	fn the_signed_data_version_rule(
+		((other_certificate, other_revocation, version_3_signer, other_content), version): (
+			(bool, bool, bool, bool),
+			CmsVersion,
+		)
+	) {
+		let parts = VersionParts { other_certificate, other_revocation, version_3_signer, other_content };
+		assert_eq!(parts.version(), version);
+	}
+	cases {
+		of_no_part => ((false, false, false, false), CmsVersion::V1),
+		of_another_content => ((false, false, false, true), CmsVersion::V3),
+		of_a_version_3_signer => ((false, false, true, false), CmsVersion::V3),
+		of_a_version_3_signer_over_another_content => ((false, false, true, true), CmsVersion::V3),
+		of_another_revocation => ((false, true, false, false), CmsVersion::V5),
+		of_another_revocation_over_another_content => ((false, true, false, true), CmsVersion::V5),
+		of_another_revocation_and_a_version_3_signer => ((false, true, true, false), CmsVersion::V5),
+		of_another_revocation_and_a_version_3_signer_over_another_content => (
+			(false, true, true, true),
+			CmsVersion::V5,
+		),
+		of_another_certificate => ((true, false, false, false), CmsVersion::V5),
+		of_another_certificate_over_another_content => ((true, false, false, true), CmsVersion::V5),
+		of_another_certificate_and_a_version_3_signer => ((true, false, true, false), CmsVersion::V5),
+		of_another_certificate_and_a_version_3_signer_over_another_content => (
+			(true, false, true, true),
+			CmsVersion::V5,
+		),
+		of_another_certificate_and_revocation => ((true, true, false, false), CmsVersion::V5),
+		of_another_certificate_and_revocation_over_another_content => ((true, true, false, true), CmsVersion::V5),
+		of_another_certificate_and_revocation_and_a_version_3_signer => (
+			(true, true, true, false),
+			CmsVersion::V5,
+		),
+		of_every_part => ((true, true, true, true), CmsVersion::V5),
 	}
 }
 

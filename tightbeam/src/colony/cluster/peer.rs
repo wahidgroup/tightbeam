@@ -13,17 +13,19 @@ use crate::colony::protocol::IssuedAt;
 use crate::colony::protocol::PeerAdvertisement;
 use crate::colony::urn::ColonyNamespace;
 use crate::colony::urn::ColonyResource;
-use crate::colony::work::ClusterWorkRequest;
+use crate::colony::work::LentWork;
 use crate::constants::{DEFAULT_HOP_BUDGET, MAX_ADVERTISED_TYPES};
 use crate::crypto::hash::Digest;
 use crate::crypto::x509::store::CertificateTrust;
 use crate::crypto::x509::utils::{CertificateExt, Fingerprint};
 use crate::crypto::x509::Certificate;
+use crate::der::asn1::OctetStringRef;
 use crate::policy::TransitStatus;
 use crate::transport::multiplex::StreamRoute;
 use crate::urn::Urn;
 use crate::x509::ext::pkix::name::GeneralName;
 use crate::x509::ext::pkix::SubjectAltName;
+use crate::TightBeamError;
 
 /// The forwards that a work request or a routed stream open has left to spend.
 ///
@@ -150,15 +152,22 @@ impl HopBudget {
 		StreamRoute::relayed_to(target.clone(), self.spend().wire())
 	}
 
-	/// The relayed work envelope of one peer hop out of this budget.
+	/// The relayed work of one peer hop out of this budget.
 	///
 	/// Unary work spends its hop here, as a routed stream spends it in
 	/// [`Self::relayed_route`]. `payload` is the client's encoded frame and
-	/// travels opaque, so a relay hop forwards the bytes it received.
-	#[must_use]
-	pub(crate) fn relayed_work(self, servlet_type: Urn<'static>, payload: impl Into<Vec<u8>>) -> ClusterWorkRequest {
-		let payload: Vec<u8> = payload.into();
-		ClusterWorkRequest { servlet_type, payload, hops_remaining: self.spend().wire() }
+	/// travels opaque and lent, so a relay hop forwards the bytes it received,
+	/// and a retry forwards them again.
+	///
+	/// # Errors
+	///
+	/// - [`TightBeamError::SerializationError`] -- `payload` is too long for an `OCTET STRING`.
+	pub(crate) fn relayed_work<'a>(
+		self,
+		servlet_type: &'a Urn<'static>,
+		payload: &'a (impl AsRef<[u8]> + ?Sized),
+	) -> Result<LentWork<'a, OctetStringRef<'a>>, TightBeamError> {
+		LentWork::relayed(servlet_type, payload, self.spend().wire())
 	}
 
 	/// A budget under a cap of the sentinel [`DEFAULT_HOP_BUDGET`], so the wire
@@ -521,12 +530,13 @@ mod tests {
 	use super::*;
 	use crate::colony::cluster::ColonyDigest;
 	use crate::colony::protocol::ClusterRequest;
+	use crate::colony::work::ClusterWorkRequest;
 	use crate::constants::DEFAULT_MAX_HOPS;
+	use crate::encode;
 	use crate::tb_cases;
 	use crate::testing::fixtures::TestStore;
 	use crate::testing::{unhex, TestCertificate, TestKey, TestResult};
 	use crate::transport::tcp::r#async::TokioListener;
-	use crate::{decode, encode};
 
 	/// The SHA3-256 digest of the DER of the fixed test certificate, computed
 	/// with Python's `hashlib.sha3_256`.
@@ -566,30 +576,24 @@ mod tests {
 		ColonyNamespace::servlet_fixture("ping")
 	}
 
-	// A relayed work request stamps the budget the gateway has left after its
-	// own forward, and a spent budget stays at zero.
+	// A relayed work request stamps on the wire the budget the gateway has left
+	// after its own forward, and a spent budget stays at zero. The lent
+	// encoding is the encoding of the owned request, so a skipped decrement
+	// fails here even when an integration clamp masks it.
 	tb_cases! {
-		fn relayed_work_stamps_the_spent_budget((budget, remaining): (HopBudget, u8)) {
-			let work = budget.relayed_work(ping_type(), vec![1]);
-			assert_eq!(work.hops_remaining, remaining);
+		fn relayed_work_stamps_the_spent_budget((budget, remaining): (HopBudget, u8)) -> TestResult {
+			let servlet_type = ping_type();
+			let payload = [7];
+			let lent = budget.relayed_work(&servlet_type, &payload)?.alternative()?;
+
+			let owned = ClusterWorkRequest { servlet_type, payload: payload.to_vec(), hops_remaining: remaining };
+			assert_eq!(lent, encode(&ClusterRequest::Work(owned))?);
+			Ok(())
 		}
 		cases {
 			decremented => (HopBudget::for_test(2), 1),
 			saturated_at_zero => (HopBudget::for_test(0), 0),
 		}
-	}
-
-	/// A relayed work envelope carries the decremented budget on the wire, so
-	/// a skipped decrement in `HopBudget::relayed_work` fails here even when
-	/// an integration clamp masks it.
-	#[test]
-	fn relayed_envelope_carries_the_decremented_budget_on_the_wire() -> TestResult {
-		let relayed = HopBudget::for_test(2).relayed_work(ping_type(), vec![7]);
-		let envelope = encode(&ClusterRequest::Work(relayed))?;
-
-		let decoded = decode::<ClusterRequest>(&envelope)?;
-		assert!(matches!(decoded, ClusterRequest::Work(work) if work.hops_remaining == 1));
-		Ok(())
 	}
 
 	// A missing decrement in `HopBudget::relayed_route` fails here even when
