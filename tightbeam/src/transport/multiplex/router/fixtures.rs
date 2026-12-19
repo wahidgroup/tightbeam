@@ -133,6 +133,13 @@ impl FlagWake {
 		self.woken.load(Ordering::SeqCst)
 	}
 
+	/// Clears the flag, and answers whether the paired waker has been woken
+	/// since the last take.
+	#[cfg(all(feature = "testing-fdr", mux_rekey))]
+	pub fn take_wake(&self) -> bool {
+		self.woken.swap(false, Ordering::SeqCst)
+	}
+
 	/// Create a flag and its waker as one poller that parks on a poll and
 	/// reads the flag after a wake.
 	pub fn parked() -> Parked {
@@ -157,6 +164,20 @@ impl Parked {
 	/// Whether the waker of this poller has been woken.
 	pub fn woken(&self) -> bool {
 		self.flag.woken()
+	}
+
+	/// Clears the flag, and answers whether the waker of this poller has been
+	/// woken since the last take, as an executor takes the wake of a task
+	/// before it polls the task.
+	#[cfg(all(feature = "testing-fdr", mux_rekey))]
+	pub fn take_wake(&self) -> bool {
+		self.flag.take_wake()
+	}
+
+	/// The waker that this poller holds.
+	#[cfg(all(feature = "testing-fdr", mux_rekey))]
+	pub fn waker(&self) -> &Waker {
+		&self.waker
 	}
 }
 

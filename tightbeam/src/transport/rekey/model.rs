@@ -7,14 +7,17 @@
 //! sealed it:
 //!
 //! - From each state it reaches, a search calls each step that a party can take.
-//! - A driver step polls the reader or the writer of one endpoint until it
-//!   parks, and a read takes one record.
+//! - A driver step polls the reader or the writer of one endpoint once its
+//!   waker fires, so a lost wake stalls the driver.
+//! - A read admits one record and wakes the reader that waits on it.
 //! - The client's caller sends pings, whose records spend the send cipher of the client toward its limit.
 //! - In [`Case::Drainable`], the server's caller opens one stream, which the
 //!   client refuses with a record after the GoAway of its expired renewal.
 //! - A record opens only under the receive cipher of the epoch that sealed it, as an AEAD record opens.
-//! - The sink yields once after it seals a `RekeyAck`, so a read lands inside the write of the ack.
+//! - The sink yields once after it seals a `RekeyAck` and wakes its writer, so
+//!   a read lands inside the write of the ack.
 //! - The renewal deadline of the client passes while a renewal is in flight.
+//! - The facts name the shared state of each endpoint and the driver of each waker that it holds.
 //!
 //! Three graphs run, one for each [`Case`] of the records that the client
 //! seals in each epoch.
@@ -30,17 +33,17 @@
 //! - The hard floor holds only while a renewal is in flight.
 //! - A client at its drain floor with no renewal in flight has begun its shutdown.
 //!
-//! In [`Case::Renewable`], each hard floor lifts, from every state that holds
-//! one, over the steps that complete work. The floor parks at a write at or
-//! below the drain floor while a renewal is in flight, so it is the one graph
-//! that parks one: `Unrenewable` opens no renewal, and the client of
-//! `Drainable` sends no ping after its request.
+//! In [`Case::Renewable`], each hard floor lifts over the steps that complete
+//! work, and over the steps of the drivers alone, with no deadline. `Renewable`
+//! is the one graph that parks a floor, at a write at or below the drain floor
+//! while a renewal is in flight: `Unrenewable` opens no renewal, and the client
+//! of `Drainable` sends no ping after its request.
 
 use core::future::{poll_fn, Future};
 use core::hash::{Hash, Hasher};
 use core::mem;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -55,7 +58,9 @@ use crate::testing::TestFrame;
 use crate::transport::envelopes::{MuxEnvelope, TransportEnvelope};
 use crate::transport::handshake::negotiation::MuxSettings;
 use crate::transport::handshake::receipt::StoredReceipt;
-use crate::transport::multiplex::{MuxHandle, MuxRekeyContext, MuxResponder, MuxTransport, RekeyPhase};
+use crate::transport::multiplex::{
+	FlagWake, MuxHandle, MuxRekeyContext, MuxResponder, MuxRole, MuxTransport, Parked, RekeyPhase,
+};
 use crate::transport::{CheckedLimits, EnvelopeSink, EnvelopeSource, TransportError, TransportResult};
 
 use super::{ClientRekey, RekeyDriver};
@@ -77,6 +82,9 @@ const PINGS: usize = 5;
 
 /// The time budget of one renewal of the client.
 const DEADLINE: Duration = Duration::from_secs(10);
+
+/// The stream that the server's caller opens.
+const SERVER_STREAM: u32 = MuxRole::Server.first_local_stream_id();
 
 /// A future that a step polls, as the drivers and the pings are.
 type Polled = Pin<Box<dyn Future<Output = TransportResult<()>>>>;
@@ -166,6 +174,11 @@ impl Step {
 	fn completes_work(self) -> bool {
 		!matches!(self, Step::Ping | Step::ServerRequests)
 	}
+
+	/// Whether the step polls a driver of either end.
+	fn drives(self) -> bool {
+		self.completes_work() && self != Step::Expire
+	}
 }
 
 /// What a record carries, as the properties tell records apart.
@@ -222,6 +235,8 @@ struct Lane {
 	recv: (u32, u64),
 	/// Whether the reader may open the next record.
 	admits: bool,
+	/// The waker of the reader that waits on the next record.
+	reader: Option<Waker>,
 	/// Whether a record arrived under another epoch than the receive cipher's.
 	desync: bool,
 }
@@ -235,6 +250,8 @@ struct LaneFacts {
 	send_epoch: u32,
 	recv_epoch: u32,
 	desync: bool,
+	/// Whether a reader waits on the next record.
+	reader_waits: bool,
 }
 
 impl LaneFacts {
@@ -266,6 +283,7 @@ impl Lane {
 			send: (0, 0),
 			recv: (0, 0),
 			admits: false,
+			reader: None,
 			desync: false,
 		};
 		Arc::new(Mutex::new(lane))
@@ -285,16 +303,17 @@ impl Lane {
 		Ok(kind)
 	}
 
-	/// Opens the next record once a step admits it. A record of another epoch
-	/// fails to open, as an AEAD record fails under another key.
-	fn open(&mut self) -> Poll<TransportResult<TransportEnvelope>> {
-		let Some(record) = self.records.get_mut(self.opened) else {
+	/// Opens the next record once a step admits it, and holds `reader` as the
+	/// waker of the waiting reader until then. A record of another epoch fails
+	/// to open, as an AEAD record fails under another key.
+	fn open(&mut self, reader: &Waker) -> Poll<TransportResult<TransportEnvelope>> {
+		let admitted = self.records.get_mut(self.opened).filter(|_| self.admits);
+		let Some(record) = admitted else {
+			self.reader = Some(reader.clone());
 			return Poll::Pending;
 		};
-		if !self.admits {
-			return Poll::Pending;
-		}
 
+		self.reader = None;
 		self.admits = false;
 		self.opened += 1;
 
@@ -336,6 +355,7 @@ impl Lane {
 			send_epoch: self.send.0,
 			recv_epoch: self.recv.0,
 			desync: self.desync,
+			reader_waits: self.reader.is_some(),
 		}
 	}
 }
@@ -347,8 +367,8 @@ fn locked(lane: &Mutex<Lane>) -> MutexGuard<'_, Lane> {
 }
 
 /// The sink of one endpoint, which seals into its lane. It yields once after
-/// it seals a `RekeyAck`, as a sink whose write returns after the record
-/// leaves.
+/// it seals a `RekeyAck` and wakes its writer at once, as a sink whose write
+/// returns after the record leaves.
 struct Sealer {
 	lane: Arc<Mutex<Lane>>,
 	clock: Arc<ManualClock>,
@@ -362,9 +382,12 @@ impl EnvelopeSink for Sealer {
 		}
 
 		let mut yielded = false;
-		poll_fn(|_| match mem::replace(&mut yielded, true) {
+		poll_fn(|cx| match mem::replace(&mut yielded, true) {
 			true => Poll::Ready(Ok(())),
-			false => Poll::Pending,
+			false => {
+				cx.waker().wake_by_ref();
+				Poll::Pending
+			}
 		})
 		.await
 	}
@@ -390,7 +413,7 @@ struct Opener {
 
 impl EnvelopeSource for Opener {
 	async fn read_envelope(&mut self) -> TransportResult<TransportEnvelope> {
-		poll_fn(|_| locked(&self.lane).open()).await
+		poll_fn(|cx| locked(&self.lane).open(cx.waker())).await
 	}
 
 	fn limits(&self) -> CheckedLimits {
@@ -430,26 +453,31 @@ impl From<TransportResult<()>> for End {
 
 /// One driver future, until it ends.
 enum Driven {
-	/// The driver runs.
-	Running(Polled),
+	/// The driver runs, and parks on the one waker of its task.
+	Running(Polled, Parked),
 	/// The driver ended, as this records.
 	Ended(End),
 }
 
 impl Driven {
+	/// A driver whose waker has fired, so its first step polls it.
 	fn new(future: impl Future<Output = TransportResult<()>> + 'static) -> Self {
-		Self::Running(Box::pin(future))
+		let task = FlagWake::parked();
+		task.waker().wake_by_ref();
+		Self::Running(Box::pin(future), task)
 	}
 
-	/// Polls the driver until it parks or ends. No waker reaches the model,
-	/// so each step polls again.
+	/// Polls the driver until it parks or ends, if its waker fired since its
+	/// last poll, as an executor polls a woken task.
 	fn run(&mut self) {
-		let Self::Running(future) = self else {
+		let Self::Running(future, task) = self else {
 			return;
 		};
+		if !task.take_wake() {
+			return;
+		}
 
-		let mut cx = Context::from_waker(noop_waker_ref());
-		let polled = future.as_mut().poll(&mut cx);
+		let polled = future.as_mut().poll(&mut task.cx());
 		if let Poll::Ready(result) = polled {
 			*self = Self::Ended(End::from(result));
 		}
@@ -458,8 +486,24 @@ impl Driven {
 	/// How the driver ended, or `None` while it runs.
 	fn ended(&self) -> Option<End> {
 		match self {
-			Self::Running(_) => None,
+			Self::Running(..) => None,
 			Self::Ended(end) => Some(*end),
+		}
+	}
+
+	/// Whether the waker of the driver fired since its last poll.
+	fn woken(&self) -> bool {
+		match self {
+			Self::Running(_, task) => task.woken(),
+			Self::Ended(_) => false,
+		}
+	}
+
+	/// The waker of the driver while it runs.
+	fn waker(&self) -> Option<&Waker> {
+		match self {
+			Self::Running(_, task) => Some(task.waker()),
+			Self::Ended(_) => None,
 		}
 	}
 }
@@ -499,6 +543,13 @@ impl Endpoint {
 			_responder: responder,
 		}
 	}
+
+	/// The facts of the shared state of the endpoint, with its reader and its
+	/// writer as the parties of its waker lists.
+	fn shared_facts(&self) -> String {
+		let drivers = [self.reader.waker(), self.writer.waker()];
+		self.handle.shared().facts([SERVER_STREAM], drivers)
+	}
 }
 
 /// The receipt that each endpoint starts from, which one renewal of the
@@ -523,15 +574,25 @@ struct ClientFacts {
 }
 
 /// The facts of one state.
+///
+/// They leave out the order of the outbound queue of each endpoint, because
+/// its writer driver holds the one receiver of the queue, and each read of that
+/// receiver takes a record. Each writer drains its queue in order, and a write
+/// step can run between the steps of any two enqueues, so each order of the
+/// records on the wire stays in reach.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Facts {
 	upstream: LaneFacts,
 	downstream: LaneFacts,
 	client: ClientFacts,
-	/// Whether the server began its shutdown.
-	server_shutdown: bool,
 	/// How the reader and the writer of the client, then of the server, ended.
 	ends: [Option<End>; 4],
+	/// Whether the waker of the reader and of the writer of the client, then
+	/// of the server, fired since the last poll of its driver.
+	woken: [bool; 4],
+	/// The shared state of the client, then of the server, as
+	/// [`Endpoint::shared_facts`] reads it.
+	shared: [String; 2],
 	/// The pings that the client's caller sent.
 	pings: usize,
 	/// Whether the server's caller opened its stream.
@@ -706,9 +767,16 @@ impl Session {
 		self.server_request = Some(request);
 	}
 
-	/// The reader of one endpoint takes the next record of `lane`.
+	/// The reader of one endpoint takes the next record of `lane`: the step
+	/// admits one record and wakes the reader that waits on the lane.
 	fn read(lane: &Mutex<Lane>, reader: &mut Driven) {
-		locked(lane).admits = true;
+		let waiting = {
+			let mut lane = locked(lane);
+			lane.admits = true;
+			lane.reader.take()
+		};
+		waiting.into_iter().for_each(Waker::wake);
+
 		reader.run();
 		locked(lane).admits = false;
 	}
@@ -758,13 +826,15 @@ impl Model for Session {
 
 	fn facts(&self) -> Facts {
 		let client = self.client.handle.shared();
-		let server = self.server.handle.shared();
-		let ends = [
-			self.client.reader.ended(),
-			self.client.writer.ended(),
-			self.server.reader.ended(),
-			self.server.writer.ended(),
+		let drivers = [
+			&self.client.reader,
+			&self.client.writer,
+			&self.server.reader,
+			&self.server.writer,
 		];
+		let ends = drivers.map(Driven::ended);
+		let woken = drivers.map(Driven::woken);
+		let shared = [self.client.shared_facts(), self.server.shared_facts()];
 
 		Facts {
 			upstream: locked(&self.upstream).facts(),
@@ -774,8 +844,9 @@ impl Model for Session {
 				hard_floor: client.hard_floor(),
 				shutdown: client.shutdown_begun(),
 			},
-			server_shutdown: server.shutdown_begun(),
 			ends,
+			woken,
+			shared,
 			pings: self.pings.len(),
 			server_requested: self.server_request.is_some(),
 			read_at_expiry: self.read_at_expiry,
@@ -906,13 +977,20 @@ crate::tb_cases! {
 	}
 }
 
-/// Each hard floor lifts, from every state that holds one, over the steps
-/// that complete work. `Case::Renewable` is the one graph that parks a floor.
-#[test]
-fn the_rekey_model_lifts_each_hard_floor() {
-	let graph = Case::Renewable.graph();
-	let lifted = graph.completion(Reached::hard_floor, |state| !state.hard_floor(), Step::completes_work);
-	assert_eq!(lifted, Completion::HOLDS);
+// Each hard floor lifts, from every state that holds one, over the steps that
+// complete work, and over the steps of the drivers alone, so the response to
+// the renewal lifts it with no deadline. `Case::Renewable` is the one graph
+// that parks a floor.
+crate::tb_cases! {
+	fn the_rekey_model_lifts_each_hard_floor(takes: fn(Step) -> bool) {
+		let graph = Case::Renewable.graph();
+		let lifted = graph.completion(Reached::hard_floor, |state| !state.hard_floor(), takes);
+		assert_eq!(lifted, Completion::HOLDS);
+	}
+	cases {
+		by_any_work => Step::completes_work,
+		by_the_drivers => Step::drives,
+	}
 }
 
 // A client at its drain floor with no renewal in flight has begun its

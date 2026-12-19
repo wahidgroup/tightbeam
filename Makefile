@@ -127,9 +127,11 @@ test: setup
 	@echo "Running tests..."
 	cargo test $(CARGO_FLAGS)
 
+# PART runs one part of the matrix: checks, unit, integration, or models. No
+# PART runs each part.
 test-all: setup
 	@echo "Running tests with all feature combinations..."
-	./scripts/test_features.sh
+	./scripts/test_features.sh $(PART)
 
 # The report lands in target/coverage/html.
 coverage: setup

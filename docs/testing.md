@@ -714,6 +714,7 @@ A model drives the code under test through every state it reaches. A test reads 
 | `Graph::states`, `Graph::edges`         | What the search kept of each state, and each edge as the indices of its two states and its step                                         |
 | `Graph::completion(holds, done, takes)` | Whether each state where `holds` is true reaches one where `done` is true over the steps that `takes` admits, with no stop or spin      |
 | `Completion::HOLDS`                     | The verdicts of a completion that holds in the failures and the divergences models                                                      |
+| `Completion::stranded`                  | The state at which a violated completion stops or spins, as its index in `Graph::states` and the steps that reach it                    |
 
 ## FMEA reports
 

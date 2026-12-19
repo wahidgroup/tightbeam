@@ -20,10 +20,12 @@ env:
   NO_HUSKY_HOOKS: "1"
 
 jobs:
+  # The four jobs split `make ci` into parts that run side by side. The
+  # Interop job runs `make interop` on OpenSSL 4.1.
   ci:
     name: CI
     runs-on: ubuntu-latest-l
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,8 +42,83 @@ jobs:
       - name: Setup
         run: make setup
 
-      - name: CI
-        run: make ci
+      - name: Lint
+        run: make lint
+
+      - name: Audit
+        run: make audit
+
+      - name: Build
+        run: make build
+
+      - name: Checks
+        run: make test-all PART=checks
+
+  unit:
+    name: Unit
+    runs-on: ubuntu-latest-l
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      - name: Setup
+        run: make setup
+
+      - name: Unit
+        run: make test-all PART=unit
+
+  integration:
+    name: Integration
+    runs-on: ubuntu-latest-l
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      - name: Setup
+        run: make setup
+
+      - name: Integration
+        run: make test-all PART=integration
+
+  models:
+    name: Models
+    runs-on: ubuntu-latest-l
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      - name: Setup
+        run: make setup
+
+      - name: Models
+        run: make test-all PART=models
 
   coverage:
     name: Coverage
@@ -102,8 +179,8 @@ jobs:
     timeout-minutes: 30
     env:
       # 4.1.0 is the first OpenSSL that reads the RFC 5083 tags and checks the
-      # authAttrs as AAD, so `make ci` on the stock OpenSSL leaves the tag of a
-      # sealed sample to this job.
+      # authAttrs as AAD, so the stock OpenSSL cannot check the tag of a sealed
+      # sample.
       OPENSSL_VERSION: 4.1.0
       OPENSSL_SHA256: 50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd
       OPENSSL_PREFIX: /home/runner/.local/openssl-4.1.0

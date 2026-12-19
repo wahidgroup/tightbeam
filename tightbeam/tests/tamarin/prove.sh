@@ -48,13 +48,17 @@ SERVED='--defines=NO_SETTLEMENT --defines=NO_ANONYMOUS --defines=NO_COMPROMISE'
 # control. A control names its lemma and the result that shows the attack:
 # `attack` for a falsified lemma, and `verified` for an exists-trace lemma.
 #
-# The runs fall into one group for each model and mode, and the workflow runs
-# each group of GROUP_NAMES as one job.
-GROUP_NAMES=(hpke hybrid cms rekey identity)
+# The runs fall into groups, and the workflow runs each group of GROUP_NAMES
+# as one job. The sound runs and the controls of a slow model take separate
+# groups, so each job stays short.
+GROUP_NAMES=(hpke hpke_controls hybrid hybrid_controls cms cms_auth cms_agreement rekey identity)
 
 HPKE=(
 	"sound hpke.spthy 1/2"
 	"sound hpke.spthy 2/2"
+)
+
+HPKE_CONTROLS=(
 	"control hpke.spthy client_authenticates_server attack --defines=UNBOUND_SIGNATURE $REPLY"
 	"control hpke.spthy forward_secrecy_client attack --defines=STATIC_SERVER_KEY $HANDSHAKE"
 	"control hpke.spthy forward_secrecy_client attack --defines=STATIC_SERVER_KEY $LEAK"
@@ -69,6 +73,7 @@ HPKE=(
 	"control hpke.spthy attack_on_settles_once verified --defines=REPLAYED_REPLY $SETTLEMENT --defines=NO_VERIFIER"
 	"control hpke.spthy receipt_proves_agreement attack --defines=UNBOUND_ANSWER $SETTLEMENT"
 	"control hpke.spthy answer_stays_secret attack --defines=UNSEALED_ACK $SETTLEMENT --defines=NO_VERIFIER"
+	"control hpke.spthy server_settles_with_client attack --defines=UNCHECKED_COUNTERSIGNATURE --defines=NO_ANONYMOUS --defines=NO_IDENTIFIED --defines=NO_VERIFIER --defines=NO_COMPROMISE"
 )
 
 HYBRID=(
@@ -76,25 +81,40 @@ HYBRID=(
 	"sound hpke.spthy 2/4 --defines=PREVIEW_PQC"
 	"sound hpke.spthy 3/4 --defines=PREVIEW_PQC"
 	"sound hpke.spthy 4/4 --defines=PREVIEW_PQC"
+)
+
+HYBRID_CONTROLS=(
 	"control hpke.spthy hybrid_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY $LEAK"
 	"control hpke.spthy hybrid_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=PQ_ONLY $LEAK"
 	"control hpke.spthy hybrid_server_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY $SERVED"
+	"control hpke.spthy hybrid_server_key_needs_both_breaks attack --defines=PREVIEW_PQC --defines=PQ_ONLY $SERVED"
+	"control hpke.spthy hybrid_closing_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY $SERVED"
 	"control hpke.spthy hybrid_closing_needs_both_breaks attack --defines=PREVIEW_PQC --defines=PQ_ONLY $SERVED"
 	"control hpke.spthy hybrid_answer_needs_both_breaks attack --defines=PREVIEW_PQC --defines=CLASSICAL_ONLY --defines=NO_ANONYMOUS --defines=NO_IDENTIFIED --defines=NO_VERIFIER --defines=NO_COMPROMISE"
+	"control hpke.spthy hybrid_answer_needs_both_breaks attack --defines=PREVIEW_PQC --defines=PQ_ONLY --defines=NO_ANONYMOUS --defines=NO_IDENTIFIED --defines=NO_VERIFIER --defines=NO_COMPROMISE"
 )
 
 CMS=(
 	"sound cms.spthy 1/2"
 	"sound cms.spthy 2/2"
+)
+
+# The controls of authentication and of the keys.
+CMS_AUTH=(
 	"control cms.spthy attack_on_server_authentication verified --defines=UNBOUND_SIGNATURE --defines=FOCUS --defines=ACCEPT_ONLY"
+	"control cms.spthy attack_on_server_authentication verified --defines=UNPAIRED_SIGNER --defines=FOCUS"
 	"control cms.spthy attack_on_client_authentication verified --defines=UNBOUND_FINISHED --defines=FOCUS"
 	"control cms.spthy attack_on_forward_secrecy verified --defines=NO_EE --defines=FOCUS"
+	"control cms.spthy attack_on_server_key verified --defines=NO_BASE --defines=NO_SERVER_LEAK"
+)
+
+# The controls of agreement, of the closing, and of the client key.
+CMS_AGREEMENT=(
 	"control cms.spthy client_key_needs_both_secrets attack --defines=NO_BASE"
 	"control cms.spthy client_agrees_on_negotiation attack --defines=UNBOUND_OFFER --defines=FOCUS"
 	"control cms.spthy client_agrees_on_negotiation attack --defines=UNBOUND_TRANSPORT --defines=FOCUS"
 	"control cms.spthy client_agrees_on_negotiation attack --defines=UNBOUND_TERMS"
 	"control cms.spthy attack_on_closing_once verified --defines=REPLAYED_REPLY"
-	"control cms.spthy attack_on_server_key verified --defines=NO_BASE --defines=NO_SERVER_LEAK"
 	"control cms.spthy closing_stays_secret attack --defines=NO_BASE"
 )
 
@@ -108,6 +128,7 @@ REKEY=(
 	"control rekey.spthy next_epoch_secret_at_server attack --defines=NO_FRESH_EXCHANGE"
 	"control rekey.spthy client_agrees_with_server attack --defines=UNPINNED_SHARE"
 	"control rekey.spthy client_agrees_with_server attack --defines=UNCHAINED_PIN --heuristic=C"
+	"control rekey.spthy links_agree attack --defines=FROZEN_CHAIN"
 )
 
 IDENTITY=(
@@ -140,11 +161,11 @@ contain() {
 }
 
 # One thread of the runtime needs less memory than one for each core, so two
-# runs share a runner. The derivation check has a time limit of its own,
-# which load can trip.
+# runs share a runner. The derivation check has a default limit of 5 seconds,
+# which load can trip, so it runs under a limit of 600.
 tamarin() {
 	image tamarin "$IMAGE"
-	contain "$IMAGE" tamarin-prover +RTS -N1 -RTS --quit-on-warning --derivcheck-timeout=0 "$@"
+	contain "$IMAGE" tamarin-prover +RTS -N1 -RTS --quit-on-warning --derivcheck-timeout=600 "$@"
 }
 
 proverif() {

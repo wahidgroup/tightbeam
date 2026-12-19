@@ -33,6 +33,7 @@ Contributors MUST:
 ```bash
 make test                              # cargo test
 make test-all                          # feature-matrix script
+make test-all PART=unit                # one part: checks, unit, integration, or models
 make build features="std,tcp,tokio"    # feature-gated build
 make test no-default=1 features="testing"
 make fuzz-test                         # short AFL smoke run

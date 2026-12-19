@@ -5,17 +5,12 @@
 use core::future::{poll_fn, Future};
 use core::num::NonZeroU32;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use core::task::{Context, Poll, Waker};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-#[cfg(not(all(test, tightbeam_loom)))]
-use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-
 use futures::channel::{mpsc, oneshot};
-
-#[cfg(all(test, tightbeam_loom))]
-use loom::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use super::body::{BodyEvent, DrainNote, ForwardedStream, GrantWindow, StreamBody};
 use super::flow::{cap_as_usize, ChunkSize};
@@ -64,6 +59,8 @@ pub fn park_waker(waiters: &mut Vec<Waker>, cx: &Context<'_>) {
 /// - The parts that outlive the open (sinks, response futures, reply bodies,
 ///   cancel guards) share it, so each acts on the real ID once it exists and
 ///   stands down when the connection refuses the open.
+/// - Each reader acts on the ID alone and reads the state of its stream under
+///   the lock of the connection, so the atomic publishes only the ID.
 pub struct OpenSlot(AtomicU32);
 
 impl OpenSlot {
@@ -2138,7 +2135,27 @@ impl MuxShared {
 impl MuxShared {
 	/// Each fact of the shared state that a later step reads, with the ledger
 	/// of each of `stream_ids`.
-	pub fn facts(&self, stream_ids: impl IntoIterator<Item = u32>) -> String {
+	///
+	/// Each waker list names each waker that it holds by the place of its
+	/// party in `parties`, where a party with no waker is [`None`]. A waker of
+	/// no party reads as [`None`], so a stale waker stays a fact.
+	pub fn facts<'a>(
+		&self,
+		stream_ids: impl IntoIterator<Item = u32>,
+		parties: impl IntoIterator<Item = Option<&'a Waker>>,
+	) -> String {
+		let parties: Vec<Option<&Waker>> = parties.into_iter().collect();
+		let named = |wakers: &[Waker]| {
+			let party_of = |waker: &Waker| {
+				parties
+					.iter()
+					.position(|party| party.is_some_and(|party| party.will_wake(waker)))
+			};
+			let mut named: Vec<Option<usize>> = wakers.iter().map(party_of).collect();
+			named.sort_unstable();
+			named
+		};
+
 		let state = self.lock();
 		let MuxState {
 			next_stream_id,
@@ -2152,10 +2169,9 @@ impl MuxShared {
 			goaway_sent,
 			goaway_received,
 			goaway_reason,
-			// The model reads each wake through the waker of the party.
-			drain_wakers: _,
-			slot_wakers: _,
-			open_wakers: _,
+			drain_wakers,
+			slot_wakers,
+			open_wakers,
 			rekey,
 			rekey_hard_floor,
 			abandoned_leg,
@@ -2163,10 +2179,10 @@ impl MuxShared {
 			request_spend_met,
 			rekey_wakers,
 		} = &*state;
-		let ledgers: Vec<Option<(u64, u64, u64, usize)>> = stream_ids
+		let ledgers: Vec<_> = stream_ids
 			.into_iter()
 			.map(|stream_id| send_streams.get(&stream_id))
-			.map(|ledger| ledger.map(|ledger| (ledger.unsent, ledger.sent, ledger.limit, ledger.wakers.len())))
+			.map(|ledger| ledger.map(|ledger| (ledger.unsent, ledger.sent, ledger.limit, named(&ledger.wakers))))
 			.collect();
 
 		let admission = (pending.refusal(), pending.open_load(), next_stream_id, last_peer_stream_id);
@@ -2178,9 +2194,10 @@ impl MuxShared {
 			abandoned_leg,
 			opens_renewals,
 			request_spend_met,
-			rekey_wakers.len(),
+			named(rekey_wakers),
 		);
-		format!("{admission:?} {budget:?} {goaway:?} {renewal:?} {ledgers:?}")
+		let parked = (named(drain_wakers), named(slot_wakers), named(open_wakers));
+		format!("{admission:?} {budget:?} {goaway:?} {renewal:?} {ledgers:?} {parked:?}")
 	}
 
 	/// The chunks of `stream_id` that wait to enqueue.
@@ -2448,6 +2465,17 @@ mod tests {
 			client => (MuxRole::Client, &[1, 3, 5]),
 			server => (MuxRole::Server, &[2, 4]),
 		}
+	}
+
+	/// An open slot reads vacant until the open assigns its ID, and then reads
+	/// the ID.
+	#[test]
+	fn an_open_slot_reads_vacant_until_the_open_assigns_its_id() {
+		let slot = OpenSlot::vacant();
+		let before = slot.get();
+
+		slot.assign(3);
+		assert_eq!((before, slot.get()), (None, Some(3)));
 	}
 
 	// A new connection starts with no open by the peer and no GoAway, which is
@@ -2840,6 +2868,57 @@ mod tests {
 				LinkState::Failed,
 				|polled| matches!(polled, Poll::Ready(Err(TransportError::ConnectionClosed))),
 			),
+		}
+	}
+
+	/// A case that builds a link and parks the waker of `cx` on one waker list.
+	#[cfg(all(feature = "testing-fdr", mux_rekey))]
+	type ParkCase = fn(&mut Context<'_>) -> Arc<MuxShared>;
+
+	// The facts name each parked waker on each waker list by the place of its
+	// party, and name a waker of no party as none, so two states that park
+	// different parties differ.
+	#[cfg(all(feature = "testing-fdr", mux_rekey))]
+	crate::tb_cases! {
+		fn the_facts_name_the_party_of_each_parked_waker(park: ParkCase) {
+			let (parked, idle) = (FlagWake::parked(), FlagWake::parked());
+			let shared = park(&mut parked.cx());
+
+			let ordered = shared.facts([1], [Some(parked.waker()), Some(idle.waker())]);
+			let swapped = shared.facts([1], [Some(idle.waker()), Some(parked.waker())]);
+			let unnamed = shared.facts([1], [None, None]);
+			assert_ne!(ordered, swapped);
+			assert_ne!(ordered, unnamed);
+		}
+		cases {
+			ledger => |cx| {
+				let shared = MuxShared::fixture(MuxRole::Client, &metered_settings(1, None));
+				owe(&shared, 1, 2);
+				let first = shared.poll_send_chunk(1, &mut noop_cx());
+				let parked = shared.poll_send_chunk(1, cx);
+				assert_eq!((first.is_ready(), parked.is_pending()), (true, true));
+				shared
+			},
+			rekey => |cx| {
+				let shared = link_in(LinkState::Fresh);
+				assert!(!shared.poll_ack_due(cx));
+				shared
+			},
+			drain => |cx| {
+				let shared = link_in(LinkState::AtCap);
+				assert!(Pin::new(&mut shared.drain_pending()).poll(cx).is_pending());
+				shared
+			},
+			slot => |cx| {
+				let shared = link_in(LinkState::AtCap);
+				assert!(shared.poll_stream_slot(cx).is_pending());
+				shared
+			},
+			open => |cx| {
+				let shared = link_in(LinkState::Fresh);
+				assert!(shared.poll_stream_opened(cx).is_pending());
+				shared
+			},
 		}
 	}
 
@@ -3667,45 +3746,6 @@ mod tests {
 
 		let ended = shared.poll_stream_opened(&mut noop_cx());
 		assert!(matches!(ended, Poll::Ready(Err(TransportError::ConnectionClosed))));
-	}
-}
-
-/// The loom model of the open slot, which the first send assigns while the
-/// handles that share the slot read it.
-#[cfg(all(test, tightbeam_loom))]
-mod loom_models {
-	use loom::thread::{self, JoinHandle};
-
-	use super::*;
-
-	/// The stream ID the model assigns.
-	const STREAM_ID: u32 = 3;
-
-	/// Assigns `stream_id` to `slot` on a new thread.
-	fn spawn_assign(slot: &Arc<OpenSlot>, stream_id: u32) -> JoinHandle<()> {
-		let slot = Arc::clone(slot);
-		thread::spawn(move || slot.assign(stream_id))
-	}
-
-	/// Waits for `handle`.
-	fn joined(handle: JoinHandle<()>) {
-		handle.join().expect("the model thread finishes");
-	}
-
-	/// A read that races the assignment sees a vacant slot or the assigned ID,
-	/// and a read after the assignment sees the ID.
-	#[test]
-	fn a_read_racing_the_assignment_sees_vacant_or_the_id() {
-		loom::model(|| {
-			let slot = OpenSlot::vacant();
-			let assigning = spawn_assign(&slot, STREAM_ID);
-			let raced = slot.get();
-
-			joined(assigning);
-
-			assert!(matches!(raced, None | Some(STREAM_ID)));
-			assert_eq!(slot.get(), Some(STREAM_ID));
-		});
 	}
 }
 

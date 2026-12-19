@@ -243,11 +243,24 @@ impl Closer {
 			Self::Ended => "ended",
 		}
 	}
+
+	/// The waker that the trailer parked on at its last poll.
+	fn waker(&self) -> Option<&Waker> {
+		match self {
+			Self::Waiting(parked) => Some(&parked.waker),
+			Self::Idle | Self::Owed | Self::Ended => None,
+		}
+	}
 }
 
 /// Whether `parked` holds a party that its waker has not woken.
 fn waits(parked: &Option<Parked>) -> bool {
 	parked.as_ref().is_some_and(|parked| !parked.woken())
+}
+
+/// The waker of the party that `parked` holds.
+fn waker_of(parked: &Option<Parked>) -> Option<&Waker> {
+	parked.as_ref().map(|parked| &parked.waker)
 }
 
 /// One connection that the search drives through a path of steps.
@@ -688,7 +701,8 @@ struct Facts {
 	closer: &'static str,
 	/// Whether the writer waits on its waker, and whether it holds an ack.
 	writer: (bool, bool),
-	/// The facts of the shared state, as [`MuxShared::facts`] reads them.
+	/// The facts of the shared state, as [`MuxShared::facts`] reads them, with
+	/// the caller of each stream, the close, and the writer as its parties.
 	shared: String,
 }
 
@@ -723,7 +737,12 @@ impl Model for Connection {
 		let callers: Vec<(bool, bool)> = self.callers.iter().map(|caller| (caller.is_some(), waits(caller))).collect();
 		let closer = self.closer.fact();
 		let writer = (waits(&self.writer), self.holds_ack);
-		let shared = self.shared.facts(ids.iter().copied());
+		let parties = self
+			.callers
+			.iter()
+			.map(waker_of)
+			.chain([self.closer.waker(), waker_of(&self.writer)]);
+		let shared = self.shared.facts(ids.iter().copied(), parties);
 
 		Facts { streams, ids, callers, closer, writer, shared }
 	}

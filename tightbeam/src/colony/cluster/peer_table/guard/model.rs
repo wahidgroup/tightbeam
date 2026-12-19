@@ -1,9 +1,9 @@
 //! The peer table, which the house checker reads as a model.
 //!
-//! The model is the state graph of one [`PeerTable`] with small caps, on a
-//! clock that stays still:
+//! The model is two state graphs of one [`PeerTable`] with small caps. The
+//! house graph holds the clock still, and the clocked graph moves it:
 //!
-//! - From each state it reaches, a search calls each step on each address.
+//! - From each state it reaches, a search calls each step of its graph.
 //! - Each learned table holds at most two entries, each prefix bucket of a
 //!   table holds at most one, and each signer holds at most one tried entry.
 //! - Four learnable addresses span three prefixes, and the anchor shares the prefix of the first two.
@@ -12,28 +12,46 @@
 //!   address. One step excludes the gateway's own address, which is the last
 //!   learnable address.
 //! - A candidate fails at most two probes, so two failed candidates can rank apart.
+//! - In the clocked graph, a step learns a hint of one of three addresses in
+//!   three prefixes, or fails a probe of it. A beat draws the candidates to
+//!   probe, and a probe fails only on a drawn candidate. The clock moves one
+//!   probe backoff at a time, up to three times.
+//! - A draw takes every due candidate, because the model holds fewer candidates
+//!   than a draw takes. Each cursor of the draw then gives the same sample, so
+//!   the facts leave the cursor out.
 //!
-//! The properties hold over every state and every edge:
+//! The properties hold over every state and every edge of the house graph:
 //!
 //! - No learned table and no prefix bucket passes its cap.
 //! - No address sits in both learned tables.
 //! - Neither learned table holds the anchor, or the own address once the gateway excludes it.
 //! - No signer holds more tried entries than its cap.
 //! - No tried peer stays at its failure bound.
+//! - A hint past a cap lands in the slot of a failed candidate that the cap lets it displace.
+//!
+//! The properties that read a yielded slot hold over both graphs:
+//!
 //! - No step drops a candidate that never failed a probe, other than the candidate at its own address.
 //! - A candidate that yields its slot to an admission has the most failed
-//!   probes in the reach of the admitted address.
-//! - A hint past a cap lands in the slot of a failed candidate that the cap lets it displace.
+//!   probes in the reach of the admitted address, and among those the oldest
+//!   probe.
+//!
+//! The property of the draw holds over the clocked graph:
+//!
+//! - A draw takes each candidate whose backoff has passed, and no other, and
+//!   each state that holds such a candidate with no probe out has a draw.
 //!
 //! [`PeerTable`]: crate::colony::cluster::PeerTable
 
+use core::cmp::Reverse;
 use core::num::NonZeroUsize;
+use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::clock::UnixMillis;
-use crate::colony::cluster::{AddressGroup, AdmittedDial, MemoryPeerStore, PeerHint, PeerTable};
-use crate::constants::MAX_PEER_TRIED_FAILURES;
+use crate::colony::cluster::{AddressGroup, AdmittedDial, ClusterError, MemoryPeerStore, PeerHint, PeerTable};
+use crate::constants::{MAX_PEER_TRIED_FAILURES, PEER_PROBE_BACKOFF_MS};
 use crate::testing::fdr::{Graph, Model};
 
 use super::{Bounds, GuardedTable, TableState};
@@ -69,13 +87,25 @@ const TRIED_PER_SIGNER: usize = 1;
 /// The failed probes that a candidate of the model reaches.
 const PROBE_FAILURES: usize = 2;
 
-/// The one reading of the clock.
-const NOW: UnixMillis = UnixMillis::new(0);
+/// The addresses of [`ADDRESSES`] that the clocked graph learns, one in each
+/// prefix. Two failed candidates fill the new table, and the third hint passes
+/// its cap.
+const CLOCKED: [usize; 3] = [0, 2, 3];
+
+/// The steps that the clock takes, each one probe backoff long. The third
+/// reaches the end of the wait of a candidate that failed its second probe at
+/// the first step.
+const TICKS: u64 = 3;
+
+/// The wait that the backoff of a candidate earns at each count of failed
+/// probes that the model reaches: none before the first failure, the base
+/// backoff after it, and twice the base after the second.
+const WAITS: [u64; PROBE_FAILURES + 1] = [0, PEER_PROBE_BACKOFF_MS, 2 * PEER_PROBE_BACKOFF_MS];
 
 /// The most states that the search finds before it fails.
 const MAX_STATES: usize = 100_000;
 
-/// One step that a party of the gateway takes on one address.
+/// One step that a party of the gateway takes, on one address or on the clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
 	/// A peer shares a hint of the address.
@@ -93,19 +123,25 @@ enum Step {
 	Expel(usize),
 	/// The gateway excludes its own address.
 	ExcludeOwn,
+	/// A beat draws the candidates whose probe is due.
+	Draw,
+	/// The clock moves one probe backoff on.
+	Tick,
 }
 
 impl Step {
-	/// The index in [`ADDRESSES`] of the address that the step names.
-	fn address(self) -> usize {
+	/// The index in [`ADDRESSES`] of the address that the step names, or
+	/// [`None`] for a step that names no address.
+	fn address(self) -> Option<usize> {
 		match self {
 			Step::Learn(index)
 			| Step::Verify(index, _)
 			| Step::FailProbe(index)
 			| Step::Discard(index)
 			| Step::FailBeat(index)
-			| Step::Expel(index) => index,
-			Step::ExcludeOwn => OWN,
+			| Step::Expel(index) => Some(index),
+			Step::ExcludeOwn => Some(OWN),
+			Step::Draw | Step::Tick => None,
 		}
 	}
 }
@@ -115,6 +151,8 @@ impl Step {
 struct Place {
 	/// The failed probes of the candidate, while the new table holds it.
 	new: Option<usize>,
+	/// The last probe of the candidate, while the new table holds it.
+	probed: Option<UnixMillis>,
 	/// The failed beats and the index of the signer of the peer, while the
 	/// tried table holds it. The count stops at the failure bound.
 	tried: Option<(usize, Option<usize>)>,
@@ -124,7 +162,8 @@ impl Place {
 	/// Where `state` holds the address at `index`.
 	fn of(state: &TableState, index: usize) -> Self {
 		let dial = dial(index);
-		let new = state.new.get(&dial).map(|entry| entry.failures);
+		let candidate = state.new.get(&dial);
+		let (new, probed) = (candidate.map(|entry| entry.failures), candidate.map(|entry| entry.last_probe));
 		let tried = state.tried.get(&dial).map(|entry| {
 			let failures = entry.failures.min(MAX_PEER_TRIED_FAILURES);
 			let peer_id = entry.peer_id.as_deref();
@@ -132,7 +171,7 @@ impl Place {
 			(failures, signer)
 		});
 
-		Self { new, tried }
+		Self { new, probed, tried }
 	}
 
 	/// Whether a learned table holds the address.
@@ -150,6 +189,10 @@ struct Snapshot {
 	anchor_verified: bool,
 	/// Whether the gateway excluded its own address.
 	own_excluded: bool,
+	/// The reading of the clock.
+	now: UnixMillis,
+	/// Whether a probe of each address that a draw took is still out.
+	drawn: [bool; ADDRESSES.len()],
 }
 
 impl Snapshot {
@@ -234,6 +277,7 @@ impl Snapshot {
 	fn failed_in_reach(&self, index: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
 		let full_bucket = self.bucket_lengths(index).0 >= MAX_PER_BUCKET;
 		let in_reach = move |other: usize| !full_bucket || group(other) == group(index);
+
 		let failed = self.candidates().filter(|(_, failures)| *failures > 0);
 		failed.filter(move |(other, _)| in_reach(*other))
 	}
@@ -260,6 +304,39 @@ impl Snapshot {
 		let counts: HashSet<usize> = self.failed_in_reach(index).map(|(_, failures)| failures).collect();
 		self.owes_a_slot_to(index) && counts.len() > 1
 	}
+
+	/// Whether a hint of the address at `index` is owed a slot, and two failed
+	/// candidates in its reach hold the same count of failed probes and were
+	/// probed at different times.
+	fn owes_a_slot_by_age_to(&self, index: usize) -> bool {
+		let ranks: HashSet<_> = self.failed_in_reach(index).filter_map(|(other, _)| self.rank(other)).collect();
+		let counts: HashSet<usize> = ranks.iter().map(|(failures, _)| *failures).collect();
+		self.owes_a_slot_to(index) && ranks.len() > counts.len()
+	}
+
+	/// The rank of the candidate at `index` for the slot that it yields: its
+	/// failed probes, and then the age of its last probe.
+	fn rank(&self, index: usize) -> Option<(usize, Reverse<UnixMillis>)> {
+		let place = self.place(index);
+		place.new.zip(place.probed.map(Reverse))
+	}
+
+	/// Whether a candidate with no probe out has a probe due.
+	fn awaits_a_draw(&self) -> bool {
+		self.candidates().any(|(index, _)| !self.drawn[index] && self.probe_due(index))
+	}
+
+	/// Whether a probe of the candidate at `index` is due: the wait that
+	/// [`WAITS`] gives its count of failed probes has passed since its last
+	/// probe.
+	fn probe_due(&self, index: usize) -> bool {
+		let place = self.place(index);
+		let wait = place.new.and_then(|failures| WAITS.get(failures));
+		let waited = place.probed.map(|probed| self.now.abs_diff(probed));
+
+		let measured = wait.zip(waited);
+		measured.is_some_and(|(wait, waited)| waited >= Duration::from_millis(*wait))
+	}
 }
 
 /// The admitted dial of the address at `index` of [`ADDRESSES`].
@@ -275,6 +352,8 @@ fn group(index: usize) -> AddressGroup {
 /// One gateway's peer table under the caps of the model.
 struct Gateway {
 	table: PeerTable,
+	now: UnixMillis,
+	drawn: [bool; ADDRESSES.len()],
 }
 
 impl Gateway {
@@ -292,6 +371,40 @@ impl Gateway {
 		let state = GuardedTable::new(bounds, []);
 		Self {
 			table: PeerTable::assemble(Vec::from([anchor]), state, Arc::new(MemoryPeerStore)),
+			now: UnixMillis::new(0),
+			drawn: [false; ADDRESSES.len()],
+		}
+	}
+
+	/// The beat draws the candidates whose probe is due, and marks a probe of
+	/// each one out.
+	fn draw(&mut self) -> Result<(), ClusterError> {
+		let sample = self.table.probe_sample(self.now)?;
+		for drawn in &sample {
+			let index = (0..ADDRESSES.len()).find(|index| dial(*index) == *drawn);
+			let index = index.expect("a draw takes an address of the model");
+			self.drawn[index] = true;
+		}
+
+		Ok(())
+	}
+
+	/// The clock moves one probe backoff on, up to its last step.
+	fn tick(&mut self) {
+		let last = UnixMillis::new(TICKS * PEER_PROBE_BACKOFF_MS);
+		if self.now < last {
+			self.now = self.now.saturating_add(Duration::from_millis(PEER_PROBE_BACKOFF_MS));
+		}
+	}
+
+	/// Clears the probe out of each address outside the new table, because a
+	/// probe fails only on a candidate of the new table.
+	fn settle_draws(&mut self) {
+		let held = |state: &TableState| core::array::from_fn(|index| state.new.contains_key(&dial(index)));
+		let read = self.table.state.read(held);
+		let candidates: [bool; ADDRESSES.len()] = read.expect("the model never poisons the table");
+		for (drawn, candidate) in self.drawn.iter_mut().zip(candidates) {
+			*drawn &= candidate;
 		}
 	}
 
@@ -323,29 +436,38 @@ impl Model for Gateway {
 	}
 
 	fn take(&mut self, step: Step) {
+		let now = self.now;
 		let outcome = match step {
 			Step::Learn(index) => {
 				let hint = PeerHint::fixture(ADDRESSES[index]);
-				self.table.learn([hint], NOW).map(drop)
+				self.table.learn([hint], now).map(drop)
 			}
 			Step::Verify(index, signer) => {
 				let peer_id = signer.map(|signer| SIGNERS[signer]);
-				self.table.promote(dial(index), peer_id, NOW).map(drop)
+				self.drawn[index] = false;
+				self.table.promote(dial(index), peer_id, now).map(drop)
 			}
 			Step::FailProbe(index) => {
 				if self.failed_each_probe(index) {
 					return;
 				}
 
-				self.table.record_probe_failure(dial(index), NOW)
+				self.drawn[index] = false;
+				self.table.record_probe_failure(dial(index), now)
 			}
 			Step::Discard(index) => self.table.discard(dial(index)),
 			Step::FailBeat(index) => self.table.record_failure(dial(index)).map(drop),
 			Step::Expel(index) => self.table.expel(dial(index)),
 			Step::ExcludeOwn => self.table.exclude_self(dial(OWN).address()),
+			Step::Draw => self.draw(),
+			Step::Tick => {
+				self.tick();
+				Ok(())
+			}
 		};
 
 		outcome.expect("the model never poisons the table");
+		self.settle_draws();
 	}
 
 	fn facts(&self) -> Snapshot {
@@ -354,7 +476,7 @@ impl Model for Gateway {
 			let anchor_verified = state.anchors_verified.contains_key(&dial(ANCHOR));
 			let own_excluded = state.local == Some(dial(OWN).address());
 
-			Snapshot { places, anchor_verified, own_excluded }
+			Snapshot { places, anchor_verified, own_excluded, now: self.now, drawn: self.drawn }
 		});
 
 		read.expect("the model never poisons the table")
@@ -365,26 +487,88 @@ impl Model for Gateway {
 	}
 }
 
-/// The graph of the model, which the tests of its properties share.
+/// The gateway of the clocked graph, whose clock moves, and whose probe fails
+/// only on a candidate that a draw took. Its steps name the addresses of
+/// [`CLOCKED`] alone, so the clock multiplies a graph of few states.
+struct Clocked(Gateway);
+
+impl Model for Clocked {
+	type Step = Step;
+	type Reached = Snapshot;
+	type Facts = Snapshot;
+
+	fn steps() -> Vec<Step> {
+		let per_address = CLOCKED
+			.into_iter()
+			.flat_map(|index| [Step::Learn(index), Step::FailProbe(index)]);
+		per_address.chain([Step::Draw, Step::Tick]).collect()
+	}
+
+	fn take(&mut self, step: Step) {
+		let undrawn = matches!(step, Step::FailProbe(index) if !self.0.drawn[index]);
+		if undrawn {
+			return;
+		}
+
+		self.0.take(step);
+	}
+
+	fn facts(&self) -> Snapshot {
+		self.0.facts()
+	}
+
+	fn reached(&self) -> Snapshot {
+		self.0.reached()
+	}
+}
+
+/// The house graph of the model, which the tests of its properties share.
 fn house() -> &'static Graph<Gateway> {
 	static HOUSE: OnceLock<Graph<Gateway>> = OnceLock::new();
 	HOUSE.get_or_init(|| Graph::search(Gateway::new, MAX_STATES))
 }
 
-/// Each edge of the house graph on which a candidate at another address than
-/// that of the step leaves the new table, with the index of that candidate.
-fn displacements() -> impl Iterator<Item = (usize, Step, usize, usize)> {
-	let states = house().states();
-	house().edges().flat_map(move |(from, step, to)| {
+/// The clocked graph of the model, which the tests of its properties share.
+fn clocked() -> &'static Graph<Clocked> {
+	static CLOCKED_GRAPH: OnceLock<Graph<Clocked>> = OnceLock::new();
+	CLOCKED_GRAPH.get_or_init(|| Graph::search(|| Clocked(Gateway::new()), MAX_STATES))
+}
+
+/// Each edge of `graph` on which a candidate at another address than that of
+/// the step leaves the new table, with the state before the step, the step,
+/// and the index of that candidate.
+fn displacements<M>(graph: &'static Graph<M>) -> impl Iterator<Item = (&'static Snapshot, Step, usize)>
+where
+	M: Model<Step = Step, Reached = Snapshot>,
+{
+	let states = graph.states();
+	graph.edges().flat_map(move |(from, step, to)| {
 		let (before, after) = (&states[from], &states[to]);
 		let left = before.candidates().filter(move |(index, _)| after.place(*index).new.is_none());
-		let displaced = left.filter(move |(index, _)| *index != step.address());
-		displaced.map(move |(index, _)| (from, step, to, index))
+		let displaced = left.filter(move |(index, _)| Some(*index) != step.address());
+		displaced.map(move |(index, _)| (before, step, index))
 	})
 }
 
-/// The search reaches the following hazards, so no property holds for want of
-/// its hazard:
+/// Each displacement of the house graph and of the clocked graph.
+fn every_displacement() -> impl Iterator<Item = (&'static Snapshot, Step, usize)> {
+	displacements(house()).chain(displacements(clocked()))
+}
+
+/// Each edge of the clocked graph on which a beat draws, with each candidate
+/// that had no probe out before the draw, and whether the draw took it.
+fn draws() -> impl Iterator<Item = (&'static Snapshot, usize, bool)> {
+	let states = clocked().states();
+	let edges = clocked().edges().filter(|(_, step, _)| *step == Step::Draw);
+	edges.flat_map(move |(from, _, to)| {
+		let (before, after) = (&states[from], &states[to]);
+		let idle = before.candidates().filter(move |(index, _)| !before.drawn[*index]);
+		idle.map(move |(index, _)| (before, index, after.drawn[index]))
+	})
+}
+
+/// The house search reaches the following hazards, so no property holds for
+/// want of its hazard:
 ///
 /// - Each table at its cap, and a bucket of the new table at its cap while the table has room.
 /// - A resident under one signer beside an untested candidate of its prefix,
@@ -417,6 +601,28 @@ fn the_peer_table_model_reaches_each_hazard() {
 		reaches(&|state| state.own_excluded),
 	];
 	assert_eq!(hazards, [true; 9]);
+}
+
+/// The clocked search reaches the following hazards, so no property of the
+/// clock holds for want of its hazard:
+///
+/// - Two failed candidates in the reach of one hint that tie on failed probes
+///   and were probed at different times.
+/// - For each count of failed probes, a draw that takes a candidate whose wait has passed.
+/// - For each count of failed probes past none, a draw that skips a candidate whose wait has not passed.
+#[test]
+fn the_clocked_peer_table_model_reaches_each_hazard() {
+	let by_age = |state: &Snapshot| CLOCKED.into_iter().any(|index| state.owes_a_slot_by_age_to(index));
+	let drawn_at = |failures: usize, taken: bool| {
+		let mut at = draws().filter(|(before, index, _)| before.place(*index).new == Some(failures));
+		at.any(|(_, _, drawn)| drawn == taken)
+	};
+
+	let tied = clocked().states().iter().any(by_age);
+	let taken: [bool; PROBE_FAILURES + 1] = core::array::from_fn(|failures| drawn_at(failures, true));
+	let skipped: [bool; PROBE_FAILURES] = core::array::from_fn(|failures| drawn_at(failures + 1, false));
+	let reached = (true, [true; PROBE_FAILURES + 1], [true; PROBE_FAILURES]);
+	assert_eq!((tied, taken, skipped), reached);
 }
 
 /// Neither learned table passes its cap.
@@ -469,26 +675,22 @@ fn the_peer_table_model_evicts_each_tried_peer_at_its_bound() {
 /// candidate at its own address.
 #[test]
 fn the_peer_table_model_displaces_no_untested_candidate() {
-	let states = house().states();
-	let untested = displacements().filter(|(from, _, _, index)| states[*from].place(*index).new == Some(0));
-
-	let displaced: Vec<(usize, Step, usize, usize)> = untested.collect();
+	let untested = every_displacement().filter(|(before, _, index)| before.place(*index).new == Some(0));
+	let displaced: Vec<(&Snapshot, Step, usize)> = untested.collect();
 	assert!(displaced.is_empty(), "{displaced:?}");
 }
 
-/// A candidate that yields its slot to an admission has the most failed
-/// probes in the reach of the admitted address.
+/// A candidate that yields its slot to an admission has the most failed probes
+/// in the reach of the admitted address, and among those the oldest probe.
 #[test]
 fn the_peer_table_model_displaces_the_most_failed_candidate() {
-	let states = house().states();
-	let outranked = displacements().filter(|(from, step, _, index)| {
-		let before = &states[*from];
-		let failures = before.place(*index).new;
-		let most = before.failed_in_reach(step.address()).map(|(_, failures)| failures).max();
-		failures != most
+	let outranked = every_displacement().filter(|(before, step, index)| {
+		let in_reach = |address: usize| before.failed_in_reach(address).map(|(other, _)| before.rank(other));
+		let most = step.address().and_then(|address| in_reach(address).max().flatten());
+		before.rank(*index) != most
 	});
 
-	let outranked: Vec<(usize, Step, usize, usize)> = outranked.collect();
+	let outranked: Vec<(&Snapshot, Step, usize)> = outranked.collect();
 	assert!(outranked.is_empty(), "{outranked:?}");
 }
 
@@ -513,4 +715,25 @@ fn the_peer_table_model_gives_a_failed_slot_to_a_newcomer() {
 	}
 
 	assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// A draw takes each candidate whose backoff has passed, and no other, and
+/// each state that holds such a candidate with no probe out has a draw.
+#[test]
+fn the_peer_table_model_draws_each_due_candidate() {
+	let misdrawn = draws().filter(|(before, index, drawn)| before.probe_due(*index) != *drawn);
+	let misdrawn: Vec<(&Snapshot, usize, bool)> = misdrawn.collect();
+	let drawing: HashSet<usize> = clocked()
+		.edges()
+		.filter_map(|(from, step, _)| (step == Step::Draw).then_some(from))
+		.collect();
+
+	let states = clocked().states().iter().enumerate();
+	let undrawn: Vec<&Snapshot> = states
+		.filter(|(from, state)| state.awaits_a_draw() && !drawing.contains(from))
+		.map(|(_, state)| state)
+		.collect();
+
+	assert!(misdrawn.is_empty(), "{misdrawn:?}");
+	assert!(undrawn.is_empty(), "{undrawn:?}");
 }
