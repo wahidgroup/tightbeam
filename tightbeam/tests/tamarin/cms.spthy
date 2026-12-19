@@ -14,9 +14,17 @@ begin
  * group of the model has prime order, so invalid points and the check that
  * a share collapses into a static key sit outside it too.
  *
- * A server holds two keys of one name, and each leaks on its own. The
- * ephemerals of both sides leak on their own too, which is how the model
- * reaches an observer that holds ee and lacks base.
+ * A server holds a signing key and a key-agreement key under one name, and
+ * each leaks on its own. The ephemerals of both sides leak on their own too,
+ * which is how the model reaches an observer that holds ee and lacks base.
+ *
+ * The client pins the key-agreement key of the server, and pairs the signing
+ * certificate of the reply with it by subject and anchor, as
+ * transport/handshake/peer.rs does. The registry stands for the anchor. The
+ * anchor may issue the signing certificate of a server again, to the same
+ * subject, for a fresh key, so the client accepts a reply under either key.
+ * Each name of the registry has one holder, so the proofs hold for an anchor
+ * that issues each subject name to one holder.
  *
  * The model leaves out the session receipt and the hybrid exchange of
  * preview-pqc, and hpke.spthy proves their claims for the HPKE flow alone.
@@ -37,14 +45,17 @@ begin
  *                       transport accept that the server chose
  *   REPLAYED_REPLY      the server adds no fresh share to the transcript or
  *                       the key, so a replayed opening gets the same session
+ *   UNPAIRED_SIGNER     the client takes the signing certificate of the reply
+ *                       under any name
  *
  * FOCUS drops the rules an attack on authentication or on the negotiation does
- * not need, because the search on the full rule set passes the time limit. An
- * attack on authentication also gets a lemma of its own. ACCEPT_ONLY also
- * drops every rule past the moment a client accepts, and NO_SERVER_LEAK drops
- * the leak of a server ephemeral, which an attack through the client
- * ephemeral does not need. Every trace of a smaller rule set is a trace of
- * the full one, so an attack there falsifies the lemma it names here.
+ * not need, the reissue of a signing key among them, because the search on the
+ * full rule set passes the time limit. An attack on authentication also gets a
+ * lemma of its own. ACCEPT_ONLY also drops every rule past the moment a client
+ * accepts, and NO_SERVER_LEAK drops the leak of a server ephemeral and the
+ * reissue of a signing key, which an attack through the client ephemeral does
+ * not need. Every trace of a smaller rule set is a trace of the full one, so an
+ * attack there falsifies the lemma it names here.
  *
  * Labels of constants.rs:
  *
@@ -115,6 +126,12 @@ macros: sealed_transport(transport) = 'absent', transport_leg(transport) = 'abse
 macros: sealed_transport(transport) = transport, transport_leg(transport) = transport
 #endif
 
+#ifdef UNPAIRED_SIGNER
+macros: paired(subject, signer) = signer
+#else
+macros: paired(subject, signer) = subject
+#endif
+
 restriction Equality:
   "All x y #i. Eq(x, y) @ i ==> x = y"
 
@@ -128,8 +145,18 @@ rule Register_Server:
     [ Fr(~ltk), Fr(~ka) ]
   --[ Once($S) ]->
     [ !Ltk($S, ~ltk), !Ka($S, ~ka), !Pk($S, pk(~ltk)),
-      !ServerPins($S, pk(~ltk), 'g'^~ka),
+      !ServerPins($S, 'g'^~ka),
       Out(<pk(~ltk), 'g'^~ka>) ]
+
+#ifdef not FOCUS & not NO_SERVER_LEAK
+restriction OneRotationPerName:
+  "All A k l #i #j. Rotated(A, k) @ i & Rotated(A, l) @ j ==> #i = #j"
+
+rule Rotate_Server_Signing:
+    [ !Ka($S, ka), Fr(~ltk) ]
+  --[ Rotated($S, pk(~ltk)) ]->
+    [ !Ltk($S, ~ltk), !Pk($S, pk(~ltk)), Out(pk(~ltk)) ]
+#endif
 
 #ifdef ACCEPT_ONLY
 #else
@@ -141,7 +168,7 @@ rule Register_Client:
 rule Register_Attacker:
     [ In(<pkE, kaE>) ]
   --[ Once($E), Compromised($E), KaCompromised($E) ]->
-    [ !Pk($E, pkE), !ServerPins($E, pkE, kaE) ]
+    [ !Pk($E, pkE), !ServerPins($E, kaE) ]
 #endif
 
 #ifdef FOCUS
@@ -179,9 +206,9 @@ rule Client_Open:
       sealed = senc(<'opening', ~base, R, sealed_offer(offers), sealed_transport($transport)>, kek)
       leg = <'g'^~x, sealed, offer_leg(offers), transport_leg($transport)>
   in
-    [ Fr(~r), Fr(~x), Fr(~base), !ServerPins(S, pkS, pkKa) ]
+    [ Fr(~r), Fr(~x), Fr(~base), !ServerPins(S, pkKa) ]
   --[ Opening(S, ~base) ]->
-    [ St_Client_Sent(S, pkS, ~r, ~base, offers, $transport, leg),
+    [ St_Client_Sent(S, ~r, ~base, offers, $transport, leg),
       !ClientEphemeral(R, ~r),
       Out(<'g'^~x, sealed, offers, $transport>) ]
 
@@ -204,13 +231,14 @@ rule Server_Reply:
       Out(<$selected, $accept, E, certs, sig, server_tag>) ]
 
 rule Client_Accept_Reply:
-  let certs = <S, pkS>
+  let certs = <paired(S, signer), pkS>
       th = h(<leg, terms_leg(<selected, accept>), share_leg(E), certs>)
       hs = kdf(<ee_input(share_input(E^~r)), base_input(base)>, th, 'session')
       server_tag = mac(kdf(hs, th, 'finished_server_mac'), <th, sig>)
   in
-    [ St_Client_Sent(S, pkS, ~r, base, offers, transport, leg), In(<selected, accept, E, certs, sig, server_tag>) ]
+    [ St_Client_Sent(S, ~r, base, offers, transport, leg), In(<selected, accept, E, certs, sig, server_tag>), !Pk(paired(S, signer), pkS) ]
   --[ Eq(verify(sig, server_signed(th), pkS), true),
+      ClientPairs(S, pkS),
       Selected(selected, offers),
       ClientNegotiated(S, <offers, transport>, <selected, accept>),
       ClientAccepts(S, th, hs) ]->
@@ -252,6 +280,16 @@ lemma executable: exists-trace
      & not (Ex R #r. EphemeralRevealed(R) @ r)
      & not (Ex R #r. ServerEphemeralRevealed(R) @ r)"
 
+#ifdef not FOCUS & not NO_SERVER_LEAK
+// A client accepts a reply that its server signs under the signing key that
+// the anchor issued again.
+lemma client_accepts_a_reissued_key: exists-trace
+  "Ex S pk #r #i.
+     Rotated(S, pk) @ r & ClientPairs(S, pk) @ i
+     & not (Ex A #c. Compromised(A) @ c)
+     & not (Ex A #c. KaCompromised(A) @ c)"
+#endif
+
 // The forward secrecy table says a later key-agreement compromise recovers
 // base. The model holds that row as a reachable state.
 lemma later_compromise_recovers_base: exists-trace
@@ -259,8 +297,10 @@ lemma later_compromise_recovers_base: exists-trace
      Opening(S, base) @ i & KaCompromised(S) @ c & K(base) @ k & #i < #c
      & not (Ex #r. Compromised(S) @ r)"
 
-// Server authentication needs both keys of a server to fall: a signature alone
-// leaves the attacker without base, so it cannot write the server Finished MAC.
+// Server authentication needs a signing key and the key-agreement key of a
+// server to fall. A signature under any signing key that the anchor binds to
+// the name of the server leaves the attacker without base, so it cannot write
+// the server Finished MAC.
 lemma client_authenticates_server:
   "All S th hs #i.
      ClientAccepts(S, th, hs) @ i
@@ -276,7 +316,7 @@ lemma client_agrees_on_negotiation:
      ==> (Ex #j. ServerNegotiated(S, offers, selected) @ j & #j < #i)
        | (Ex #a #b. Compromised(S) @ a & KaCompromised(S) @ b & #a < #i & #b < #i)"
 
-// Client authentication holds with both keys of the server leaked.
+// Client authentication holds with every key of the server leaked.
 lemma server_authenticates_client:
   "All S C th hs #i.
      ServerAcceptsClient(S, C, th, hs) @ i
@@ -291,8 +331,8 @@ lemma server_accepts_a_closing_once:
 
 // The hybrid claim at the client. The key needs ee and base: a leak of either
 // ephemeral gives ee, and only the key-agreement key opens base. An active
-// attacker that held both keys of the server before the client accepted
-// needs neither.
+// attacker that held a signing key and the key-agreement key of the server
+// before the client accepted needs neither.
 lemma client_key_needs_both_secrets:
   "All S R k #i #j.
      ClientKey(S, R, k) @ i & K(k) @ j
@@ -319,7 +359,8 @@ lemma closing_stays_secret:
 
 #ifdef FOCUS
 
-// With UNBOUND_SIGNATURE, this falsifies client_authenticates_server.
+// With UNBOUND_SIGNATURE or UNPAIRED_SIGNER, this falsifies
+// client_authenticates_server.
 lemma attack_on_server_authentication: exists-trace
   "Ex S th hs #i.
      ClientAccepts(S, th, hs) @ i

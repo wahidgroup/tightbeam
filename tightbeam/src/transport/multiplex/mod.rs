@@ -63,6 +63,8 @@ pub use router::{
 	BufferedGrantor, MuxHandle, MuxReaderDriver, MuxResponder, MuxTransport, MuxWriterDriver, ReplySink, RequestSink,
 	StreamBody,
 };
+#[cfg(all(test, feature = "testing-fdr", mux_rekey))]
+pub(crate) use router::{FlagWake, Parked};
 #[cfg(feature = "tokio")]
 pub use router::{MuxDrivers, SpawnedMux};
 #[cfg(all(feature = "testing", any(feature = "tokio", feature = "async-transport")))]
@@ -294,7 +296,8 @@ pub enum MuxRole {
 
 #[cfg(any(feature = "tokio", feature = "async-transport"))]
 impl MuxRole {
-	const fn first_local_stream_id(self) -> u32 {
+	/// The first stream ID that a connection of this role allocates.
+	pub(crate) const fn first_local_stream_id(self) -> u32 {
 		match self {
 			MuxRole::Client => 1,
 			MuxRole::Server => 2,

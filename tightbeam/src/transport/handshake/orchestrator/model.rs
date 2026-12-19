@@ -15,7 +15,8 @@
 //!
 //! These hold over every state, for each flow:
 //!
-//! - A step moves a role only from the phase that admits it.
+//! - A step that the phase does not refuse begins only from the phase that
+//!   admits it, whether it moves the phase or not.
 //! - A step that the phase refuses leaves the phase as it was.
 //! - A step that began and failed leaves its role spent.
 //! - A role that completed or failed takes no later step, so one handshake
@@ -146,6 +147,9 @@ struct Ledger {
 	refusal_moved: bool,
 	/// A step that began and failed left the role outside `Spent`.
 	failure_live: bool,
+	/// A step that the phase did not refuse began from another phase than the
+	/// one that admits it, whether it moved the phase or not.
+	out_of_order: bool,
 }
 
 impl Ledger {
@@ -159,6 +163,9 @@ impl Ledger {
 		after: HandshakePhase,
 		outcome: Result<(), HandshakeError>,
 	) {
+		let began = !matches!(outcome, Err(HandshakeError::InvalidState));
+		self.out_of_order |= began && before != step.admitted_from();
+
 		match outcome {
 			Ok(()) => {
 				self.completed_after_end |= self.ended && step.completes();
@@ -378,17 +385,15 @@ async fn the_handshake_model_reaches_each_hazard<F: TestFlow>() -> TestResult {
 	Ok(())
 }
 
-/// A step moves a role only from the phase that admits it.
-async fn the_handshake_model_moves_each_role_in_its_order<F: TestFlow>() -> TestResult {
+/// A step that the phase does not refuse begins only from the phase that
+/// admits it. The ledger reads each step, so a step that keeps every other
+/// fact counts too.
+async fn the_handshake_model_begins_each_step_from_the_phase_that_admits_it<F: TestFlow>() -> TestResult {
 	let graph = graph::<F>();
-	let states = graph.states();
-	let out_of_order = |(from, step, _): &(usize, Step, usize)| {
-		let phase = states.get(*from).map(|state| state.phase(step.side()));
-		phase != Some(step.admitted_from())
-	};
+	let out_of_order = |state: &Facts| state.ledgers.0.out_of_order || state.ledgers.1.out_of_order;
 
-	let moved: Vec<(usize, Step, usize)> = graph.edges().filter(out_of_order).collect();
-	assert!(moved.is_empty(), "{moved:?}");
+	let began = graph.states_where(out_of_order);
+	assert!(began.is_empty(), "{began:?}");
 	Ok(())
 }
 
@@ -440,7 +445,7 @@ async fn the_handshake_model_agrees_one_pair_of_keys<F: TestFlow>() -> TestResul
 
 over_each_flow! {
 	the_handshake_model_reaches_each_hazard,
-	the_handshake_model_moves_each_role_in_its_order,
+	the_handshake_model_begins_each_step_from_the_phase_that_admits_it,
 	the_handshake_model_keeps_the_phase_of_a_refused_step,
 	the_handshake_model_spends_a_role_whose_step_failed,
 	the_handshake_model_ends_each_role_once,

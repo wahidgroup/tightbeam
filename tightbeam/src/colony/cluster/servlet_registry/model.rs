@@ -5,8 +5,9 @@
 //!
 //! - From each state it reaches, a search calls each step of each party.
 //! - A hive registers a slate, updates its routes, or retires. A peer
-//!   advertises a slate, or relays the slate of the other peer, and the
-//!   gateway evicts the socket of a peer.
+//!   advertises a slate at the first order or the second, or relays the slate
+//!   of the other peer at the first order, and the gateway evicts the socket of
+//!   a peer.
 //! - The routes collide between owners of one plane and of two planes. A route
 //!   of the first hive spells the key of a route of the first peer, and another
 //!   names the socket that the first peer dials. The second hive registers that
@@ -23,7 +24,9 @@
 //!   peer routes that dial its socket.
 //! - No two owners dial one endpoint, unless both are peers.
 //! - Each index row names each route of its type or its bucket once, and no other.
-//! - A refused step leaves every route as it was.
+//! - A refused step leaves every route and the order ledger as they were.
+//! - The registry refuses an advertisement as stale exactly when it is older
+//!   than the last advertisement that it admitted from that peer.
 //! - The peer kind and the relay kind each stay within their caps.
 //!
 //! The two peers dial different sockets, and the sockets of the model name no
@@ -36,6 +39,7 @@ use core::mem::{discriminant, Discriminant};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use crate::clock::UnixMillis;
 use crate::colony::cluster::peer::{AdmittedPeerAd, RelayTrail};
 use crate::colony::cluster::AdmittedDial;
 use crate::testing::fdr::{Graph, Model};
@@ -70,6 +74,11 @@ const MAX_STATES: usize = 10_000;
 /// key. Two tells a key named once from a key named again, so the search stays
 /// finite when a row names a key once more on each step.
 const MAX_NAMINGS: u8 = 2;
+
+/// The orders that a peer states on an advertisement. The registry clock reads
+/// the epoch, and its window admits both, so only the order ledger refuses the
+/// first after the second.
+const ORDERS: [u64; 2] = [0, 1];
 
 /// The members of a list that one step names, one bit for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,18 +129,19 @@ struct Peer {
 }
 
 impl Peer {
-	/// The advertisement of the types that `mask` names.
-	fn advertisement(&self, mask: Mask) -> AdmittedPeerAd {
+	/// The advertisement of the types that `mask` names, at `order`.
+	fn advertisement(&self, mask: Mask, order: u64) -> AdmittedPeerAd {
 		let route = |servlet_type| ServletEntry::peer_fixture(servlet_type, self.identity, self.socket);
-		AdmittedPeerAd::fixture(self.identity, self.socket, mask.pick(self.types).map(route), 0)
+		AdmittedPeerAd::fixture(self.identity, self.socket, mask.pick(self.types).map(route), order)
 	}
 
-	/// The trail of the types that `mask` names, which `relay` carries.
+	/// The trail of the types that `mask` names, which `relay` carries at the
+	/// first order.
 	fn trail(&self, relay: &Peer, mask: Mask) -> RelayTrail {
 		let relay_id = SharedId::from(relay.identity);
 		let relay_dial = AdmittedDial::fixture(relay.socket);
 		let trail = self
-			.advertisement(mask)
+			.advertisement(mask, ORDERS[0])
 			.relay_trail(&relay_id, relay_dial, &PheromoneConfig::default());
 		trail.expect("another peer relays each slate of one type or more")
 	}
@@ -149,8 +159,8 @@ enum Step {
 	/// The hive at the index of [`HIVES`] retires.
 	Retire(usize),
 	/// The peer at the index of [`PEERS`] advertises the slate of its types
-	/// that the mask names.
-	Advertise(usize, Mask),
+	/// that the mask names, at the order.
+	Advertise(usize, Mask, u64),
 	/// The other peer relays the slate of the types of the peer at the index
 	/// of [`PEERS`] that the mask names.
 	Relay(usize, Mask),
@@ -167,7 +177,7 @@ impl Step {
 			Step::Register(hive, ..) | Step::Update(hive, ..) | Step::Retire(hive) => {
 				route.kind == Kind::Local && route.owner.as_ref() == HIVES[hive].id
 			}
-			Step::Advertise(peer, _) | Step::Relay(peer, _) => {
+			Step::Advertise(peer, ..) | Step::Relay(peer, _) => {
 				route.kind.is_peer() && route.owner.as_ref() == PEERS[peer].identity
 			}
 			Step::Evict(peer) => route.kind.is_peer() && route.dial.as_ref() == PEERS[peer].socket.as_bytes(),
@@ -254,7 +264,7 @@ impl Row {
 /// The rows of one index by their key.
 type Rows = BTreeMap<SharedId, Row>;
 
-/// The routes and the index rows of one registry.
+/// The routes, the index rows, and the order ledger of one registry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Held {
 	/// Each route, in the order of its key.
@@ -263,10 +273,12 @@ struct Held {
 	by_type: Rows,
 	/// The rows of the bucket index.
 	by_bucket: Rows,
+	/// The order that each bucket of the ledger last applied at.
+	orders: BTreeMap<SharedId, UnixMillis>,
 }
 
 impl Held {
-	/// The routes and the index rows of `routes`.
+	/// The routes, the index rows, and the order ledger of `routes`.
 	fn of(routes: &Routes) -> Self {
 		let mut held: Vec<Route> = routes.values().map(|entry| Route::of(entry)).collect();
 		held.sort();
@@ -281,7 +293,13 @@ impl Held {
 			rows
 		};
 
-		Self { routes: held, by_type: rows(&routes.by_type), by_bucket: rows(&routes.by_bucket) }
+		let orders = routes.ad_orders.iter().map(|(bucket, order)| (Arc::clone(bucket), *order));
+		Self {
+			routes: held,
+			by_type: rows(&routes.by_type),
+			by_bucket: rows(&routes.by_bucket),
+			orders: orders.collect(),
+		}
 	}
 
 	/// The rows that each index holds when it names each route of its key
@@ -344,12 +362,15 @@ impl Held {
 /// What one state holds, and the outcome of its last step.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Snapshot {
-	/// The routes and the index rows.
+	/// The routes, the index rows, and the order ledger.
 	held: Held,
 	/// The refusal of the last step, or none when it applied.
 	refused: Option<Discriminant<ClusterError>>,
-	/// Whether a refused step moved a route.
+	/// Whether a refused step moved a route or the order ledger.
 	refusal_moved: bool,
+	/// The order of the last advertisement that the registry admitted from
+	/// each peer of [`PEERS`].
+	admitted: [Option<u64>; PEERS.len()],
 }
 
 /// One gateway's route registry.
@@ -357,15 +378,22 @@ struct Gateway {
 	registry: ServletRegistry,
 	refused: Option<Discriminant<ClusterError>>,
 	refusal_moved: bool,
+	admitted: [Option<u64>; PEERS.len()],
 }
 
 impl Gateway {
 	/// A registry that holds no route.
 	fn new() -> Self {
-		Self { registry: ServletRegistry::fixture(), refused: None, refusal_moved: false }
+		let admitted = [None; PEERS.len()];
+		Self {
+			registry: ServletRegistry::fixture(),
+			refused: None,
+			refusal_moved: false,
+			admitted,
+		}
 	}
 
-	/// The routes and the index rows of the registry.
+	/// The routes, the index rows, and the order ledger of the registry.
 	fn held(&self) -> Held {
 		let routes = self.registry.routes.read().expect("the model never poisons the routes");
 		Held::of(&routes)
@@ -381,8 +409,8 @@ impl Gateway {
 				self.registry.apply_address_update(hive.slate(added), &removed)
 			}
 			Step::Retire(hive) => self.registry.remove_by_hive(HIVES[hive].id).map(drop),
-			Step::Advertise(peer, mask) => {
-				let ad = PEERS[peer].advertisement(mask);
+			Step::Advertise(peer, mask, order) => {
+				let ad = PEERS[peer].advertisement(mask, order);
 				self.registry.reconcile_peer_slate(ad, CAPS).map(drop)
 			}
 			Step::Relay(origin, mask) => {
@@ -407,7 +435,9 @@ impl Model for Gateway {
 		let mut steps = Vec::new();
 		for (hive, Hive { routes, .. }) in HIVES.iter().enumerate() {
 			let masks = Mask::each(routes.len());
+
 			steps.extend(masks.clone().map(|mask| Step::Register(hive, mask)));
+
 			for added in masks.clone() {
 				let updates = masks.clone().map(|removed| Step::Update(hive, added, removed));
 				steps.extend(updates.filter(|step| *step != Step::Update(hive, Mask(0), Mask(0))));
@@ -418,7 +448,11 @@ impl Model for Gateway {
 
 		for (peer, Peer { types, .. }) in PEERS.iter().enumerate() {
 			let masks = Mask::each(types.len());
-			steps.extend(masks.clone().map(|mask| Step::Advertise(peer, mask)));
+			let advertisements = masks
+				.clone()
+				.flat_map(|mask| ORDERS.map(|order| Step::Advertise(peer, mask, order)));
+
+			steps.extend(advertisements);
 			steps.extend(masks.filter(|mask| *mask != Mask(0)).map(|mask| Step::Relay(peer, mask)));
 			steps.push(Step::Evict(peer));
 		}
@@ -430,6 +464,10 @@ impl Model for Gateway {
 		let before = self.held();
 		let outcome = self.apply(step);
 
+		if let (Step::Advertise(peer, _, order), Ok(())) = (step, &outcome) {
+			self.admitted[peer] = Some(order);
+		}
+
 		self.refused = outcome.err().map(|refusal| discriminant(&refusal));
 		if self.refused.is_some() {
 			let moved = self.held() != before;
@@ -438,7 +476,8 @@ impl Model for Gateway {
 	}
 
 	fn facts(&self) -> Snapshot {
-		Snapshot { held: self.held(), refused: self.refused, refusal_moved: self.refusal_moved }
+		let (refused, refusal_moved, admitted) = (self.refused, self.refusal_moved, self.admitted);
+		Snapshot { held: self.held(), refused, refusal_moved, admitted }
 	}
 
 	fn reached(&self) -> Snapshot {
@@ -471,7 +510,9 @@ fn refused_on(refusal: ClusterError, leaves: impl Fn(&Snapshot, Step) -> bool) -
 /// - The peer kind at its route cap, and a slate past that cap that the cap alone refuses.
 /// - A relay trail, and a trail past the route cap of the relay kind that the cap alone refuses.
 /// - A slate of the second hive that the key of the first hive refuses.
-/// - A refusal of each of `ServletNotOwned`, `ServletNotFound`, `PeerSlateConflict`, and `PeerCapExceeded`.
+/// - A stale advertisement for a bucket that holds no route, which the ledger row of a withdrawal refuses.
+/// - A refusal of each of `ServletNotOwned`, `ServletNotFound`,
+///   `PeerSlateConflict`, `PeerCapExceeded`, and `StalePeerAd`.
 #[test]
 fn the_route_model_reaches_each_hazard() {
 	let states = house().states();
@@ -494,7 +535,7 @@ fn the_route_model_reaches_each_hazard() {
 	let past_cap = |kind: Kind, cap: usize| {
 		refused_on(ClusterError::PeerCapExceeded, |before, step| {
 			let slate = match (kind, step) {
-				(Kind::Peer, Step::Advertise(peer, mask)) | (Kind::Relay, Step::Relay(peer, mask)) => {
+				(Kind::Peer, Step::Advertise(peer, mask, _)) | (Kind::Relay, Step::Relay(peer, mask)) => {
 					mask.pick(PEERS[peer].types).count()
 				}
 				_ => 0,
@@ -507,6 +548,14 @@ fn the_route_model_reaches_each_hazard() {
 		let second_hive = matches!(step, Step::Register(1, mask) if mask != Mask(0));
 		second_hive && before.held.holds(HIVES[1].routes[0].0, Kind::Local)
 	});
+	let withdrawn_bucket = refused_on(ClusterError::StalePeerAd, |before, step| {
+		let Step::Advertise(peer, ..) = step else {
+			return false;
+		};
+
+		let mut direct = before.held.routes.iter().filter(|route| route.kind == Kind::Peer);
+		!direct.any(|route| route.bucket.as_ref() == PEERS[peer].identity)
+	});
 
 	let hazards = [
 		reaches(&shared_bucket),
@@ -518,12 +567,14 @@ fn the_route_model_reaches_each_hazard() {
 		reaches(&trail),
 		past_cap(Kind::Relay, CAPS.max_relay_routes),
 		contested_key,
+		withdrawn_bucket,
 		refused(ClusterError::ServletNotOwned),
 		refused(ClusterError::ServletNotFound),
 		refused(ClusterError::PeerSlateConflict),
 		refused(ClusterError::PeerCapExceeded),
+		refused(ClusterError::StalePeerAd),
 	];
-	assert_eq!(hazards, [true; 13]);
+	assert_eq!(hazards, [true; 15]);
 }
 
 /// No step moves a key from one owner to another.
@@ -573,12 +624,32 @@ fn the_route_model_indexes_each_route_once() {
 	assert!(drifted.is_empty(), "{drifted:?}");
 }
 
-/// A refused step leaves every route as it was, so a refused swap leaves no
-/// half of a bucket.
+/// A refused step leaves every route and the order ledger as they were, so a
+/// refused swap leaves no half of a bucket.
 #[test]
 fn the_route_model_leaves_a_refused_step_whole() {
 	let moved = house().states_where(|state| state.refusal_moved);
 	assert!(moved.is_empty(), "{moved:?}");
+}
+
+/// The registry refuses an advertisement as stale exactly when it is older
+/// than the last advertisement that it admitted from that peer, whether the
+/// bucket of the peer holds routes or only the ledger row of a withdrawal.
+#[test]
+fn the_route_model_refuses_exactly_each_stale_advertisement() {
+	let states = house().states();
+	let stale = Some(discriminant(&ClusterError::StalePeerAd));
+	let misjudged = house().edges().filter(|(from, step, to)| {
+		let Step::Advertise(peer, _, order) = *step else {
+			return false;
+		};
+
+		let older = states[*from].admitted[peer].is_some_and(|admitted| order < admitted);
+		older != (states[*to].refused == stale)
+	});
+
+	let misjudged: Vec<(usize, Step, usize)> = misjudged.collect();
+	assert!(misjudged.is_empty(), "{misjudged:?}");
 }
 
 /// The peer kind and the relay kind each hold no more routes and no more

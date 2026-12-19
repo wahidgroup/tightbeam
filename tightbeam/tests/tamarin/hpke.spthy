@@ -50,14 +50,19 @@ begin
  *   UNPINNED_RECEIPT    the receipt leaves out the transcript hash
  *   UNBOUND_ANSWER      the countersignature leaves out the settlement answer
  *   UNSEALED_ACK        the countersignature travels in clear
+ *   UNCHECKED_COUNTERSIGNATURE
+ *                       the server settles without the check of the
+ *                       countersignature
  *   CLASSICAL_ONLY      the combiner leaves out the post-quantum secret
  *   PQ_ONLY             the combiner leaves out the classical secret
  *
- * server_settles_with_client holds while either the client Finished or the
- * receipt pin binds the transcript. The search for its attack with both
- * removed passes the time and memory limits, so each of the two carries the
- * control of another lemma: UNBOUND_FINISHED on server_authenticates_client
- * and UNPINNED_RECEIPT on client_agrees_on_receipt.
+ * server_settles_with_client rests on two protections: the check of the
+ * countersignature binds the answer to the client, and the client Finished or
+ * the receipt pin binds the transcript. UNCHECKED_COUNTERSIGNATURE, its own
+ * control, removes the first. The search for its attack with both the Finished
+ * and the pin removed passes the time and memory limits, so each of the two
+ * carries the control of another lemma: UNBOUND_FINISHED on
+ * server_authenticates_client and UNPINNED_RECEIPT on client_agrees_on_receipt.
  *
  * The search for an attack on the full rule set passes the time limit, so a
  * control drops the rules its attack does not need. Every trace of a smaller
@@ -169,6 +174,12 @@ macros: receipt_body(th, terms) = <th, terms>
 macros: countersigned(body, answer) = <'receipt', 'client', body>
 #else
 macros: countersigned(body, answer) = <'receipt', 'client', body, answer>
+#endif
+
+#ifdef UNCHECKED_COUNTERSIGNATURE
+macros: countersignature_holds(countersignature, body, answer, pkC) = true
+#else
+macros: countersignature_holds(countersignature, body, answer, pkC) = verify(countersignature, countersigned(body, answer), pkC)
 #endif
 
 #ifdef UNSEALED_ACK
@@ -377,7 +388,7 @@ rule Server_Settle:
       In(senc(<'identified', th, cert, sealed, finished, tag, sealed_ack>, kdf(hs, salt, 'closing'))),
       !Pk(C, pkC) ]
   --[ Eq(verify(finished, client_signed(th, cert), pkC), true),
-      Eq(verify(countersignature, countersigned(body, answer), pkC), true),
+      Eq(countersignature_holds(countersignature, body, answer, pkC), true),
       ServerAcceptsClient($S, C, th, hs),
       ServerSettled($S, C, th, body, answer),
       ServerKey($S, C, salt, kdf(hs, salt, 'c2s')) ]->

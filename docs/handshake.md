@@ -207,7 +207,7 @@ Each side holds the pair through one constructor, and both constructors call one
 The decider reads these rules:
 
 - **One key.** Two elliptic-curve keys of one curve and one x-coordinate are one key, in either SEC 1 encoding and under negation. Two keys of another kind are one key when their SubjectPublicKeyInfo is one.
-- **One subject.** Two certificates name one subject when they carry one non-empty subject name. An empty subject names its holder by its `subjectAltName` alone (RFC 5280 § 4.1.2.6), so two certificates of an empty subject name one subject when they carry one `subjectAltName`. A pair of an empty subject with no `subjectAltName` fails with `SubjectMismatch`.
+- **One subject.** Two certificates name one subject when they carry one non-empty subject name. An empty subject names its holder by its `subjectAltName` alone (RFC 5280 § 4.1.2.6), so two certificates of an empty subject name one subject when they carry one `subjectAltName`. A pair of an empty subject with no `subjectAltName` fails with `SubjectMismatch`. For a non-empty subject the decider reads the subject name alone, so a client admits a reply under each signing certificate that the anchor issues under the subject of its pinned certificate. One subject name issued to two servers lets either server sign for the other once the key-agreement key of the other leaks.
 - **Backends.** A signing backend is a `SigningKeyProvider`, and a key-agreement backend is a `DiffieHellman<C>`. Both extend `KeyBackend`, so the compiler refuses one in the other's place. `KeyAgreementIdentity::new` refuses a backend whose public key differs from the certificate's (`KeyMismatch`).
 
 And the client admits each certificate this way:

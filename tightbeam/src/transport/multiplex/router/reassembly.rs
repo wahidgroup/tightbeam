@@ -214,6 +214,9 @@ mod tests {
 /// one counter from the reader task and the stream bodies.
 #[cfg(all(test, tightbeam_loom))]
 mod loom_models {
+	use std::collections::HashSet;
+	use std::sync::Mutex;
+
 	use loom::thread::{self, JoinHandle};
 
 	use super::*;
@@ -262,18 +265,32 @@ mod loom_models {
 		});
 	}
 
-	/// A reassembly that drops while another appends returns its bytes, and
-	/// the charge of the append stays whole.
+	/// A reassembly that drops while another appends past the room left
+	/// returns its bytes. The append passes when the release comes first and
+	/// fails when it comes second, and the budget then holds the charge of the
+	/// append alone. The race reaches both outcomes.
 	#[test]
 	fn a_release_racing_an_append_keeps_the_charge_of_the_append() {
-		loom::model(|| {
-			let budget = Arc::new(ReassemblyBudget::with_ceiling(10));
+		let outcomes = Arc::new(Mutex::new(HashSet::new()));
+		let seen = Arc::clone(&outcomes);
+		loom::model(move || {
+			let budget = Arc::new(ReassemblyBudget::with_ceiling(8));
 			let (held, _) = append(&budget, 5);
 			let releasing = spawn_drop(held);
 			let (_kept, admitted) = append(&budget, 5);
 			joined(releasing);
 
-			assert_eq!((admitted, budget.used()), (true, 5));
+			let charged = if admitted {
+				5
+			} else {
+				0
+			};
+			assert_eq!(budget.used(), charged);
+
+			seen.lock().expect("no model thread panics").insert(admitted);
 		});
+
+		let outcomes = outcomes.lock().expect("no model thread panics");
+		assert_eq!(*outcomes, HashSet::from([true, false]));
 	}
 }
