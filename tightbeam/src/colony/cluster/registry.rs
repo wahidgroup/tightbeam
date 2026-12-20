@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use super::error::ClusterError;
 use crate::basis_points::BasisPoints;
-use crate::clock::{Clock, MonotonicInstant};
+use crate::clock::{Clock, MonotonicInstant, UnixMillis};
 use crate::cms::signed_data::SignerIdentifier;
 use crate::colony::bound_dial::{BoundDial, ExpectedSigner};
 use crate::colony::cluster::servlet_registry::{DialTarget, HiveSlate, ServletRegistry};
-use crate::colony::protocol::RegisterHiveRequest;
+use crate::colony::cluster::{FreshnessWindow, PruneClock};
+use crate::constants::DEFAULT_COMMAND_FRESHNESS_WINDOW_MS;
 use crate::policy::TransitStatus;
 
 /// The shared byte slice of a hive or servlet identifier.
@@ -37,6 +38,13 @@ pub struct HiveEntry {
 	/// Every registration binds one, so the field is required. An entry with no
 	/// signer would accept re-registration from anyone (CWE-639).
 	pub signer: Arc<SignerIdentifier>,
+	/// The issue time of the newest control frame of the hive that the
+	/// gateway applied. A later frame of the hive must state a later one.
+	///
+	/// The registry keeps the order of a hive whose lease ends for one control
+	/// freshness window, so a frame that the hive sent before it left cannot
+	/// register it again.
+	applied: UnixMillis,
 }
 
 impl HiveEntry {
@@ -49,6 +57,37 @@ impl HiveEntry {
 		let target = DialTarget::of_registered(&self.address);
 
 		BoundDial::new(target, ExpectedSigner::Hive(Arc::clone(&self.signer)))
+	}
+
+	/// Admits a control frame that `signer` signed at `order`, which may
+	/// change this registration.
+	///
+	/// # Errors
+	///
+	/// - [`ClusterError::SignerMismatch`] -- another signer holds the registration (CWE-639).
+	/// - [`ClusterError::StaleHiveControl`] -- the frame is no newer than the
+	///   newest frame applied, so it can carry an older slate of the hive
+	///   (CWE-362).
+	fn admits(&self, signer: &SignerIdentifier, order: UnixMillis) -> Result<(), ClusterError> {
+		if !self.binds(signer) {
+			return Err(ClusterError::SignerMismatch);
+		}
+		if self.outdates(order) {
+			return Err(ClusterError::StaleHiveControl);
+		}
+
+		Ok(())
+	}
+
+	/// Whether a frame of this hive at `order` is no newer than the newest
+	/// frame applied for it.
+	fn outdates(&self, order: UnixMillis) -> bool {
+		order <= self.applied
+	}
+
+	/// Whether `signer` is the signer that this registration binds.
+	fn binds(&self, signer: &SignerIdentifier) -> bool {
+		self.signer.as_ref() == signer
 	}
 
 	/// Whether `other` names the registration of this entry: the same address
@@ -95,6 +134,7 @@ impl HiveEntry {
 			lease,
 			metadata: None,
 			signer,
+			applied: UnixMillis::default(),
 		}
 	}
 }
@@ -209,12 +249,25 @@ impl LeasePolicy {
 ///
 /// A signer check and the insert it guards run under one guard (CWE-362,
 /// CWE-367).
-#[derive(Default)]
 struct Members {
 	hives: HashMap<SharedId, HiveEntry>,
+	/// The registration of each hive whose lease ended, kept as a tombstone
+	/// while its order lies inside the window of `retired_clock`.
+	retired: HashMap<SharedId, HiveEntry>,
+	/// The clock that the tombstones prune at, with the window they last.
+	retired_clock: PruneClock,
 }
 
 impl Members {
+	/// No hive and no tombstone, with tombstones that last `window`.
+	fn new(window: FreshnessWindow) -> Self {
+		Self {
+			hives: HashMap::new(),
+			retired: HashMap::new(),
+			retired_clock: PruneClock::new(window),
+		}
+	}
+
 	/// Whether `incoming` may claim `hive_id`.
 	///
 	/// A registered hive accepts re-registration only from the signer bound
@@ -225,7 +278,59 @@ impl Members {
 			return true;
 		};
 
-		existing.signer.as_ref() == incoming
+		existing.binds(incoming)
+	}
+
+	/// Admits a registration of `hive_id` that `signer` signed at `order`.
+	///
+	/// - A held id admits what [`HiveEntry::admits`] admits.
+	/// - A free id admits a registration unless a tombstone of that hive and signer outdates it.
+	fn admits_registration(
+		&self,
+		hive_id: impl AsRef<[u8]>,
+		signer: &SignerIdentifier,
+		order: UnixMillis,
+	) -> Result<(), ClusterError> {
+		let hive_id = hive_id.as_ref();
+		if let Some(held) = self.hives.get(hive_id) {
+			return held.admits(signer, order);
+		}
+
+		let tombstone = self.retired.get(hive_id);
+		let outdated = tombstone.is_some_and(|left| left.binds(signer) && left.outdates(order));
+		match outdated {
+			true => Err(ClusterError::StaleHiveControl),
+			false => Ok(()),
+		}
+	}
+
+	/// Admits an address update of `hive_id` that `signer` signed at `order`,
+	/// by the rule of [`HiveEntry::admits`].
+	///
+	/// A free id refuses, unlike for [`Self::admits_registration`]. An update
+	/// names a hive that holds a registration, so a claim on an id that nobody
+	/// holds is unattributable (CWE-639).
+	fn admits_update(
+		&self,
+		hive_id: impl AsRef<[u8]>,
+		signer: &SignerIdentifier,
+		order: UnixMillis,
+	) -> Result<(), ClusterError> {
+		let hive_id = hive_id.as_ref();
+		let Some(held) = self.hives.get(hive_id) else {
+			return Err(ClusterError::SignerMismatch);
+		};
+
+		held.admits(signer, order)
+	}
+
+	/// Records that the gateway applied a control frame of `hive_id` at
+	/// `order`.
+	fn record_order(&mut self, hive_id: impl AsRef<[u8]>, order: UnixMillis) {
+		let hive_id = hive_id.as_ref();
+		if let Some(held) = self.hives.get_mut(hive_id) {
+			held.applied = order;
+		}
 	}
 
 	/// Replaces any prior registration and returns the entry it displaced.
@@ -250,13 +355,14 @@ impl Members {
 
 	/// Settles, at `now`, the heartbeat that ended with `answer` on `dialed`,
 	/// the registration that it dialed, and removes the hive whose lease it
-	/// ends. A hive that left, or an address that another signer holds,
-	/// answers `None`.
+	/// ends, which leaves its tombstone at `unix_now`. A hive that left, or an
+	/// address that another signer holds, answers `None`.
 	fn settle(
 		&mut self,
 		dialed: &HiveEntry,
 		answer: Result<BasisPoints, TransitStatus>,
 		now: MonotonicInstant,
+		unix_now: UnixMillis,
 		policy: LeasePolicy,
 	) -> Option<LeaseStep> {
 		let address = dialed.address.as_ref();
@@ -264,10 +370,24 @@ impl Members {
 
 		let step = entry.settle(answer, now, policy);
 		if step == LeaseStep::Retired {
-			self.hives.remove(address);
+			let left = self.hives.remove(address);
+			if let Some(left) = left {
+				self.bury(left, unix_now);
+			}
 		}
 
 		Some(step)
+	}
+
+	/// Keeps `left`, the registration of a hive whose lease ended, as a
+	/// tombstone at `unix_now`, and drops each tombstone whose order left the
+	/// window (CWE-770).
+	fn bury(&mut self, left: HiveEntry, unix_now: UnixMillis) {
+		let at = self.retired_clock.advance(unix_now);
+		let clock = self.retired_clock;
+
+		self.retired.insert(Arc::clone(&left.address), left);
+		self.retired.retain(|_, left| clock.keeps(left.applied, at));
 	}
 
 	fn all(&self) -> Vec<HiveEntry> {
@@ -312,7 +432,19 @@ impl HiveRegistry {
 	/// evicts a hive at its first failure, as 1 does.
 	pub fn new(timeout: Duration, max_failures: u32, clock: Arc<dyn Clock>) -> Self {
 		let policy = LeasePolicy::new(timeout, max_failures);
-		Self { members: RwLock::new(Members::default()), policy, clock }
+		let window = FreshnessWindow::new(Duration::from_millis(DEFAULT_COMMAND_FRESHNESS_WINDOW_MS));
+		Self { members: RwLock::new(Members::new(window)), policy, clock }
+	}
+
+	/// Sets the window that the tombstone of a retired hive lasts, normally
+	/// the control freshness window of the gateway. A frame past that window
+	/// meets the freshness gate, so the two bounds together refuse each frame
+	/// that the hive sent before it left.
+	#[must_use]
+	pub(crate) fn with_tombstone_window(mut self, window: Duration) -> Self {
+		let members = self.members.get_mut().unwrap_or_else(PoisonError::into_inner);
+		members.retired_clock = PruneClock::new(FreshnessWindow::new(window));
+		self
 	}
 
 	/// Registers a hive and binds its control-plane signer.
@@ -328,17 +460,27 @@ impl HiveRegistry {
 	/// id, and the registry admits re-registration only from the signer it
 	/// bound first (CWE-639).
 	///
+	/// # Order
+	///
+	/// `order` is the issue time of the registration frame. The registry
+	/// refuses a registration at or below the order of the newest frame it
+	/// applied for this hive, or that the tombstone of the hive holds, so a
+	/// slate that the hive sent earlier never replaces one that it sent later
+	/// (CWE-362).
+	///
 	/// # Errors
 	///
 	/// - [`ClusterError::SignerMismatch`] -- a different signer already holds this hive id.
+	/// - [`ClusterError::StaleHiveControl`] -- the order is at or below the last order applied for the hive.
 	/// - [`ClusterError::LockPoisoned`] -- the member table is poisoned.
 	fn register(
 		&self,
-		request: RegisterHiveRequest,
+		hive_id: SharedId,
+		metadata: Option<Vec<u8>>,
 		signer: Arc<SignerIdentifier>,
+		order: UnixMillis,
 	) -> Result<Option<HiveEntry>, ClusterError> {
-		let hive_id: SharedId = request.hive_addr.into();
-		let metadata: Option<Arc<[u8]>> = request.metadata.map(Into::into);
+		let metadata: Option<Arc<[u8]>> = metadata.map(Into::into);
 		let claimed = Arc::clone(&signer);
 
 		let address = Arc::clone(&hive_id);
@@ -348,12 +490,11 @@ impl HiveRegistry {
 			lease: Lease::granted(self.clock.monotonic()),
 			metadata,
 			signer,
+			applied: order,
 		};
 
 		let mut members = self.members.write()?;
-		if !members.admits_signer(hive_id.as_ref(), &claimed) {
-			return Err(ClusterError::SignerMismatch);
-		}
+		members.admits_registration(hive_id.as_ref(), &claimed, order)?;
 
 		Ok(members.insert(hive_id, entry))
 	}
@@ -403,20 +544,35 @@ impl HiveRegistry {
 		Ok(members.entry(hive_id))
 	}
 
-	/// Whether `claimed` is the signer bound to `hive_id` at registration.
+	/// Admits an address update of `hive_id` that `claimed` signed at
+	/// `order`, by the rule of [`Members::admits_update`].
 	///
-	/// An unregistered hive answers `false`, unlike [`Members::admits_signer`],
-	/// which answers `true` for a free id. An update names a hive that holds a
-	/// registration, so a claim on an id that nobody holds is unattributable
-	/// (CWE-639).
+	/// # Errors
+	///
+	/// - [`ClusterError::SignerMismatch`] -- no registration of `hive_id` binds `claimed`.
+	/// - [`ClusterError::StaleHiveControl`] -- the order is at or below the last order applied for the hive.
+	/// - [`ClusterError::LockPoisoned`] -- the member table is poisoned.
+	fn admits_update(
+		&self,
+		hive_id: impl AsRef<[u8]>,
+		claimed: &SignerIdentifier,
+		order: UnixMillis,
+	) -> Result<(), ClusterError> {
+		let hive_id = hive_id.as_ref();
+		let members = self.members.read()?;
+		members.admits_update(hive_id, claimed, order)
+	}
+
+	/// Records that the gateway applied a control frame of `hive_id` at
+	/// `order`.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the member table is poisoned.
-	fn binds_signer(&self, hive_id: impl AsRef<[u8]>, claimed: &SignerIdentifier) -> Result<bool, ClusterError> {
+	fn record_order(&self, hive_id: impl AsRef<[u8]>, order: UnixMillis) -> Result<(), ClusterError> {
 		let hive_id = hive_id.as_ref();
-		let bound = self.signer_for(hive_id)?;
-		Ok(bound.is_some_and(|signer| signer.as_ref() == claimed))
+		self.members.write()?.record_order(hive_id, order);
+		Ok(())
 	}
 
 	/// Unregisters a hive and returns the entry it held.
@@ -443,7 +599,8 @@ impl HiveRegistry {
 		answer: Result<BasisPoints, TransitStatus>,
 	) -> Result<Option<LeaseStep>, ClusterError> {
 		let now = self.clock.monotonic();
-		Ok(self.members.write()?.settle(dialed, answer, now, self.policy))
+		let unix_now = self.clock.unix();
+		Ok(self.members.write()?.settle(dialed, answer, now, unix_now, self.policy))
 	}
 
 	/// A snapshot of every registered hive.
@@ -525,35 +682,36 @@ impl<'a> ColonyMembership<'a> {
 		self.admission.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// Admits one hive with the servlet slate it registered, and returns the
-	/// count of hives in the registry after the install.
+	/// Admits one hive with the servlet slate it registered at `order` and the
+	/// `metadata` it sent, and returns the count of hives after the install.
 	///
-	/// A slate that fails to install rolls the hive entry back, so a
-	/// refused registration leaves no half of it in either registry. The
-	/// count reads under the same admission hold as the install, so no other
-	/// membership move lands between them.
+	/// - A slate that fails to install rolls the entry back, so a refused registration leaves no half of it.
+	/// - The count reads under the hold of the install, so no other membership move lands between the two.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError::SignerMismatch`] -- a different signer holds this hive id.
+	/// - [`ClusterError::StaleHiveControl`] -- the order is at or below the last order applied for the hive.
 	/// - [`ClusterError::ServletNotOwned`] -- the slate claims an address another owner holds.
 	/// - [`ClusterError::LockPoisoned`] -- either registry is poisoned.
 	pub(crate) fn admit(
 		&self,
-		request: RegisterHiveRequest,
+		metadata: Option<Vec<u8>>,
 		signer: Arc<SignerIdentifier>,
 		slate: HiveSlate,
+		order: UnixMillis,
 	) -> Result<usize, ClusterError> {
-		let hive_addr: SharedId = Arc::from(request.hive_addr.as_slice());
+		let hive_addr = Arc::clone(slate.hive_id());
 		let _admission = self.hold_admission();
 
-		let displaced = self.hives.register(request, signer)?;
+		let displaced = self.hives.register(Arc::clone(&hive_addr), metadata, signer, order)?;
 		let Err(refused) = self.servlets.reconcile_by_hive(slate) else {
 			return self.hives.len();
 		};
 
-		// A re-registration rolls back to the entry it replaced, so a hive
-		// that served before this request arrived continues to serve.
+		// A re-registration rolls back to the entry it replaced, with the
+		// order of that entry, so a hive that served before this request
+		// arrived continues to serve.
 		match displaced {
 			Some(previous) => self.hives.restore(hive_addr, previous)?,
 			None => self.drop_membership(&hive_addr)?,
@@ -562,15 +720,18 @@ impl<'a> ColonyMembership<'a> {
 		Err(refused)
 	}
 
-	/// Applies one hive's servlet address delta under its signer bind.
+	/// Applies one hive's servlet address delta under its signer bind and its
+	/// order.
 	///
-	/// The signer check and the route write share the admission hold, so a
-	/// concurrent retirement cannot have its dropped routes reinstalled behind
-	/// it (CWE-362, CWE-367).
+	/// The checks, the route write, and the record of the order share the
+	/// admission hold, so a concurrent retirement cannot have its dropped
+	/// routes reinstalled behind it (CWE-362, CWE-367). A refused update
+	/// records no order.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError::SignerMismatch`] -- `signer` is not the signer bound at registration.
+	/// - [`ClusterError::StaleHiveControl`] -- the order is at or below the last order applied for the hive.
 	/// - [`ClusterError::ServletNotOwned`] -- an address belongs to another owner.
 	/// - [`ClusterError::ServletNotFound`] -- a removal names an absent address.
 	/// - [`ClusterError::LockPoisoned`] -- either registry is poisoned.
@@ -579,14 +740,14 @@ impl<'a> ColonyMembership<'a> {
 		signer: &SignerIdentifier,
 		added: HiveSlate,
 		removed: &[&[u8]],
+		order: UnixMillis,
 	) -> Result<(), ClusterError> {
+		let hive_id = Arc::clone(added.hive_id());
 		let _admission = self.hold_admission();
 
-		if !self.hives.binds_signer(added.hive_id(), signer)? {
-			return Err(ClusterError::SignerMismatch);
-		}
-
-		self.servlets.apply_address_update(added, removed)
+		self.hives.admits_update(&hive_id, signer, order)?;
+		self.servlets.apply_address_update(added, removed)?;
+		self.hives.record_order(&hive_id, order)
 	}
 
 	/// Settles one heartbeat against `dialed`, the registration that the
@@ -640,6 +801,9 @@ impl<'a> ColonyMembership<'a> {
 #[cfg(all(test, feature = "testing-fdr"))]
 mod model;
 
+#[cfg(all(test, feature = "testing-fdr"))]
+mod order_model;
+
 #[cfg(test)]
 mod tests {
 	use core::mem::discriminant;
@@ -648,7 +812,7 @@ mod tests {
 	use super::*;
 	use crate::clock::ManualClock;
 	use crate::colony::cluster::ClusterConfig;
-	use crate::colony::protocol::ServletInfo;
+	use crate::colony::protocol::{IssueClock, ServletInfo};
 	use crate::colony::urn::ColonyNamespace;
 	use crate::der::asn1::OctetString;
 	use crate::tb_cases;
@@ -661,6 +825,12 @@ mod tests {
 
 	/// The count of failed beats in a row that ends a fixture lease.
 	const MAX_FAILURES: u32 = 3;
+
+	/// The order at which the order tests register their fixture hive.
+	const REGISTERED_AT: UnixMillis = UnixMillis::new(1_000);
+
+	/// The control address of the hive of the order tests.
+	pub(super) const HIVE: &[u8] = b"hive-a";
 
 	/// A hive registry whose lease a failed beat ends after `ttl` of silence,
 	/// or at `max_failures` failed beats, beside the manual clock it reads.
@@ -686,40 +856,50 @@ mod tests {
 		signer_named(b"test-signer")
 	}
 
-	/// A registration of `servlets` at `addr`, whose locators each name that
-	/// same address, as a hive advertises its own instances.
-	fn request(addr: impl AsRef<[u8]>, servlets: &[&str]) -> RegisterHiveRequest {
-		let addr = addr.as_ref();
-		let locator = from_utf8(addr).expect("fixture addresses are UTF-8");
-		let servlet_at = |servlet: &&str| ServletInfo {
-			servlet_id: ColonyNamespace::instance_fixture(servlet, locator),
-			address: addr.to_vec(),
-			signer: ServletInfo::fixture_signer(),
-		};
-
-		let servlet_addresses = servlets.iter().map(servlet_at).collect();
-		RegisterHiveRequest { hive_addr: addr.to_vec(), metadata: None, servlet_addresses }
+	/// The shared id of the hive at `addr`.
+	fn hive_id(addr: &[u8]) -> SharedId {
+		SharedId::from(addr)
 	}
 
-	/// One local route for `hive_addr`, the shape a registration installs.
-	fn slate(hive_addr: &SharedId, servlet: &str) -> HiveSlate {
-		let servlets = request(hive_addr, &[servlet]).servlet_addresses;
+	/// The locator of the route of `servlet` that the hive at `addr` installs,
+	/// which is also the address of that route.
+	fn route_locator(addr: &[u8], servlet: &str) -> String {
+		let hive = from_utf8(addr).expect("fixture addresses are UTF-8");
+		format!("{hive}.{servlet}")
+	}
+
+	/// One local route for `hive_addr` of each of `servlets`, the shape a
+	/// registration installs. Each route has a locator of its own, as each
+	/// instance of a hive listens at its own address.
+	fn slate(hive_addr: &SharedId, servlets: &[&str]) -> HiveSlate {
+		let servlet_at = |servlet: &&str| {
+			let locator = route_locator(hive_addr, servlet);
+			ServletInfo {
+				servlet_id: ColonyNamespace::instance_fixture(servlet, &locator),
+				address: locator.into_bytes(),
+				signer: ServletInfo::fixture_signer(),
+			}
+		};
+
+		let servlets: Vec<ServletInfo> = servlets.iter().map(servlet_at).collect();
 		let slate = ClusterConfig::fixture().servlet_slate(&servlets, hive_addr);
 		slate.expect("fixture locators name their own address")
 	}
 
 	/// The pair of registries one gateway serves, with the admission lock
-	/// that binds them, and the manual clock of its hive lease.
+	/// that binds them, the manual clock of its hive lease, and the orders
+	/// that its hives stamp on that clock.
 	pub(super) struct Colony {
 		pub(super) hives: HiveRegistry,
 		pub(super) servlets: ServletRegistry,
 		admission: Mutex<()>,
 		pub(super) clock: Arc<ManualClock>,
+		orders: IssueClock,
 	}
 
 	impl Colony {
 		/// The registries of a gateway under the fixture lease.
-		fn new() -> Self {
+		pub(super) fn new() -> Self {
 			Self::with_lease(TTL, MAX_FAILURES)
 		}
 
@@ -733,11 +913,23 @@ mod tests {
 		/// `ttl` of silence, or at `max_failures` failed beats in a row.
 		pub(super) fn with_lease(ttl: Duration, max_failures: u32) -> Self {
 			let (hives, clock) = hive_registry_on(ttl, max_failures);
-			Self { hives, servlets: ServletRegistry::fixture(), admission: Mutex::new(()), clock }
+			let orders = IssueClock::new(TestClock::erased(&clock));
+			Self {
+				hives,
+				servlets: ServletRegistry::fixture(),
+				admission: Mutex::new(()),
+				clock,
+				orders,
+			}
 		}
 
 		pub(super) fn membership(&self) -> ColonyMembership<'_> {
 			ColonyMembership::new(&self.hives, &self.servlets, &self.admission)
+		}
+
+		/// The order of the next control frame of a fixture hive.
+		pub(super) fn next_order(&self) -> UnixMillis {
+			self.orders.issue().instant()
 		}
 
 		/// The registration that the colony holds at `addr`, which a
@@ -748,12 +940,71 @@ mod tests {
 		}
 	}
 
-	/// Admits the hive at `addr` into `colony` with one route of `servlet`.
+	/// Admits the hive at `addr` into `colony` with one route of `servlet`,
+	/// at the next order of the colony.
 	pub(super) fn admit(colony: &Colony, addr: &[u8], servlet: &str) -> Result<(), ClusterError> {
-		let hive_addr: SharedId = Arc::from(addr);
+		register_at(colony, addr, &[servlet], colony.next_order())
+	}
+
+	/// Admits the hive at `addr` into `colony` at `order`, with one route of
+	/// each of `servlets`.
+	pub(super) fn register_at(
+		colony: &Colony,
+		addr: &[u8],
+		servlets: &[&str],
+		order: UnixMillis,
+	) -> Result<(), ClusterError> {
+		register_as(colony, addr, test_signer(), servlets, order)
+	}
+
+	/// Admits the hive at `addr` into `colony` under `signer` at `order`, with
+	/// one route of each of `servlets`.
+	fn register_as(
+		colony: &Colony,
+		addr: &[u8],
+		signer: Arc<SignerIdentifier>,
+		servlets: &[&str],
+		order: UnixMillis,
+	) -> Result<(), ClusterError> {
+		let hive_addr = hive_id(addr);
 		let membership = colony.membership();
-		let admitted = membership.admit(request(addr, &[servlet]), test_signer(), slate(&hive_addr, servlet));
+		let admitted = membership.admit(None, signer, slate(&hive_addr, servlets), order);
 		admitted.map(drop)
+	}
+
+	/// Updates the hive at `addr` in `colony` at `order`. The update adds a
+	/// route of each of `added` and removes the route of each of `removed`.
+	pub(super) fn update_at(
+		colony: &Colony,
+		addr: &[u8],
+		added: &[&str],
+		removed: &[&str],
+		order: UnixMillis,
+	) -> Result<(), ClusterError> {
+		let hive_addr = hive_id(addr);
+		let locators: Vec<String> = removed.iter().map(|servlet| route_locator(addr, servlet)).collect();
+		let removed: Vec<&[u8]> = locators.iter().map(String::as_bytes).collect();
+
+		let membership = colony.membership();
+		membership.update_addresses(&test_signer(), slate(&hive_addr, added), &removed, order)
+	}
+
+	/// Fails the beats of the hive at `addr` in `colony` until its lease ends.
+	pub(super) fn retire(colony: &Colony, addr: &[u8]) -> Result<(), ClusterError> {
+		let membership = colony.membership();
+		let dialed = colony.dialed(addr);
+		for _ in 0..MAX_FAILURES {
+			membership.settle_beat(&dialed, Err(REFUSED))?;
+		}
+
+		Ok(())
+	}
+
+	/// The order of the newest control frame that `colony` applied for the
+	/// hive at `addr`, while it holds the hive.
+	pub(super) fn applied(colony: &Colony, addr: &[u8]) -> Result<Option<UnixMillis>, ClusterError> {
+		let entry = colony.hives.entry(addr)?;
+		Ok(entry.map(|entry| entry.applied))
 	}
 
 	/// Admits a hive at each of `addrs` into `colony`, each with one route.
@@ -770,7 +1021,14 @@ mod tests {
 	fn unheld_entry(colony: &Colony, addr: &[u8], signer: Arc<SignerIdentifier>) -> HiveEntry {
 		let address = SharedId::from(addr);
 		let lease = Lease::granted(colony.clock.monotonic());
-		HiveEntry { address, utilization: BasisPoints::default(), lease, metadata: None, signer }
+		HiveEntry {
+			address,
+			utilization: BasisPoints::default(),
+			lease,
+			metadata: None,
+			signer,
+			applied: UnixMillis::default(),
+		}
 	}
 
 	/// The registration that a fixture heartbeat dialed.
@@ -920,7 +1178,7 @@ mod tests {
 	#[test]
 	fn a_registered_hive_lists_at_its_address() -> TestResult {
 		let registry = hive_registry();
-		registry.register(request(b"127.0.0.1:8080", &["ping", "calc"]), test_signer())?;
+		registry.register(hive_id(b"127.0.0.1:8080"), None, test_signer(), REGISTERED_AT)?;
 
 		let hives = registry.all_hives()?.into_iter();
 		let addresses: Vec<SharedId> = hives.map(|hive| hive.address).collect();
@@ -933,10 +1191,9 @@ mod tests {
 	#[test]
 	fn an_unregistered_hive_leaves_the_registry() -> TestResult {
 		let registry = hive_registry();
-		registry.register(request(b"127.0.0.1:8080", &["ping"]), test_signer())?;
+		registry.register(hive_id(b"127.0.0.1:8080"), None, test_signer(), REGISTERED_AT)?;
 
 		let removed = registry.unregister(b"127.0.0.1:8080")?.map(|hive| hive.address);
-
 		let left = SharedId::from(b"127.0.0.1:8080".as_slice());
 		assert_eq!((removed, registry.len()?), (Some(left), 0));
 		Ok(())
@@ -947,10 +1204,10 @@ mod tests {
 	#[test]
 	fn all_hives_lists_every_registered_hive() -> TestResult {
 		let registry = hive_registry();
-		let mut described = request(b"hive2", &["calc"]);
-		described.metadata = Some(b"metadata".to_vec());
-		registry.register(request(b"hive1", &["ping"]), test_signer())?;
-		registry.register(described, test_signer())?;
+		let described = Some(b"metadata".to_vec());
+
+		registry.register(hive_id(b"hive1"), None, test_signer(), REGISTERED_AT)?;
+		registry.register(hive_id(b"hive2"), described, test_signer(), REGISTERED_AT)?;
 
 		let hives = registry.all_hives()?.into_iter();
 		let mut listed: Vec<(SharedId, Option<Arc<[u8]>>)> = hives.map(|hive| (hive.address, hive.metadata)).collect();
@@ -1098,9 +1355,10 @@ mod tests {
 	tb_cases! {
 		fn a_hive_id_stays_bound_to_its_first_signer((first, second, refusal): Rebind) -> TestResult {
 			let registry = hive_registry();
-			registry.register(request(b"hive1", &["ping"]), signer_named(first))?;
+			registry.register(hive_id(b"hive1"), None, signer_named(first), REGISTERED_AT)?;
 
-			let result = registry.register(request(b"hive1", &["ping"]), signer_named(second));
+			let later = REGISTERED_AT.saturating_add(Duration::from_millis(1));
+			let result = registry.register(hive_id(b"hive1"), None, signer_named(second), later);
 
 			let bound = registry.signer_for(b"hive1")?;
 			let expected = (refusal.as_ref().map(discriminant), Some(signer_named(first)));
@@ -1130,11 +1388,11 @@ mod tests {
 
 		let one = Arc::clone(&registry);
 		let one_signer = Arc::clone(first);
-		let left = std::thread::spawn(move || one.register(request(contested, &["echo"]), one_signer));
+		let left = std::thread::spawn(move || one.register(hive_id(contested), None, one_signer, REGISTERED_AT));
 
 		let two = Arc::clone(&registry);
 		let two_signer = Arc::clone(second);
-		let right = std::thread::spawn(move || two.register(request(contested, &["echo"]), two_signer));
+		let right = std::thread::spawn(move || two.register(hive_id(contested), None, two_signer, REGISTERED_AT));
 		let outcomes = [left.join().expect("thread joins"), right.join().expect("thread joins")];
 
 		let accepted = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
@@ -1167,6 +1425,116 @@ mod tests {
 		assert_eq!(clean, rounds);
 	}
 
+	/// The kind of a control frame of a fixture hive.
+	#[derive(Debug, Clone, Copy)]
+	enum Control {
+		/// A registration with one route.
+		Registration,
+		/// An address update that adds one route.
+		Update,
+	}
+
+	impl Control {
+		/// Sends this frame of [`HIVE`] to `colony` at `order`.
+		fn send(self, colony: &Colony, order: UnixMillis) -> Result<(), ClusterError> {
+			match self {
+				Self::Registration => register_at(colony, HIVE, &["ping"], order),
+				Self::Update => update_at(colony, HIVE, &["ping"], &[], order),
+			}
+		}
+	}
+
+	/// An order that a frame of a fixture hive states, beside the order of
+	/// its registration at [`REGISTERED_AT`].
+	#[derive(Debug, Clone, Copy)]
+	enum Stated {
+		/// One millisecond before the registration.
+		Older,
+		/// The order of the registration.
+		Registered,
+		/// One millisecond after the registration.
+		Newer,
+	}
+
+	impl Stated {
+		/// The instant of this order.
+		fn order(self) -> UnixMillis {
+			match self {
+				Self::Older => UnixMillis::new(REGISTERED_AT.get().saturating_sub(1)),
+				Self::Registered => REGISTERED_AT,
+				Self::Newer => REGISTERED_AT.saturating_add(Duration::from_millis(1)),
+			}
+		}
+	}
+
+	/// A frame of the order table and what it leaves: its kind, the order it
+	/// states, its refusal, and the newest order that the registry then holds.
+	type OrderRow = (Control, Stated, Option<ClusterError>, Stated);
+
+	// A control frame of a hive lands only past the order of the newest frame
+	// that the gateway applied for the hive, and its order then becomes the
+	// newest. A frame at or below that order refuses and leaves the order, so
+	// a slate that the hive sent earlier never replaces one that it sent later
+	// (CWE-362).
+	tb_cases! {
+		fn a_hive_frame_lands_past_the_newest_order((control, stated, refusal, newest): OrderRow) -> TestResult {
+			let colony = Colony::new();
+			register_at(&colony, HIVE, &["ping"], REGISTERED_AT)?;
+
+			let result = control.send(&colony, stated.order());
+
+			let reached = (ClusterError::variant_of(&result), applied(&colony, HIVE)?);
+			let expected = (refusal.as_ref().map(discriminant), Some(newest.order()));
+			assert_eq!(reached, expected);
+			Ok(())
+		}
+		cases {
+			an_older_registration_refuses => (
+				Control::Registration,
+				Stated::Older,
+				Some(ClusterError::StaleHiveControl),
+				Stated::Registered
+			),
+			a_registration_at_the_newest_order_refuses => (
+				Control::Registration,
+				Stated::Registered,
+				Some(ClusterError::StaleHiveControl),
+				Stated::Registered
+			),
+			a_newer_registration_lands => (Control::Registration, Stated::Newer, None, Stated::Newer),
+			an_older_update_refuses => (
+				Control::Update,
+				Stated::Older,
+				Some(ClusterError::StaleHiveControl),
+				Stated::Registered
+			),
+			an_update_at_the_newest_order_refuses => (
+				Control::Update,
+				Stated::Registered,
+				Some(ClusterError::StaleHiveControl),
+				Stated::Registered
+			),
+			a_newer_update_lands => (Control::Update, Stated::Newer, None, Stated::Newer),
+		}
+	}
+
+	/// An update past the newest order that the routes refuse leaves that
+	/// order, so a frame that the hive sent between the two still lands.
+	#[test]
+	fn a_refused_update_leaves_the_newest_order() -> TestResult {
+		let colony = Colony::new();
+		register_at(&colony, HIVE, &[], REGISTERED_AT)?;
+
+		// The hive holds no route, so a removal of one refuses.
+		let later = |millis| REGISTERED_AT.saturating_add(Duration::from_millis(millis));
+		let absent = update_at(&colony, HIVE, &[], &["ping"], later(2));
+		let between = Control::Update.send(&colony, later(1));
+
+		let refused = discriminant(&ClusterError::ServletNotFound);
+		assert_eq!((ClusterError::variant_of(&absent), between.is_ok()), (Some(refused), true));
+		Ok(())
+	}
+
 	/// Poisons the route lock, so the next slate install refuses.
 	///
 	/// Each fixture slate claims only its own hive's address, so a poisoned
@@ -1178,17 +1546,73 @@ mod tests {
 	}
 
 	/// A re-registration whose slate will not install must leave the
-	/// registration it displaced in service.
+	/// registration it displaced in service, with the order it held.
 	#[test]
 	fn a_refused_reregistration_restores_the_hive_it_displaced() -> TestResult {
 		let colony = Colony::new();
-		admit_hives(&colony, &[b"hive-a"]);
+		register_at(&colony, HIVE, &["ping"], REGISTERED_AT)?;
 		poison_routes(&colony.servlets);
 
-		let refused = admit(&colony, b"hive-a", "echo");
-		let bound = colony.hives.signer_for(b"hive-a")?;
+		let refused = admit(&colony, HIVE, "echo");
+		let bound = colony.hives.signer_for(HIVE)?;
 		assert!(matches!(refused, Err(ClusterError::LockPoisoned)));
-		assert_eq!((colony.hives.len()?, bound), (1, Some(test_signer())));
+
+		let held = (colony.hives.len()?, bound, applied(&colony, HIVE)?);
+		assert_eq!(held, (1, Some(test_signer()), Some(REGISTERED_AT)));
+		Ok(())
+	}
+
+	/// A registration of the fixture hive after its lease ended: the signer
+	/// that signs it, the milliseconds past the last order of the hive that it
+	/// states, and its refusal.
+	type ReturnRow = (Arc<SignerIdentifier>, u64, Option<ClusterError>);
+
+	// The tombstone of a retired hive refuses a registration of its signer at
+	// or below the last order of the hive, so a frame that the hive sent
+	// before it left cannot register it again (CWE-362). A later frame lands,
+	// and so does a frame of another signer, which no frame of the hive can
+	// be.
+	tb_cases! {
+		fn a_retired_hive_refuses_its_older_frames((signer, past, refusal): ReturnRow) -> TestResult {
+			let colony = Colony::new();
+			let last = colony.next_order();
+			register_at(&colony, HIVE, &["ping"], last)?;
+			retire(&colony, HIVE)?;
+
+			let order = last.saturating_add(Duration::from_millis(past));
+			let result = register_as(&colony, HIVE, signer, &["ping"], order);
+
+			let expected = refusal.as_ref().map(discriminant);
+			assert_eq!(ClusterError::variant_of(&result), expected);
+			Ok(())
+		}
+		cases {
+			the_last_order_refuses => (test_signer(), 0, Some(ClusterError::StaleHiveControl)),
+			a_later_order_lands => (test_signer(), 1, None),
+			another_signer_lands => (signer_named(b"another-signer"), 0, None),
+		}
+	}
+
+	/// A tombstone leaves the registry at the first retirement after its
+	/// order leaves the tombstone window, so the tombstones of a gateway stay
+	/// within the hives that left in one window (CWE-770).
+	#[test]
+	fn a_tombstone_leaves_once_its_order_leaves_the_window() -> TestResult {
+		let window = Duration::from_secs(5);
+		let mut colony = Colony::new();
+		colony.hives = colony.hives.with_tombstone_window(window);
+
+		admit_hives(&colony, &[b"hive1"]);
+		retire(&colony, b"hive1")?;
+
+		colony.clock.advance(window.saturating_add(Duration::from_millis(1)));
+
+		admit_hives(&colony, &[b"hive2"]);
+		retire(&colony, b"hive2")?;
+
+		let members = colony.hives.members.read().expect("the fixture never poisons the registry");
+		let kept: Vec<&SharedId> = members.retired.keys().collect();
+		assert_eq!(kept, [&hive_id(b"hive2")]);
 		Ok(())
 	}
 

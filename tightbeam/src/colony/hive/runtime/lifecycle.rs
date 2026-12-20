@@ -25,7 +25,6 @@ use crate::colony::urn::ColonyResource;
 use crate::constants::DEFAULT_MAX_SERVER_CONNECTIONS;
 use crate::instrumentation::events::HIVE_ESTABLISHED;
 use crate::macros::server::AcceptedConnection;
-use crate::policy::TransitStatus;
 use crate::runtime::{rt, TaskGroup};
 use crate::trace::TraceCollector;
 use crate::transport::accept::AcceptPlane;
@@ -513,9 +512,10 @@ where
 
 		let cluster_addr = *cluster_addr;
 		let response = link.register(cluster_addr).await?;
-		// The hive remembers a gateway only after the gateway accepts, so the
-		// re-announce beat and the scaling fan-out skip a gateway that refused.
-		if response.status == TransitStatus::Ok {
+		// The hive remembers a gateway that holds it, so the re-announce beat
+		// and the scaling fan-out skip a gateway that refused, and reach one
+		// that holds a newer frame of this hive until a later frame lands.
+		if response.holds_the_hive() {
 			link.remember(cluster_addr);
 		}
 
@@ -576,6 +576,7 @@ mod tests {
 	use crate::colony::hive::fixtures::{echo_type, Probe};
 	use crate::colony::hive::ServletScaleConfig;
 	use crate::colony::protocol::ServletInfo;
+	use crate::policy::TransitStatus;
 	use crate::tb_cases;
 	use crate::testing::TestResult;
 	use crate::transport::TokioListener;

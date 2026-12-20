@@ -10,6 +10,7 @@ use tightbeam::constants::DEFAULT_HANDSHAKE_TIMEOUT;
 use tightbeam::crypto::x509::store::TrustVerification;
 use tightbeam::testing::TestFrame;
 use tightbeam::trace::AssertionValue;
+use tightbeam::transport::policy::RestartExponentialBackoff;
 use tightbeam::transport::{TransportError, TransportFailure};
 
 #[cfg(feature = "instrument")]
@@ -20,6 +21,8 @@ use crate::common::result::TestResult;
 
 #[cfg(feature = "instrument")]
 use crate::colony::trace::{bounded_trace, payload_digests, payload_trace, signer_digest, TraceWaiter};
+#[cfg(feature = "instrument")]
+use crate::common::hive::issue_order;
 #[cfg(feature = "instrument")]
 use crate::common::trace::recorded_labels;
 
@@ -2009,6 +2012,61 @@ async fn a_drain_past_its_timeout_still_announces_the_emptied_slate() -> TestRes
 	Ok(())
 }
 
+/// The delay of the one retry of the slate of the restarted hive, a span that
+/// no other loop of the hive sleeps on its clock.
+const RESTART_RETRY: Duration = Duration::from_millis(2_500);
+
+/// How far the clock of the run before the restart read ahead of the clock of
+/// the restarted hive, less than [`RESTART_RETRY`].
+const EARLIER_RUN_AHEAD: Duration = Duration::from_secs(1);
+
+/// A hive that restarts with its clock behind the order of its last frame is
+/// answered `Aborted` and keeps its gateway. Its drain stamps the slate again
+/// past that order, so the gateway drops the routes of the hive (CWE-362).
+#[tokio::test]
+async fn a_restarted_hive_behind_its_last_order_lands_its_drain_on_a_retry() -> TestResult {
+	let certs = cluster_certs();
+	let cluster = start_cluster(&TraceCollector::new(), ClusterConfig::new(certs.cluster_tls())).await?;
+
+	let trace = TraceCollector::new();
+	let clock = Arc::new(ParkingClock::default());
+	let retry = RestartExponentialBackoff { max_attempts: 1, base_delay: RESTART_RETRY, jitter: None };
+	let mut hive_conf = hive_tls_config(&certs);
+	hive_conf.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+	hive_conf.control.notify_retry = Arc::new(retry);
+
+	let mut hive = ClusterTestHive::new(Some(hive_conf))?;
+	hive.establish(Arc::new(trace.share())).await?;
+
+	// The run before the restart registered the hive at an order that its
+	// clock read ahead of the clock of this run.
+	let hive_addr = hive.addr().ok_or(TightBeamError::NotEstablished)?.to_string();
+	let last_order = clock.unix().saturating_add(EARLIER_RUN_AHEAD);
+	let request = registration_request(&hive_addr);
+	let earlier = signed_control_frame_with_order(&certs.key, b"earlier-run", request, last_order.get()).await?;
+	let mut client = connect_cluster(&certs, cluster.addr()).await?;
+	emit_frame(&mut client, earlier).await?;
+
+	let registered = hive.register_with_cluster(cluster.addr()).await?;
+	let passes = async {
+		clock.parked(RESTART_RETRY).await;
+		clock.advance(RESTART_RETRY);
+	};
+	let (drained, ()) = tokio::join!(hive.drain(), passes);
+	drained?;
+
+	hive.stop();
+	cluster.stop();
+
+	let answers = recorded_values(&trace, events::HIVE_REREGISTERED);
+	let landed = (
+		TransitStatus::Aborted,
+		vec![Some(AssertionValue::TransitStatus(TransitStatus::Ok))],
+	);
+	assert_eq!((registered.status, answers), landed);
+	Ok(())
+}
+
 /// An address update that names a hive outside the namespace refuses with its
 /// cause in the label, so the trail tells a foreign identity from a refused
 /// route (CWE-778).
@@ -2025,5 +2083,46 @@ async fn an_address_update_outside_the_namespace_refuses_with_its_cause() -> Tes
 
 	let labels = recorded_labels(&trace, events::CLUSTER_UPDATE_REFUSED);
 	assert_eq!(labels, [Some(String::from("PermissionDenied/invalid-urn"))]);
+	Ok(())
+}
+
+/// A registration and an address update that a hive stamped below the newest
+/// frame that the gateway applied for it are answered `Aborted`, and each
+/// record names the stale order as its cause (CWE-362, CWE-778). The refused
+/// frame keeps its replay slot, so its capture refuses as a replay (CWE-294).
+#[cfg(feature = "instrument")]
+#[tokio::test]
+async fn a_hive_frame_below_its_newest_order_is_aborted_with_its_cause() -> TestResult {
+	let AuditedGateway { certs, trace, cluster, mut client } = AuditedGateway::start().await;
+	let hive_addr = b"127.0.0.1:65217";
+	let newest = issue_order();
+
+	let request = registration_request(hive_addr);
+	let registered = signed_control_frame_with_order(&certs.key, b"newest", request, newest).await?;
+	emit_frame(&mut client, registered).await?;
+
+	// Each read drains the trace, so each step reads the records of its own
+	// frames.
+	let request = registration_request(hive_addr);
+	let older = signed_control_frame_with_order(&certs.key, b"older-reg", request, newest - 2).await?;
+	let registration: RegisterHiveResponse = emit_frame(&mut client, older.clone()).await?.decode_message()?;
+	let replayed: RegisterHiveResponse = emit_frame(&mut client, older).await?.decode_message()?;
+	let registration_labels = recorded_labels(&trace, events::CLUSTER_REGISTER_REFUSED);
+
+	let added = servlet_info(&certs, "ping", b"127.0.0.1:65218");
+	let request = servlet_address_update(hive_addr, [added], []);
+	let older = signed_control_frame_with_order(&certs.key, b"older-update", request, newest - 1).await?;
+	let update: ServletAddressUpdateResponse = emit_frame(&mut client, older).await?.decode_message()?;
+	let update_labels = recorded_labels(&trace, events::CLUSTER_UPDATE_REFUSED);
+
+	cluster.stop();
+
+	let stale = Some(String::from("Aborted/stale-hive-control"));
+	let replay = Some(String::from("PermissionDenied"));
+	let answered = (registration.status, replayed.status, update.status);
+	let aborted = TransitStatus::Aborted;
+	assert_eq!(answered, (aborted, TransitStatus::PermissionDenied, aborted));
+	assert_eq!(registration_labels, [stale.clone(), replay]);
+	assert_eq!(update_labels, [stale]);
 	Ok(())
 }

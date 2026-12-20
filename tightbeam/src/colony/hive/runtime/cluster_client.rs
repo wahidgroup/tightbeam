@@ -5,13 +5,15 @@
 //! hive TLS is configured, the same transport identity rules, and the hive's
 //! trace.
 
+use core::future::Future;
 use core::time::Duration;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::builder::TypeBuilder;
 use crate::colony::hive::{HiveConfig, ServletRegistry};
 use crate::colony::protocol::{
-	ClusterRequest, IssueClock, RegisterHiveRequest, RegisterHiveResponse, ServletAddressUpdateResponse, ServletChange,
+	ClusterRequest, IssueClock, IssuedOrder, RegisterHiveRequest, RegisterHiveResponse, ServletAddressUpdateResponse,
+	ServletChange,
 };
 use crate::instrumentation::events::HIVE_REREGISTERED;
 use crate::policy::TransitStatus;
@@ -149,33 +151,57 @@ where
 	/// - [`TightBeamError`] -- the dial, the frame's build or signature, the
 	///   exchange, or the decode of the answer fails.
 	pub async fn register(&self, gateway: P::Address) -> Result<RegisterHiveResponse, TightBeamError> {
-		let servlet_addresses = self.servlets.slate();
+		let mut transport = self.dial(gateway).await?;
+
+		// The order comes before the read of the slate, so a scaling change
+		// that the read misses takes a later order, and the gateway applies
+		// that change after this slate (CWE-362).
+		let (order, servlet_addresses) = self.issue_clock.stamped(|| self.servlets.slate());
 		let request = ClusterRequest::RegisterHive(RegisterHiveRequest {
 			hive_addr: self.hive_addr.into(),
 			servlet_addresses,
 			metadata: Some(b"hive".to_vec()),
 		});
 
-		let mut transport = self.dial(gateway).await?;
-		let frame = self.control_frame(b"hive-registration", request).await?;
+		let frame = self.control_frame(b"hive-registration", order, request).await?;
 		let response_frame = transport.emit(frame, None).await?.ok_or(TightBeamError::MissingResponse)?;
 		response_frame.decode_message::<RegisterHiveResponse>()
 	}
 
-	/// Announces the current slate to `gateway`, and records its answer as
-	/// [`HIVE_REREGISTERED`]: the status it replies, or `Unavailable` for a
-	/// registration that failed.
+	/// Announces the current slate to `gateway`, and records the last status
+	/// of [`Self::registration_status`] as [`HIVE_REREGISTERED`].
+	///
+	/// A gateway that answers `Aborted` holds a newer frame of this hive. Only
+	/// a later slate carries the changes of a refused frame, so the
+	/// announcement stamps the slate again under the notify retry policy
+	/// (CWE-362).
 	///
 	/// # Errors
 	///
 	/// - [`TightBeamError`] -- the trace refused the event, the fault the `testing-fault` feature injects.
 	async fn announce_to(&self, gateway: P::Address) -> Result<(), TightBeamError> {
-		let outcome = self.register(gateway).await;
-		let status = outcome.map(|response| response.status).unwrap_or(TransitStatus::Unavailable);
+		let max_attempts = self.config.control.notify_retry.max_attempts();
+		let mut status = self.registration_status(gateway).await;
+		for attempt in 0..max_attempts {
+			if status != TransitStatus::Aborted {
+				break;
+			}
+
+			self.retry_delay(attempt).await;
+			status = self.registration_status(gateway).await;
+		}
+
 		let label = status.as_str();
 		let evidence = || -> Option<Vec<u8>> { Some(gateway.into()) };
 		let trace = &self.trace;
 		trace.emit_event_with_value_and_rendered_evidence(HIVE_REREGISTERED, label, status, evidence)
+	}
+
+	/// The status of one registration of the current slate at `gateway`, or
+	/// `Unavailable` for a registration that failed.
+	async fn registration_status(&self, gateway: P::Address) -> TransitStatus {
+		let outcome = self.register(gateway).await;
+		outcome.map(|response| response.status).unwrap_or(TransitStatus::Unavailable)
 	}
 
 	/// Re-announces the current slate to every registered gateway, and
@@ -223,10 +249,11 @@ where
 		})
 	}
 
-	/// Fans out one scaling update, an add or a removal, to every registered
-	/// gateway.
+	/// Fans out one scaling update, an add or a removal that landed in the
+	/// slate, to every registered gateway.
 	///
 	/// - A hive whose URN failed to derive withholds the update, because the update names the hive.
+	/// - The update takes its order before this call returns, so the order follows the change (CWE-362).
 	/// - The fan-out runs under `tasks`, so a hive stop also stops its retries.
 	/// - A spent retry or an unbuilt frame falls back to the full slate, which records each gateway's answer.
 	pub(crate) fn notify_scaling(
@@ -239,15 +266,29 @@ where
 			return;
 		};
 
+		tasks.spawn(self.scaling_notice(hive_urn, change));
+	}
+
+	/// The fan-out of one scaling update of the hive at `hive_urn`, at an
+	/// order that issues in this call.
+	///
+	/// The fan-out can run after a later change issues its order, so the
+	/// order of this change issues before the fan-out runs.
+	fn scaling_notice(
+		&self,
+		hive_urn: Arc<Urn<'static>>,
+		change: ServletChange,
+	) -> impl Future<Output = ()> + Send + 'static {
+		let order = self.issue_clock.issue();
 		let link = self.clone();
-		tasks.spawn(async move {
+		async move {
 			let gateways = link.gateways();
 			if gateways.is_empty() {
 				return;
 			}
 
 			let update = ClusterRequest::ServletAddressUpdate(change.into_update(hive_urn.as_ref().clone()));
-			let any_failed = match link.control_frame(b"scaling-update", update).await {
+			let any_failed = match link.control_frame(b"scaling-update", order, update).await {
 				Ok(frame) => link.fanout_scaling_update(&gateways, &frame).await,
 				// A frame that fails to build reaches no gateway, so the slate
 				// announcement takes its place.
@@ -261,7 +302,7 @@ where
 			// `testing-fault` injection observes.
 			let announced = link.announce_slate().await;
 			drop(announced);
-		});
+		}
 	}
 
 	/// The endpoint configuration of a cluster dial.
@@ -296,13 +337,17 @@ where
 		Ok(self.terms.apply(transport))
 	}
 
-	/// Builds a hive-to-cluster control frame, signed when hive TLS is
-	/// configured.
-	async fn control_frame(&self, id: impl AsRef<[u8]>, message: impl Message) -> Result<Frame, TightBeamError> {
+	/// Builds a hive-to-cluster control frame at `order`, signed when hive
+	/// TLS is configured.
+	async fn control_frame(
+		&self,
+		id: impl AsRef<[u8]>,
+		order: IssuedOrder,
+		message: impl Message,
+	) -> Result<Frame, TightBeamError> {
 		let id = id.as_ref();
 		// `metadata.order` is the control freshness binding (CWE-294), and the
 		// orders of the hive increase strictly.
-		let order = self.issue_clock.issue();
 		match self.config.hive_tls.as_ref() {
 			Some(hive_tls) => {
 				// Signatures are a V1 field, so a signed frame is V1.
@@ -388,5 +433,70 @@ where
 			let delay = Duration::from_millis(policy.delay_ms(attempt));
 			self.config.clock.sleep(delay).await;
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+
+	use super::*;
+	use crate::colony::hive::HashMapRegistry;
+	use crate::colony::urn::ColonyNamespace;
+	use crate::testing::fixtures::TestClock;
+	use crate::transport::policy::RestartExponentialBackoff;
+	use crate::transport::tcp::TightBeamSocketAddr;
+	use crate::transport::TokioListener;
+
+	/// A scaling notice takes its order when it is made, so its order follows
+	/// the change it names however late its fan-out runs, and the fan-out
+	/// issues no order of its own. The clock stays still, so each order is one
+	/// millisecond past the one before it. No dial reaches the one gateway,
+	/// so the fan-out ends at its fallback, which stamps nothing.
+	#[tokio::test]
+	async fn a_scaling_update_takes_its_order_before_its_fan_out_runs() {
+		let clock = TestClock::manual();
+		let issue_clock = Arc::new(IssueClock::new(TestClock::erased(&clock)));
+		let hive_addr = TightBeamSocketAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 7020)));
+		let link = ClusterLink::<TokioListener, HashMapRegistry>::new(
+			Arc::new(HashMapRegistry::default()),
+			Arc::default(),
+			hive_addr,
+			Arc::new(no_retry_config()),
+			Arc::new(TraceCollector::default()),
+			Arc::clone(&issue_clock),
+		);
+		link.remember(closed_gateway());
+
+		let hive_urn = Arc::new(ColonyNamespace::hive_fixture("127.0.0.1:7020"));
+		let removed = ServletChange::Removed(ColonyNamespace::instance_fixture("echo", "127.0.0.1:7021"));
+		let before = issue_clock.issue().instant();
+
+		let notice = link.scaling_notice(hive_urn, removed);
+		let made = issue_clock.issue().instant();
+		assert_eq!(made, before.saturating_add(Duration::from_millis(2)));
+
+		notice.await;
+
+		let after = issue_clock.issue().instant();
+		assert_eq!(after, made.saturating_add(Duration::from_millis(1)));
+	}
+
+	/// A hive configuration whose notify policy sends each frame once.
+	fn no_retry_config() -> HiveConfig {
+		let once = RestartExponentialBackoff { max_attempts: 0, base_delay: Duration::ZERO, jitter: None };
+		let mut config = HiveConfig::default();
+		config.control.notify_retry = Arc::new(once);
+		config
+	}
+
+	/// A loopback address whose port no listener holds, so a dial to it ends
+	/// at once.
+	fn closed_gateway() -> TightBeamSocketAddr {
+		let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback port binds");
+		let addr = listener.local_addr().expect("a bound listener has an address");
+		drop(listener);
+
+		TightBeamSocketAddr::from(addr)
 	}
 }

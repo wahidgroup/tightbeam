@@ -8,8 +8,13 @@
 //! - [`ReplyShape`] decides the alternative and the priority of a command's reply.
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+#[cfg(not(all(test, tightbeam_loom)))]
+use core::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(all(test, tightbeam_loom))]
+use loom::sync::atomic::{AtomicU64, Ordering};
 
 use super::work::ClusterWorkRequest;
 use crate::asn1::Frame;
@@ -81,6 +86,19 @@ pub struct RegisterHiveResponse {
 	/// The hive identity URN that the cluster assigned, such as
 	/// `urn:tightbeam::hive:10.0.0.5:9000`.
 	pub hive_id: Option<Urn<'static>>,
+}
+
+impl RegisterHiveResponse {
+	/// Whether the gateway that sent this answer holds the hive.
+	///
+	/// A gateway that accepts the registration holds the hive. A gateway that
+	/// answers `Aborted` holds a newer frame of the hive, such as one from an
+	/// earlier run whose clock read ahead of this one, so a later registration
+	/// lands once the clock of the hive passes that frame.
+	#[must_use]
+	pub(crate) fn holds_the_hive(&self) -> bool {
+		matches!(self.status, TransitStatus::Ok | TransitStatus::Aborted)
+	}
 }
 
 /// A hive's notice to the cluster that its servlet addresses changed.
@@ -1054,6 +1072,20 @@ impl IssueClock {
 
 		IssuedOrder(UnixMillis::new(now.max(floor)))
 	}
+
+	/// Issues the order of the next control frame, and then reads the content
+	/// of that frame with `read`.
+	///
+	/// A change that `read` misses lands after the stamp. The sender issues
+	/// the order of that change after it lands, so that order passes this
+	/// one, and a receiver that applies the frames of one sender in their
+	/// order applies the change after the content that missed it (CWE-362).
+	pub(crate) fn stamped<T>(&self, read: impl FnOnce() -> T) -> (IssuedOrder, T) {
+		let order = self.issue();
+		let content = read();
+
+		(order, content)
+	}
 }
 
 /// An issue time that an [`IssueClock`] stamped, which a signed control frame
@@ -1548,6 +1580,62 @@ mod tests {
 			refused => (TransitStatus::Unavailable, Err(TransitStatus::Unavailable)),
 		}
 	}
+
+	// A gateway that accepts a registration, or that holds a newer frame of
+	// the hive, holds the hive. A gateway that denies or fails it does not.
+	tb_cases! {
+		fn a_gateway_holds_the_hive_by_its_answer((status, expected): (TransitStatus, bool)) {
+			let answer = RegisterHiveResponse { status, hive_id: None };
+			assert_eq!(answer.holds_the_hive(), expected);
+		}
+		cases {
+			accepted => (TransitStatus::Ok, true),
+			newer_frame_held => (TransitStatus::Aborted, true),
+			denied => (TransitStatus::PermissionDenied, false),
+			unreached => (TransitStatus::Unavailable, false),
+		}
+	}
+}
+
+/// The loom model of a stamped read. A hive reads its slate under a stamp
+/// while a scaling step changes the slate and issues the order of the change.
+#[cfg(all(test, tightbeam_loom))]
+mod loom_models {
+	use std::collections::HashSet;
+
+	use loom::sync::Mutex;
+	use loom::thread;
+
+	use super::*;
+	use crate::testing::fixtures::TestClock;
+	use crate::testing::loom_model::{joined, outcomes_of};
+
+	/// A read under a stamp races a change that issues its order once it
+	/// lands. A read that misses the change takes the lower order, so a
+	/// receiver that applies the two in their order ends at the change. The
+	/// race reaches a read on each side of the change.
+	#[test]
+	fn a_stamped_read_that_misses_a_change_takes_the_lower_order() {
+		let outcomes = outcomes_of(|| {
+			let issuer = Arc::new(IssueClock::new(TestClock::erased(&TestClock::manual())));
+			let slate = Arc::new(Mutex::new(false));
+
+			let changer = Arc::clone(&issuer);
+			let changed = Arc::clone(&slate);
+			let change = thread::spawn(move || {
+				*changed.lock().expect("no model thread panics") = true;
+				changer.issue()
+			});
+
+			let (stamp, saw) = issuer.stamped(|| *slate.lock().expect("no model thread panics"));
+			let change = joined(change);
+			assert!(saw || stamp.instant() < change.instant());
+
+			saw
+		});
+
+		assert_eq!(outcomes, HashSet::from([false, true]));
+	}
 }
 
 /// Code proofs of the issue times of one sender, which `cargo kani` runs over
@@ -1591,6 +1679,7 @@ mod proofs {
 		} else {
 			assert!(stamp == floor);
 		}
+
 		assert!(stamp == u64::MAX || stamp < next_floor);
 	}
 

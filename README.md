@@ -3710,7 +3710,7 @@ Hives include built-in resilience mechanisms:
 
 - After consecutive authentication failures from one signer (default: 3), the hive refuses that signer's commands.
 - After a cooldown, the circuit admits commands again.
-- A command whose signature verifies closes it and clears its count, and a failure that comes first opens it for another cooldown.
+- A well-formed command that passes the hive's signature, freshness, and replay checks closes it and clears its count, and a failure that comes first opens it for another cooldown.
 
 **Drain**: A draining hive refuses new commands, waits for in-flight work up to its drain timeout, and stops its servlets. It then tells gateways to drop its routes.
 
@@ -3916,7 +3916,7 @@ Implementation: [docs/colony.md](docs/colony.md#clusters)
 
 A cluster gateway has five jobs:
 
-1. **Hive Registry**: Tracks connected hives and the servlet types each one registers. A route belongs to the hive or peer that installed it, and no other party can change it. Only two peer routes may share a socket.
+1. **Hive Registry**: Tracks connected hives and the servlet types each one registers. A route belongs to the hive or peer that installed it, and no other party can change it. Only two peer routes may share a socket. While a gateway runs, the registrations and address updates of one hive take effect in the order of the issue times that the hive stamped on them, so a frame that arrives after a newer one changes no route.
 2. **Work Routing**: Forwards each `ClusterWorkRequest` to a local or peer route chosen by the load balancer.
 3. **Health Monitoring**: Sends heartbeats to every hive and evicts hives that stop answering.
 4. **Peer Federation** (optional): Shares servlet types with peer gateways, so work can hop one step to another colony.

@@ -27,9 +27,9 @@ use crate::{Frame, TightBeamError};
 /// The states of one signer's circuit in a [`ClusterCircuitBreaker`].
 ///
 /// A tripped circuit refuses every request of its signer until its cooldown
-/// passes, and then admits requests again. A request whose signature verifies
-/// closes it and clears its count, and a failure that comes first opens it
-/// for another cooldown.
+/// passes, and then admits requests again. An admitted request closes it and
+/// clears its count, and a failure that comes first opens it for another
+/// cooldown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CircuitState {
@@ -47,10 +47,11 @@ pub enum CircuitState {
 ///
 /// # Cooldown
 ///
-/// After a cooldown, the circuit admits requests again. A request whose
-/// signature verifies closes it and clears its count, and a failure that comes
-/// first opens it for another cooldown. The cooldown runs on the monotonic
-/// clock, so a step of the system time neither shortens nor stretches it.
+/// After a cooldown, the circuit admits requests again. A request that
+/// [`Self::admit_verified`] admits closes it and clears its count, and a
+/// failure that comes first opens it for another cooldown. The cooldown runs
+/// on the monotonic clock, so a step of the system time neither shortens nor
+/// stretches it.
 ///
 /// # Failures that count
 ///
@@ -1367,6 +1368,9 @@ impl GatePolicy for PeerListGate {
 #[cfg(all(test, feature = "testing-fdr"))]
 mod model;
 
+#[cfg(all(test, feature = "testing-fdr"))]
+mod breaker_model;
+
 #[cfg(test)]
 mod tests {
 	use std::sync::LazyLock;
@@ -1476,12 +1480,12 @@ mod tests {
 
 	/// Builds the certificate of the negation of the fixed test key, another
 	/// key.
-	fn unlisted_peer() -> Certificate {
+	pub(super) fn unlisted_peer() -> Certificate {
 		TestCertificate::insecure_fixed_negation()
 	}
 
 	/// A session whose handshake proved the holder of `certificate`.
-	fn session_of(certificate: Certificate) -> SessionContext {
+	pub(super) fn session_of(certificate: Certificate) -> SessionContext {
 		SessionContext::for_peer(Arc::new(certificate))
 	}
 
@@ -1969,7 +1973,7 @@ mod tests {
 	/// A heartbeat of message id `id` that states `order` as its issue time,
 	/// signed by the fixed test identity. Two ids give two signatures at one
 	/// order.
-	fn heartbeat_named(id: &[u8], order: UnixMillis) -> Frame {
+	pub(super) fn heartbeat_named(id: &[u8], order: UnixMillis) -> Frame {
 		let probe = ClusterCommand::Heartbeat(HeartbeatParams { cluster_status: ClusterStatus::Healthy });
 		let built = Version::V2
 			.compose()
@@ -2010,16 +2014,16 @@ mod tests {
 	///
 	/// The gate and the frame's issue time read one clock, so the frame is
 	/// fresh until the test moves that clock.
-	struct VerifiedGate {
-		gate: ClusterSecurityGate,
-		sender: SessionContext,
+	pub(super) struct VerifiedGate {
+		pub(super) gate: ClusterSecurityGate,
+		pub(super) sender: SessionContext,
+		pub(super) clock: Arc<ManualClock>,
 		signed: Frame,
-		clock: Arc<ManualClock>,
 	}
 
 	/// Builds a [`VerifiedGate`] under `limits`, whose house store enrolls
 	/// the certificate of the fixed test identity.
-	fn verified_gate_with(limits: GateLimits) -> VerifiedGate {
+	pub(super) fn verified_gate_with(limits: GateLimits) -> VerifiedGate {
 		let clock = TestClock::manual();
 		let trust: Arc<dyn CertificateTrust> = Arc::new(TestStore::holding([TestCertificate::insecure_fixed()]));
 		let gate = ClusterSecurityGate::new(trust, limits, TestClock::erased(&clock));
@@ -2240,7 +2244,7 @@ mod tests {
 	/// `frame` with the last octet of its signature flipped, so its signer
 	/// identifier still names its signer, and its signature verifies under
 	/// no key.
-	fn forged(frame: &Frame) -> Frame {
+	pub(super) fn forged(frame: &Frame) -> Frame {
 		let signer = frame.nonrepudiation().expect("the frame carries a signature");
 		let signature = signer.signature.as_bytes();
 		TestFrame::tamper(frame, signature, flip_last(signature))
