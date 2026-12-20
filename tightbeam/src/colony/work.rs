@@ -297,7 +297,9 @@ impl ClusterWorkResponse {
 #[cfg(all(test, feature = "colony"))]
 mod tests {
 	use super::*;
+	use crate::asn1::admission::fixtures::{der_refusal, tlv};
 	use crate::colony::protocol::ClusterRequest;
+	use crate::der::{Decode, ErrorKind};
 	use crate::testing::{TestFrame, TestResult};
 
 	/// The servlet type of the wire tests.
@@ -325,6 +327,20 @@ mod tests {
 		let work = TestFrame::v1(None, Some("work"));
 		let from_der = ClusterWorkRequest::transport_frame_from_der(ping()?, &encode(&work)?)?;
 		assert_eq!(from_der, ClusterWorkRequest::transport_frame(ping()?, &work)?);
+		Ok(())
+	}
+
+	/// Work that states the origin budget, its DER default, is refused as
+	/// non-canonical, so one request has one encoding.
+	#[test]
+	fn work_that_states_the_origin_budget_is_refused() -> TestResult {
+		let work = TestFrame::v1(None, Some("work"));
+		let budget = tlv(Tag::Integer, &[0x00, DEFAULT_HOP_BUDGET]);
+		let fields = [ping()?.to_der()?, tlv(Tag::OctetString, &encode(&work)?), budget];
+		let stated = tlv(Tag::Sequence, &fields.concat());
+
+		let noncanonical = Some(ErrorKind::Noncanonical { tag: Tag::Integer });
+		assert_eq!(der_refusal(ClusterWorkRequest::from_der(&stated)), noncanonical);
 		Ok(())
 	}
 

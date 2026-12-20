@@ -377,4 +377,18 @@ mod proofs {
 		let (clock, now) = any_reading();
 		assert!(clock.window.admits(now, clock.reading(now)));
 	}
+
+	/// A window of whole milliseconds admits an instant exactly when the
+	/// instant lies at most the span of the window from the clock on either
+	/// side, so the one freshness rule is symmetric and inclusive at its edge.
+	#[kani::proof]
+	fn a_window_admits_each_instant_at_most_its_span_away() {
+		let span: u64 = kani::any();
+		let window = FreshnessWindow::new(Duration::from_millis(span));
+		let order: u64 = kani::any();
+		let now: u64 = kani::any();
+
+		let admitted = window.admits(UnixMillis::new(order), UnixMillis::new(now));
+		assert!(admitted == (order.abs_diff(now) <= span));
+	}
 }

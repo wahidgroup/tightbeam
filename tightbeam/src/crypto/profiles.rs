@@ -1150,3 +1150,62 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the strength floor, which `cargo kani` runs over every order
+/// size and every profile strength.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The rows of Table 2 of NIST SP 800-57 Part 1 Rev. 5.
+	const ROWS: [SecurityStrength; 5] = [
+		SecurityStrength::BITS_80,
+		SecurityStrength::BITS_112,
+		SecurityStrength::BITS_128,
+		SecurityStrength::BITS_192,
+		SecurityStrength::BITS_256,
+	];
+
+	/// A larger order never rates lower, and each rating is a row of Table 2
+	/// of NIST SP 800-57 Part 1 Rev. 5. From an order of 160 bits up, a rating
+	/// never passes half the size of the order, so no curve rates above the
+	/// strength that the table gives it.
+	#[kani::proof]
+	#[kani::unwind(6)]
+	fn an_order_rates_no_higher_than_half_its_size() {
+		let smaller: usize = kani::any();
+		let larger: usize = kani::any_where(|larger: &usize| *larger >= smaller);
+
+		let rating = SecurityStrength::of_ecc_order(smaller);
+		let larger_rating = SecurityStrength::of_ecc_order(larger);
+		assert!(rating <= larger_rating);
+		assert!(ROWS.contains(&rating));
+		assert!(smaller < 160 || usize::from(rating.bits()) * 2 <= smaller);
+	}
+
+	/// The default floor admits a profile exactly when each part meets its
+	/// floor, so no part below the floor passes on the strength of another.
+	#[kani::proof]
+	fn the_default_floor_admits_a_profile_whose_every_part_meets_it() {
+		let descriptor = SecurityProfileDesc {
+			digest: None,
+			aead: None,
+			signature: None,
+			kdf: None,
+			key_exchange: None,
+			key_wrap: None,
+		};
+		let strength = ProfileStrength {
+			descriptor,
+			aead_key_bytes: kani::any(),
+			digest_bytes: kani::any(),
+			key_exchange: SecurityStrength(kani::any()),
+		};
+
+		let aead_meets = strength.aead_key_bytes >= 32;
+		let digest_meets = strength.digest_bytes >= 32;
+		let exchange_meets = strength.key_exchange >= SecurityStrength::BITS_128;
+		let every_part_meets = aead_meets && digest_meets && exchange_meets;
+		assert!(DefaultStrengthFloor.meets_floor(&strength) == every_part_meets);
+	}
+}

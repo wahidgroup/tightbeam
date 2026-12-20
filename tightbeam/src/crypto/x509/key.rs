@@ -1252,3 +1252,44 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the SEC 1 point forms, which `cargo kani` runs on every point
+/// with two-octet coordinates.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+	use crate::der::SliceWriter;
+
+	/// The compressed and the uncompressed form of one point read as its
+	/// parity and its x-coordinate, and the canonical encoding of that value
+	/// reads back as it, so a pin of either form finds the key and no other.
+	#[kani::proof]
+	#[kani::unwind(6)]
+	fn both_forms_of_a_point_read_as_one_key() {
+		let x: [u8; 2] = kani::any();
+		let y: [u8; 2] = kani::any();
+		let odd = y[1] & 1 == 1;
+
+		let compressed = [0x02 | u8::from(odd), x[0], x[1]];
+		let uncompressed = [0x04, x[0], x[1], y[0], y[1]];
+		let short = Sec1Point::read(&compressed);
+		let long = Sec1Point::read(&uncompressed);
+		assert!(short == Some(Sec1Point { odd, x: &x }));
+		assert!(short == long);
+
+		let Some(point) = short else {
+			return;
+		};
+
+		let mut buffer = [0u8; 4];
+		let mut writer = SliceWriter::new(&mut buffer);
+		let written = KeyValue::Point(point).encode_value(&mut writer);
+		let canonical = writer.finish();
+		let reads_back = canonical.is_ok_and(|octets| match octets.split_first() {
+			Some((0, form)) => Sec1Point::read(form) == short,
+			_ => false,
+		});
+
+		assert!(written.is_ok() && reads_back);
+	}
+}

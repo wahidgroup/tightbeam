@@ -28,6 +28,7 @@ use crate::x509::Certificate;
 /// The variants and their wire values are those of the gRPC canonical status
 /// registry (`google.rpc.Code`).
 #[derive(Enumerated, Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 #[repr(u8)]
 pub enum TransitStatus {
 	/// The request was processed.
@@ -634,5 +635,40 @@ mod tests {
 	#[test]
 	fn an_unknown_status_name_is_refused() {
 		assert_eq!("NoSuchStatus".parse::<TransitStatus>(), Err(UnknownName));
+	}
+}
+
+/// Code proofs of the gate chain, which `cargo kani` runs over every verdict
+/// of up to three gates.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// A gate that answers one verdict.
+	struct FixedGate(TransitStatus);
+
+	impl GatePolicy for FixedGate {
+		fn evaluate(&self, _: Option<&Frame>, _: &SessionContext) -> TransitStatus {
+			self.0
+		}
+	}
+
+	/// A chain admits exactly when each of its gates admits, and a chain that
+	/// refuses answers the verdict of the first gate that refuses, so a later
+	/// gate cannot overturn a refusal.
+	#[kani::proof]
+	#[kani::unwind(4)]
+	fn a_chain_answers_its_first_refusal() {
+		let verdicts: [TransitStatus; 3] = kani::any();
+		let len: usize = kani::any_where(|len: &usize| *len <= verdicts.len());
+		let mut chain = GateChain::default();
+		for verdict in &verdicts[..len] {
+			chain.push(FixedGate(*verdict));
+		}
+
+		let answer = chain.evaluate(None, &SessionContext::default());
+		let first_refusal = verdicts[..len].iter().find(|verdict| **verdict != TransitStatus::Ok);
+		assert!((answer == TransitStatus::Ok) == first_refusal.is_none());
+		assert!(first_refusal.is_none_or(|refusal| answer == *refusal));
 	}
 }

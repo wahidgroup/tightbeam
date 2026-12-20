@@ -731,3 +731,41 @@ mod tests {
 		));
 	}
 }
+
+/// Code proofs of the version gate of a frame, which `cargo kani` runs over
+/// every version and every list of gated fields, each present or absent, of the
+/// two lengths that the gate's callers pass.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The gate over a list of `N` gated fields names a field exactly when a
+	/// present field is one that the version forbids, and it names the first
+	/// such field.
+	fn names_the_first_forbidden_field<const N: usize>() {
+		let version: Version = kani::any();
+		let present: [(GatedField, bool); N] = kani::any();
+		let forbids = |&(field, is_present): &(GatedField, bool)| is_present && !version.allows(field);
+
+		let named = first_forbidden(version, present);
+		match named {
+			None => assert!(!present.iter().any(forbids)),
+			Some(field) => {
+				let index = present.iter().position(|pair| *pair == (field, true));
+				assert!(!version.allows(field));
+				assert!(index.is_some());
+				assert!(index.is_none_or(|index| !present[..index].iter().any(forbids)));
+			}
+		}
+	}
+
+	/// The gate holds that rule over the six fields of the metadata and the
+	/// two fields of the frame, so a frame below a field's version never
+	/// carries it (§5.6).
+	#[kani::proof]
+	#[kani::unwind(7)]
+	fn the_gate_names_the_first_present_field_that_the_version_forbids() {
+		names_the_first_forbidden_field::<6>();
+		names_the_first_forbidden_field::<2>();
+	}
+}

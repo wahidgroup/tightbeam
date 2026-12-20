@@ -859,3 +859,37 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the hop budget, which `cargo kani` runs over every wire octet
+/// and every pair of caps.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// A gateway clamps a wire budget to its own cap. Each forward spends a
+	/// hop and reaches the next gateway as a relayed request, so a forward
+	/// chain ends within the first cap and no relay reads as an origin.
+	#[kani::proof]
+	fn a_forward_spends_a_hop_and_reads_as_relayed() {
+		let wire: u8 = kani::any();
+		let cap: u8 = kani::any();
+		let next_cap: u8 = kani::any();
+
+		let budget = HopBudget::from_wire(WireHopBudget::new(wire), cap);
+		assert!(budget.wire() <= cap && budget.wire() <= wire);
+		if budget.allows_forward() {
+			let forwarded = WireHopBudget::new(budget.spend().wire());
+			let next = HopBudget::from_wire(forwarded, next_cap);
+			assert!(next.wire() < budget.wire());
+			assert!(next.is_relayed());
+		}
+	}
+
+	/// A budget that affords a relay trail sends the relay a budget that still
+	/// affords one forward.
+	#[kani::proof]
+	fn a_relay_trail_affords_the_forward_at_the_relay() {
+		let budget = HopBudget::from_wire(WireHopBudget::new(kani::any()), kani::any());
+		assert!(!budget.affords(RouteKind::PeerRelay) || budget.spend().affords(RouteKind::Peer));
+	}
+}

@@ -661,7 +661,8 @@ mod tests {
 	}
 }
 
-/// Code proofs of the admission walk, which `cargo kani` runs.
+/// Code proofs of the admission walk and of the compare against an expected
+/// encoding, which `cargo kani` runs.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
@@ -682,5 +683,43 @@ mod proofs {
 
 		let set = [0x31, 0x06, 0x04, 0x01, first, 0x04, 0x01, second];
 		assert!(rules.admit(set).is_ok() == (first < second));
+	}
+
+	/// The most octets that the expected encoding and each run hold.
+	const OCTETS: usize = 3;
+
+	/// The most runs that the encoder writes.
+	const RUNS: usize = 3;
+
+	/// The compare answers `true` exactly when the runs that the encoder writes
+	/// join to the expected octets. A prefix, an extension, and a changed octet
+	/// each answer `false`, whatever the split into runs.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn the_compare_answers_true_for_the_expected_octets_alone() {
+		let expected: [u8; OCTETS] = kani::any();
+		let expected_len: usize = kani::any();
+		kani::assume(expected_len <= OCTETS);
+
+		let runs: [[u8; OCTETS]; RUNS] = kani::any();
+		let run_lens: [usize; RUNS] = kani::any();
+		kani::assume(run_lens.iter().all(|len| *len <= OCTETS));
+
+		let mut written = [0u8; OCTETS * RUNS];
+		let mut written_len = 0;
+		for (run, len) in runs.iter().zip(run_lens) {
+			written[written_len..written_len + len].copy_from_slice(&run[..len]);
+			written_len += len;
+		}
+
+		let verdict = Comparing::is_written_by(&expected[..expected_len], |comparing| {
+			for (run, len) in runs.iter().zip(run_lens) {
+				comparing.write(&run[..len])?;
+			}
+			Ok(())
+		});
+
+		let same = written[..written_len] == expected[..expected_len];
+		assert!(verdict == Ok(same));
 	}
 }
