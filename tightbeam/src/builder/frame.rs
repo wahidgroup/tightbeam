@@ -309,8 +309,7 @@ impl<T: Message> FrameBuilder<T> {
 	fn validate(&self) -> Result<()> {
 		self.version.admit_for::<T>()?;
 
-		let mut requirements = Requirement::ALL.into_iter();
-		let unmet = requirements.find(|requirement| requirement.is_set_by::<T>() && !self.meets(*requirement));
+		let unmet = Requirement::first_unmet(Requirement::is_set_by::<T>, |requirement| self.meets(requirement));
 		if let Some(requirement) = unmet {
 			let (marker, call) = (requirement.marker(), requirement.builder_call());
 			return Err(TightBeamError::MissingProtection { marker, call });

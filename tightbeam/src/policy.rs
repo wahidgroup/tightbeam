@@ -71,6 +71,24 @@ pub enum TransitStatus {
 }
 
 impl TransitStatus {
+	/// The first refusal of a list of gates: the first verdict of `verdicts`
+	/// other than [`TransitStatus::Ok`].
+	///
+	/// The iterator runs no gate after the first refusal, so each gate it
+	/// reaches answers on a message that every gate before it admitted. Every
+	/// list of gates in the crate answers through it.
+	///
+	/// # Errors
+	///
+	/// - [`TransitStatus`] -- the first verdict that refuses.
+	pub(crate) fn first_refusal(verdicts: impl IntoIterator<Item = Self>) -> Result<(), Self> {
+		let mut verdicts = verdicts.into_iter();
+		match verdicts.find(|status| *status != Self::Ok) {
+			Some(refusal) => Err(refusal),
+			None => Ok(()),
+		}
+	}
+
 	/// Normalizes a gate verdict for [`GatePolicy`] and export-gate loops.
 	///
 	/// [`TransitStatus::Unknown`] is a local bug, not a verdict, so it maps to
@@ -407,11 +425,8 @@ impl GateChain {
 
 impl GatePolicy for GateChain {
 	fn evaluate(&self, message: Option<&Frame>, session: &SessionContext) -> TransitStatus {
-		self.gates
-			.iter()
-			.map(|gate| gate.evaluate(message, session))
-			.find(|status| *status != TransitStatus::Ok)
-			.unwrap_or(TransitStatus::Ok)
+		let verdicts = self.gates.iter().map(|gate| gate.evaluate(message, session));
+		TransitStatus::first_refusal(verdicts).err().unwrap_or(TransitStatus::Ok)
 	}
 }
 
@@ -638,10 +653,12 @@ mod tests {
 	}
 }
 
-/// Code proofs of the gate chain, which `cargo kani` runs over every verdict
-/// of up to three gates.
+/// Code proofs of the first refusal of a list of gates, which `cargo kani`
+/// runs over every verdict of up to four gates.
 #[cfg(kani)]
 mod proofs {
+	use core::cell::Cell;
+
 	use super::*;
 
 	/// A gate that answers one verdict.
@@ -670,5 +687,31 @@ mod proofs {
 		let first_refusal = verdicts[..len].iter().find(|verdict| **verdict != TransitStatus::Ok);
 		assert!((answer == TransitStatus::Ok) == first_refusal.is_none());
 		assert!(first_refusal.is_none_or(|refusal| answer == *refusal));
+	}
+
+	/// A list of gates answers its first refusal and runs no gate after it,
+	/// so each gate answers on a message that every gate before it admitted.
+	/// A list with no refusal admits once it has run every gate.
+	#[kani::proof]
+	#[kani::unwind(5)]
+	fn a_gate_list_runs_no_gate_after_its_first_refusal() {
+		let verdicts: [TransitStatus; 4] = kani::any();
+		let ran = Cell::new(0);
+		let run = verdicts.iter().map(|verdict| {
+			ran.set(ran.get() + 1);
+			*verdict
+		});
+
+		let answer = TransitStatus::first_refusal(run);
+		match verdicts.iter().position(|verdict| *verdict != TransitStatus::Ok) {
+			None => {
+				assert!(answer == Ok(()));
+				assert!(ran.get() == verdicts.len());
+			}
+			Some(at) => {
+				assert!(answer == Err(verdicts[at]));
+				assert!(ran.get() == at + 1);
+			}
+		}
 	}
 }

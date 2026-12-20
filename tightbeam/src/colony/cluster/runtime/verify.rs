@@ -335,15 +335,10 @@ impl ClusterConfig {
 	/// Run the configured [`GatePolicy`] instances and leave the audit event
 	/// to the caller.
 	pub(crate) fn policies_allow(&self, frame: Option<&Frame>, session: &SessionContext) -> Result<(), TransitStatus> {
-		let config = self;
-		for policy in config.policies.iter() {
-			let status = GatePolicy::evaluate(policy.as_ref(), frame, session).normalized_verdict();
-			if status != TransitStatus::Ok {
-				return Err(status);
-			}
-		}
-
-		Ok(())
+		let policies = self.policies.iter();
+		let verdicts =
+			policies.map(|policy| GatePolicy::evaluate(policy.as_ref(), frame, session).normalized_verdict());
+		TransitStatus::first_refusal(verdicts)
 	}
 
 	/// Run the configured gate policies before the gateway decodes the request

@@ -151,8 +151,7 @@ impl<I: Send> WorkerPolicies<I> {
 
 	/// Run every configured receptor gate over `message`.
 	///
-	/// The first refusal short-circuits, so a gate reached by the sweep
-	/// answers on a message the gates before it already admitted.
+	/// The sweep answers through [`TransitStatus::first_refusal`].
 	///
 	/// # Errors
 	///
@@ -161,14 +160,8 @@ impl<I: Send> WorkerPolicies<I> {
 	where
 		I: Message,
 	{
-		for gate in self.receptor_gates.iter() {
-			let status = gate.evaluate(message);
-			if status != TransitStatus::Ok {
-				return Err(status);
-			}
-		}
-
-		Ok(())
+		let verdicts = self.receptor_gates.iter().map(|gate| gate.evaluate(message));
+		TransitStatus::first_refusal(verdicts)
 	}
 }
 

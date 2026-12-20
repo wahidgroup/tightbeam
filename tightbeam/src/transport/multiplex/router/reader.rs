@@ -784,32 +784,34 @@ impl InboundRouter {
 	///
 	/// # Clamp
 	///
-	/// Grants clamp to `consumed + window`, the body channel's absorption
-	/// ceiling, so no [`CreditGrantor`] implementation can grant a conforming
-	/// peer past the channel's capacity.
+	/// Grants clamp through [`GrantWindow::raise`].
 	///
 	/// The drain-note channel is bounded on its own: each body owns one slot
 	/// and coalesces newer reports into one pending note, so the clamp bounds
 	/// the chunks and the channel bounds the notes.
+	///
+	/// [`GrantWindow::raise`]: super::body::GrantWindow::raise
 	fn grant_streaming(&mut self, note: DrainNote) -> TransportResult<()> {
-		let limits = if self.link.shared().role().initiates(note.stream_id) {
+		let grant = if self.link.shared().role().initiates(note.stream_id) {
 			self.link.shared().duplex_limits(note.stream_id)
 		} else {
 			self.peer_bodies.get(&note.stream_id).map(ForwardedStream::limits)
 		};
-		let Some((limit, window)) = limits else {
+		let Some(grant) = grant else {
 			return Ok(());
 		};
 
-		let granted = self.grantor.replenish(StreamId::new(note.stream_id), note.consumed, limit);
-		let Some(new_limit) = granted else {
+		let granted = self
+			.grantor
+			.replenish(StreamId::new(note.stream_id), note.consumed, grant.limit);
+		let Some(granted) = granted else {
 			return Ok(());
 		};
 
-		let new_limit = new_limit.min(note.consumed.saturating_add(window));
-		if new_limit <= limit {
+		let raised = grant.raise(note.consumed, granted);
+		let Some(new_limit) = raised else {
 			return Ok(());
-		}
+		};
 
 		if self.link.shared().role().initiates(note.stream_id) {
 			self.link.shared().set_duplex_limit(note.stream_id, new_limit);
@@ -1805,7 +1807,7 @@ mod tests {
 		fixture.driver.router.peer_bodies.insert(5, forwarder);
 		fixture.driver.router.grant_streaming(DrainNote { stream_id: 5, consumed: 1 })?;
 
-		let limit = fixture.driver.router.peer_bodies.get(&5).map(|stream| stream.limits().0);
+		let limit = fixture.driver.router.peer_bodies.get(&5).map(|stream| stream.limits().limit);
 		let buffered = fixture.buffered();
 		assert_eq!(limit, Some(3));
 		assert_eq!(buffered.len(), 1);

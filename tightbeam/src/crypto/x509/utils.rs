@@ -27,6 +27,7 @@ use crate::crypto::x509::ext::pkix::{
 };
 use crate::crypto::x509::Certificate;
 use crate::der::asn1::{GeneralizedTime, ObjectIdentifier, OctetString, OctetStringRef};
+use crate::der::flagset::FlagSet;
 use crate::der::oid::db::rfc5280::ANY_EXTENDED_KEY_USAGE;
 use crate::der::oid::AssociatedOid;
 use crate::der::{Decode, Encode, Reader};
@@ -413,14 +414,9 @@ impl<P: Profile> CertificateExt for CertificateInner<P> {
 			.map_err(|_| CertificateValidationError::InvalidTimestamp)?
 			.to_unix_duration();
 
-		if now_duration < not_before {
-			return Err(CertificateValidationError::NotYetValid);
-		}
-		if now_duration > not_after {
-			return Err(CertificateValidationError::Expired);
-		}
-
-		Ok(())
+		let period = ValidityPeriod { not_before: not_before.as_secs(), not_after: not_after.as_secs() };
+		let now = now_duration.as_secs();
+		Ok(period.admit(now)?)
 	}
 
 	/// Runs the check at the reading of [`UnixMillis::now`], so certificate
@@ -521,14 +517,8 @@ impl<P: Profile> CertificateExt for CertificateInner<P> {
 		let Some(KeyUsage(asserted)) = self.extension::<KeyUsage>()? else {
 			return Err(CertificateValidationError::MissingKeyUsage(usage));
 		};
-		if !asserted.contains(usage) {
-			return Err(CertificateValidationError::MissingKeyUsage(usage));
-		}
-		if usage == KeyUsages::KeyAgreement && asserted.contains(KeyUsages::DecipherOnly) {
-			return Err(CertificateValidationError::ExcludedKeyUsage(KeyUsages::DecipherOnly));
-		}
 
-		Ok(())
+		Ok(AssertedUsages(asserted).admit(usage)?)
 	}
 
 	/// Find the first extension that an earlier one repeats, in O(n log n)
@@ -610,6 +600,96 @@ impl<P: Profile> CertificateExt for CertificateInner<P> {
 		}
 
 		Ok(())
+	}
+}
+
+/// The validity period of a certificate, in whole seconds since the Unix
+/// epoch. Both bounds are inclusive (RFC 5280 §4.1.2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidityPeriod {
+	/// The first second of the period, `notBefore`.
+	not_before: u64,
+	/// The last second of the period, `notAfter`.
+	not_after: u64,
+}
+
+impl ValidityPeriod {
+	/// Refuse `now`, in seconds since the Unix epoch, when it lies outside
+	/// this period.
+	///
+	/// # Errors
+	///
+	/// - [`ValidityRefusal::NotYetValid`] -- `now` is before `notBefore`.
+	/// - [`ValidityRefusal::Expired`] -- `now` is after `notAfter`.
+	fn admit(self, now: u64) -> Result<(), ValidityRefusal> {
+		if now < self.not_before {
+			return Err(ValidityRefusal::NotYetValid);
+		}
+		if now > self.not_after {
+			return Err(ValidityRefusal::Expired);
+		}
+
+		Ok(())
+	}
+}
+
+/// Why a validity period refuses an instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValidityRefusal {
+	/// The instant is before `notBefore`.
+	NotYetValid,
+	/// The instant is after `notAfter`.
+	Expired,
+}
+
+impl From<ValidityRefusal> for CertificateValidationError {
+	fn from(refusal: ValidityRefusal) -> Self {
+		match refusal {
+			ValidityRefusal::NotYetValid => Self::NotYetValid,
+			ValidityRefusal::Expired => Self::Expired,
+		}
+	}
+}
+
+/// The bits of the `keyUsage` extension that a certificate asserts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AssertedUsages(FlagSet<KeyUsages>);
+
+impl AssertedUsages {
+	/// Refuse `usage` unless these bits admit it (RFC 5280 §4.2.1.3).
+	///
+	/// # Errors
+	///
+	/// - [`UsageRefusal::Missing`] -- the bits leave out `usage`.
+	/// - [`UsageRefusal::Excluded`] -- `usage` is `keyAgreement`, and `decipherOnly` is asserted.
+	fn admit(self, usage: KeyUsages) -> Result<(), UsageRefusal> {
+		let Self(asserted) = self;
+		if !asserted.contains(usage) {
+			return Err(UsageRefusal::Missing(usage));
+		}
+		if usage == KeyUsages::KeyAgreement && asserted.contains(KeyUsages::DecipherOnly) {
+			return Err(UsageRefusal::Excluded(KeyUsages::DecipherOnly));
+		}
+
+		Ok(())
+	}
+}
+
+/// Why the bits of a `keyUsage` extension refuse a use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsageRefusal {
+	/// The bits leave out the use.
+	Missing(KeyUsages),
+	/// A bit that the certificate asserts excludes the use.
+	Excluded(KeyUsages),
+}
+
+impl From<UsageRefusal> for CertificateValidationError {
+	fn from(refusal: UsageRefusal) -> Self {
+		match refusal {
+			UsageRefusal::Missing(usage) => Self::MissingKeyUsage(usage),
+			UsageRefusal::Excluded(usage) => Self::ExcludedKeyUsage(usage),
+		}
 	}
 }
 
@@ -1009,6 +1089,12 @@ mod tests {
 				/// `anyExtendedKeyUsage` admits every role (RFC 5280
 				/// §4.2.1.12).
 				admits_any_extended_key_usage => (with_purposes([ANY_EXTENDED_KEY_USAGE]), Result::is_ok),
+				/// `anyExtendedKeyUsage` admits every role from any place in
+				/// the list.
+				admits_any_extended_key_usage_among_others => (
+					with_purposes([ID_KP_TIME_STAMPING, ANY_EXTENDED_KEY_USAGE]),
+					Result::is_ok,
+				),
 				/// A certificate with no `extendedKeyUsage` serves every role.
 				admits_a_certificate_with_no_extended_key_usage => (TestCertificate::insecure_fixed(), Result::is_ok),
 			}
@@ -1031,6 +1117,61 @@ mod tests {
 				/// The fixed test chain gives its leaf no `basicConstraints`.
 				a_leaf_are_absent => (chain().leaf, None),
 			}
+		}
+	}
+}
+
+/// Code proofs of the checks a certificate passes for one use, which
+/// `cargo kani` runs over every instant and every set of `keyUsage` bits.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// Every use of `keyUsage`, at the place of its bit number (RFC 5280
+	/// §4.2.1.3).
+	const USAGES: [KeyUsages; 9] = [
+		KeyUsages::DigitalSignature,
+		KeyUsages::NonRepudiation,
+		KeyUsages::KeyEncipherment,
+		KeyUsages::DataEncipherment,
+		KeyUsages::KeyAgreement,
+		KeyUsages::KeyCertSign,
+		KeyUsages::CRLSign,
+		KeyUsages::EncipherOnly,
+		KeyUsages::DecipherOnly,
+	];
+
+	/// A period admits each second from its first through its last. It
+	/// refuses an earlier second as not yet valid and a later one as
+	/// expired.
+	#[kani::proof]
+	fn a_period_admits_each_second_from_its_first_through_its_last() {
+		let period = ValidityPeriod { not_before: kani::any(), not_after: kani::any() };
+		let now: u64 = kani::any();
+		match period.admit(now) {
+			Ok(()) => assert!(period.not_before <= now && now <= period.not_after),
+			Err(ValidityRefusal::NotYetValid) => assert!(now < period.not_before),
+			Err(ValidityRefusal::Expired) => assert!(period.not_before <= now && period.not_after < now),
+		}
+	}
+
+	/// A use is admitted exactly when the certificate asserts its bit and,
+	/// for `keyAgreement` (bit 4), leaves out `decipherOnly` (bit 8). A
+	/// refusal names the use whose bit is missing, or `decipherOnly`.
+	#[kani::proof]
+	#[kani::unwind(18)]
+	fn a_use_is_admitted_when_its_bit_is_asserted_and_nothing_excludes_it() {
+		let bits: u16 = kani::any();
+		let bit = kani::any_where(|bit: &usize| *bit < USAGES.len());
+		let usage = USAGES[bit];
+		let named = bits & (1 << bit) != 0;
+		let excluded = bit == 4 && bits & (1 << 8) != 0;
+
+		let asserted = FlagSet::<KeyUsages>::new_truncated(bits);
+		match AssertedUsages(asserted).admit(usage) {
+			Ok(()) => assert!(named && !excluded),
+			Err(UsageRefusal::Missing(missing)) => assert!(!named && missing == usage),
+			Err(UsageRefusal::Excluded(bit)) => assert!(named && excluded && bit == KeyUsages::DecipherOnly),
 		}
 	}
 }

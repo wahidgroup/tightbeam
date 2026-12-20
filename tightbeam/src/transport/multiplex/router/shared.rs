@@ -17,7 +17,7 @@ use futures::channel::{mpsc, oneshot};
 #[cfg(all(test, tightbeam_loom))]
 use loom::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
-use super::body::{BodyEvent, DrainNote, ForwardedStream, StreamBody};
+use super::body::{BodyEvent, DrainNote, ForwardedStream, GrantWindow, StreamBody};
 use super::flow::{cap_as_usize, ChunkSize};
 use super::outbound::Outbound;
 use super::pending::{PendingReplies, ReservationKey};
@@ -286,6 +286,51 @@ pub enum PeerStream {
 	/// This endpoint already sent its GoAway, and the stream is newer than its
 	/// `last_stream_id`, so the endpoint refuses it before any work on it.
 	RejectDraining,
+}
+
+/// The rule for a stream that the peer opens (RFC 9113 §5.1.1), over what
+/// the connection has seen of the peer's streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeerOpenRule {
+	/// The role of the peer.
+	peer: MuxRole,
+	/// The highest stream ID the peer opened, or 0 before the first.
+	last: u32,
+	/// The `last_stream_id` of the GoAway this endpoint sent, if any.
+	goaway_sent: Option<u32>,
+}
+
+impl PeerOpenRule {
+	/// The disposition of `stream_id`, a stream the peer opens.
+	///
+	/// # Errors
+	///
+	/// - [`InvalidPeerStream`] -- the peer does not initiate `stream_id`, or
+	///   `stream_id` is not above every stream the peer opened.
+	fn admit(self, stream_id: u32) -> Result<PeerStream, InvalidPeerStream> {
+		if !self.peer.initiates(stream_id) || stream_id <= self.last {
+			return Err(InvalidPeerStream);
+		}
+
+		let draining = self.goaway_sent.is_some_and(|last_stream_id| stream_id > last_stream_id);
+		let disposition = if draining {
+			PeerStream::RejectDraining
+		} else {
+			PeerStream::Accept
+		};
+
+		Ok(disposition)
+	}
+}
+
+/// The refusal of a stream ID that breaks the rule of [`PeerOpenRule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InvalidPeerStream;
+
+impl From<InvalidPeerStream> for TransportError {
+	fn from(InvalidPeerStream: InvalidPeerStream) -> Self {
+		Self::InvalidMessage
+	}
 }
 
 /// The sender-side flow-control ledger for one stream direction, after QUIC
@@ -776,9 +821,9 @@ impl MuxShared {
 		Some(accepted)
 	}
 
-	/// The granted limit and the window of a duplex reply body, while its
-	/// forwarder is registered.
-	pub fn duplex_limits(&self, stream_id: u32) -> Option<(u64, u64)> {
+	/// The grant arithmetic of a duplex reply body, while its forwarder is
+	/// registered.
+	pub(crate) fn duplex_limits(&self, stream_id: u32) -> Option<GrantWindow> {
 		let map = self.duplex_lock();
 		let stream = map.get(&stream_id)?;
 		Some(stream.limits())
@@ -1856,19 +1901,17 @@ impl MuxShared {
 	/// [rfc9113-5.1.1]: https://datatracker.ietf.org/doc/html/rfc9113#section-5.1.1
 	pub fn register_peer_stream(&self, stream_id: u32) -> TransportResult<PeerStream> {
 		let mut state = self.lock();
-		if !self.role.peer().initiates(stream_id) || stream_id <= state.last_peer_stream_id {
-			return Err(TransportError::InvalidMessage);
-		}
+		let rule = PeerOpenRule {
+			peer: self.role.peer(),
+			last: state.last_peer_stream_id,
+			goaway_sent: state.goaway_sent,
+		};
+
+		let disposition = rule.admit(stream_id)?;
 
 		state.last_peer_stream_id = stream_id;
 
-		if let Some(last) = state.goaway_sent {
-			if stream_id > last {
-				return Ok(PeerStream::RejectDraining);
-			}
-		}
-
-		Ok(PeerStream::Accept)
+		Ok(disposition)
 	}
 
 	/// The highest peer-initiated stream ID seen, or 0 before the first.
@@ -3423,5 +3466,49 @@ mod loom_models {
 			assert!(matches!(raced, None | Some(STREAM_ID)));
 			assert_eq!(slot.get(), Some(STREAM_ID));
 		});
+	}
+}
+
+/// Code proofs of the rule for a stream the peer opens, which `cargo kani`
+/// runs over both roles, every GoAway mark, and every run of two opens.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// Each admitted stream ID has the parity of the peer, is nonzero, and is
+	/// above every earlier admitted ID, so no ID is admitted twice. An
+	/// admitted ID above the GoAway mark draws `RejectDraining`, and every
+	/// other admitted ID draws `Accept`.
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn a_peer_opens_each_stream_id_once_and_in_order() {
+		let peer = if kani::any() {
+			MuxRole::Client
+		} else {
+			MuxRole::Server
+		};
+
+		let goaway_sent: Option<u32> = kani::any();
+		let mut last = 0;
+		for _ in 0..2 {
+			let stream_id: u32 = kani::any();
+			let parity = match peer {
+				MuxRole::Client => stream_id % 2 == 1,
+				MuxRole::Server => stream_id % 2 == 0 && stream_id != 0,
+			};
+
+			let rule = PeerOpenRule { peer, last, goaway_sent };
+			match rule.admit(stream_id) {
+				Ok(disposition) => {
+					assert!(parity && stream_id > last);
+
+					let draining = goaway_sent.is_some_and(|mark| stream_id > mark);
+					assert!(matches!(disposition, PeerStream::RejectDraining) == draining);
+
+					last = stream_id;
+				}
+				Err(InvalidPeerStream) => assert!(!parity || stream_id <= last),
+			}
+		}
 	}
 }

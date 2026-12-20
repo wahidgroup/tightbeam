@@ -38,7 +38,7 @@ use crate::cms::signed_data::{
 	CertificateSet, EncapsulatedContentInfo, SignedAttributes, SignedData, SignerIdentifier, SignerInfo, SignerInfos,
 	UnsignedAttributes,
 };
-use crate::crypto::hash::Digest;
+use crate::crypto::hash::{Digest, DigestWriter};
 use crate::crypto::policy::{CanonicalForm, ProviderPolicy, VerificationPolicy, VerifiedSignature};
 use crate::crypto::profiles::SigningProvider;
 use crate::crypto::sign::{
@@ -48,11 +48,12 @@ use crate::crypto::x509::utils::CertificateExt;
 use crate::crypto::x509::{ErasedSigning, PeerCertificate, Signing};
 use crate::der::asn1::{ObjectIdentifier, OctetString, SetOfVec};
 use crate::der::oid::AssociatedOid;
+use crate::der::referenced::OwnedToRef;
 use crate::der::{Any, Encode, Sequence, Tag, Tagged};
 use crate::error::ReceivedExpectedError;
 use crate::frame::Signed;
 use crate::oids::{ATTR_CMS_ALGORITHM_PROTECTION, ATTR_CONTENT_TYPE, ATTR_MESSAGE_DIGEST, DATA};
-use crate::spki::{AlgorithmIdentifierOwned, DecodePublicKey, SubjectPublicKeyInfoRef};
+use crate::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoRef};
 use crate::x509::attr::Attribute;
 use crate::x509::Certificate;
 
@@ -371,7 +372,7 @@ impl Scheme {
 	pub(crate) fn of<P>() -> Self
 	where
 		P: SigningProvider + 'static,
-		P::VerifyingKey: DecodePublicKey,
+		P::VerifyingKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = crate::spki::Error>,
 	{
 		Self {
 			draft: CmsSigner::draft::<P::Signature>,
@@ -495,7 +496,11 @@ impl CmsSigner {
 		let signature_algorithm = AlgorithmIdentifierOwned { oid: S::ALGORITHM_OID, parameters: None };
 		let message_digest = S::Digest::digest(content.content);
 		let signed_attrs = content.signed_attributes(&message_digest, &digest_algorithm, &signature_algorithm)?;
-		let prehash = S::Digest::digest(signed_attrs.to_der()?).to_vec();
+		let mut writer = DigestWriter(S::Digest::new());
+
+		signed_attrs.encode(&mut writer)?;
+
+		let prehash = writer.0.finalize().to_vec();
 		let canonicalize: Canonicalize = canonical_bytes::<S>;
 
 		Ok(SignerInfoDraft { sid, digest_algorithm, signature_algorithm, signed_attrs, prehash, canonicalize })
@@ -552,8 +557,11 @@ impl CmsSigner {
 
 		let message_digest = S::Digest::digest(content.content);
 		let signed_attrs = Self::required_attributes(signer_info, content, &message_digest)?;
-		let prehash = S::Digest::digest(signed_attrs.to_der()?);
+		let mut writer = DigestWriter(S::Digest::new());
 
+		signed_attrs.encode(&mut writer)?;
+
+		let prehash = writer.0.finalize();
 		Ok(VerifiedSignature::verify::<S, V>(
 			key,
 			prehash,
@@ -624,7 +632,7 @@ impl CmsSigner {
 	/// - [`SignerError::SignerInfoVersion`] -- the version differs from the one the `sid` demands.
 	/// - [`SignerError::SignedAttributes`] -- the signed attributes differ from the required set.
 	/// - [`SignerError::DuplicateAttribute`] -- `content` repeats an OID of the set.
-	/// - [`SignerError::Encoding`] -- an attribute or the public key fails to encode.
+	/// - [`SignerError::Encoding`] -- an attribute fails to encode.
 	pub fn verify_with_policy(
 		signer_info: &SignerInfo,
 		signer: &PeerCertificate<ErasedSigning>,
@@ -639,10 +647,10 @@ impl CmsSigner {
 		let message_digest = policy.digest(&signature_oid, &digest_oid, content.content)?;
 		let signed_attrs = Self::required_attributes(signer_info, content, &message_digest)?;
 		let message = signed_attrs.to_der()?;
-		let public_key_der = certificate.tbs_certificate.subject_public_key_info.to_der()?;
+		let public_key = certificate.tbs_certificate.subject_public_key_info.owned_to_ref();
 		let signature = signer_info.signature.as_bytes();
 
-		Ok(policy.verify_signature(&signature_oid, &public_key_der, &message, signature)?)
+		Ok(policy.verify_signature(&signature_oid, public_key, &message, signature)?)
 	}
 
 	/// Assemble the `SignedData` that carries `content` and its one signer.

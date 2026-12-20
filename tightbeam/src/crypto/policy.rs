@@ -20,10 +20,12 @@ use ecdsa::signature::{Error, SignatureEncoding};
 use crate::crypto::profiles::SigningProvider;
 #[cfg(feature = "x509")]
 use crate::crypto::x509::error::CertificateValidationError;
+#[cfg(feature = "signature")]
+use crate::crypto::x509::EllipticCurvePoint;
 #[cfg(feature = "x509")]
 use crate::der::oid::ObjectIdentifier;
-#[cfg(feature = "signature")]
-use crate::spki::DecodePublicKey;
+#[cfg(feature = "x509")]
+use crate::spki::SubjectPublicKeyInfoRef;
 
 /// A signature encoding that has one canonical form for each signature.
 ///
@@ -101,7 +103,9 @@ pub trait VerificationPolicy: Send + Sync + Debug {
 	/// signature bytes.
 	///
 	/// The implementation handles all algorithm-specific logic internally:
-	/// - Parsing public key bytes into the appropriate key type
+	/// - Reading `public_key` as the appropriate key type, which MUST refuse a
+	///   second SubjectPublicKeyInfo of a key, other than the second SEC 1
+	///   form of a point, so each trust store signer has one [`CanonicalKey`]
 	/// - Parsing signature bytes into the appropriate signature type
 	/// - Performing the cryptographic verification
 	///
@@ -110,7 +114,7 @@ pub trait VerificationPolicy: Send + Sync + Debug {
 	///
 	/// # Arguments
 	/// * `algorithm_oid` - The signature algorithm OID from the certificate
-	/// * `public_key_der` - DER-encoded public key of the signer
+	/// * `public_key` - The SubjectPublicKeyInfo of the signer, borrowed from its certificate
 	/// * `message` - The message that was signed (e.g., TBS certificate DER)
 	/// * `signature` - Encoded signature bytes
 	///
@@ -118,10 +122,12 @@ pub trait VerificationPolicy: Send + Sync + Debug {
 	///
 	/// - [`CertificateValidationError`] -- the algorithm is unsupported, or
 	///   the key, the signature, or the verification fails.
+	///
+	/// [`CanonicalKey`]: crate::crypto::x509::CanonicalKey
 	fn verify_signature(
 		&self,
 		algorithm_oid: &ObjectIdentifier,
-		public_key_der: &[u8],
+		public_key: SubjectPublicKeyInfoRef<'_>,
 		message: &[u8],
 		signature: &[u8],
 	) -> Result<VerifiedSignature, CertificateValidationError>;
@@ -201,12 +207,16 @@ impl<P> Debug for ProviderPolicy<P> {
 impl<P> VerificationPolicy for ProviderPolicy<P>
 where
 	P: SigningProvider,
-	P::VerifyingKey: DecodePublicKey,
+	P::VerifyingKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = crate::spki::Error>,
 {
+	/// The policy refuses a point in a form that RFC 5480 §2.2 refuses before
+	/// `P` reads the key, as the parse of [`Signing`] does.
+	///
+	/// [`Signing`]: crate::crypto::x509::Signing
 	fn verify_signature(
 		&self,
 		algorithm_oid: &ObjectIdentifier,
-		bytes: &[u8],
+		public_key: SubjectPublicKeyInfoRef<'_>,
 		content: &[u8],
 		signature: &[u8],
 	) -> Result<VerifiedSignature, CertificateValidationError> {
@@ -223,9 +233,10 @@ where
 
 		// RFC 5280 §6.1.3(a)(1): cryptographic signature verification primitive
 		// under the canonical convention (the prehash of the named digest).
-		let verifier = P::VerifyingKey::from_public_key_der(bytes)?;
-		let prehash = SignatureDigest::<P>::digest(content);
+		public_key.require_point_form()?;
 
+		let verifier = P::VerifyingKey::try_from(public_key)?;
+		let prehash = SignatureDigest::<P>::digest(content);
 		Ok(VerifiedSignature::verify::<P::Signature, _>(&verifier, prehash, signature)?)
 	}
 
@@ -264,22 +275,51 @@ where
 mod tests {
 	use super::{CanonicalForm, Secp256k1Policy, VerificationPolicy, VerifiedSignature};
 	use crate::crypto::hash::{Digest, Sha3_256};
+	use crate::crypto::k256::ecdsa::SigningKey;
 	use crate::crypto::sign::ecdsa::{Secp256k1, Secp256k1Signature, Signature};
 	use crate::crypto::sign::{CanonicalSigner, PrehashSigner};
 	use crate::crypto::x509::error::CertificateValidationError;
-	use crate::der::asn1::ObjectIdentifier;
+	use crate::der::asn1::{Any, Null, ObjectIdentifier};
+	use crate::der::referenced::OwnedToRef;
 	use crate::oids::{HASH_SHA3_256, HASH_SHA3_512, SIGNER_ECDSA_WITH_SHA256, SIGNER_ECDSA_WITH_SHA3_256};
-	use crate::spki::EncodePublicKey;
-	use crate::testing::{TestKey, TestResult};
+	use crate::spki::{EncodePublicKey, SubjectPublicKeyInfoRef};
+	use crate::testing::{TestCertificate, TestKey, TestResult};
+	use crate::x509::Certificate;
 
 	/// The low-s signature the fixed test key makes over
 	/// [`TestKey::HIGH_S_CONTENT`].
 	fn low() -> Signature<Secp256k1> {
-		let signing_key = TestKey::insecure_fixed_signing();
-		let low: Secp256k1Signature = signing_key
-			.sign_canonical::<Sha3_256>(TestKey::HIGH_S_CONTENT)
-			.expect("the test key signs");
+		low_by(&TestKey::insecure_fixed_signing())
+	}
+
+	/// The low-s signature `signer` makes over [`TestKey::HIGH_S_CONTENT`].
+	fn low_by(signer: &SigningKey) -> Signature<Secp256k1> {
+		let low = signer.sign_canonical::<Sha3_256>(TestKey::HIGH_S_CONTENT);
+		let low: Secp256k1Signature = low.expect("the test key signs");
 		Signature::<Secp256k1>::try_from(low).expect("a DER signature holds two scalars")
+	}
+
+	/// The signing key of the negation of the fixed point, which the compact
+	/// form of the fixed key decompacts to.
+	fn negation() -> SigningKey {
+		TestKey::negation_of(&TestKey::insecure_fixed_signing())
+	}
+
+	/// The self-signed certificate of the fixed key, with `NULL` parameters.
+	fn with_null_parameters() -> Certificate {
+		let mut certificate = TestCertificate::self_signed(&TestKey::insecure_fixed_signing());
+		let algorithm = &mut certificate.tbs_certificate.subject_public_key_info.algorithm;
+		algorithm.parameters = Some(Any::from(Null));
+		certificate
+	}
+
+	/// Verify the signature of `signer` over [`TestKey::HIGH_S_CONTENT`] under
+	/// the key of `key`.
+	fn verify(key: &Certificate, signer: &SigningKey) -> Result<VerifiedSignature, CertificateValidationError> {
+		let signature = low_by(signer).to_der();
+		let spki = key.tbs_certificate.subject_public_key_info.owned_to_ref();
+		let content = TestKey::HIGH_S_CONTENT;
+		Secp256k1Policy::default().verify_signature(&SIGNER_ECDSA_WITH_SHA3_256, spki, content, signature.as_bytes())
 	}
 
 	/// Interop: a signature from the `ecdsa` crate's own prehash signer over
@@ -291,12 +331,51 @@ mod tests {
 		let message = b"independent sha3-ecdsa interop";
 		let signature: Signature<Secp256k1> = signing_key.sign_prehash(&Sha3_256::digest(message))?;
 		let public_key_der = signing_key.verifying_key().to_public_key_der()?;
-		let (key, signature) = (public_key_der.as_bytes(), signature.to_der());
+		let key = SubjectPublicKeyInfoRef::try_from(public_key_der.as_bytes())?;
+		let signature = signature.to_der();
 		let policy = Secp256k1Policy::default();
-
 		policy.verify_signature(&SIGNER_ECDSA_WITH_SHA3_256, key, message, signature.as_bytes())?;
 
 		Ok(())
+	}
+
+	// The policy reads a key in either SEC 1 form of its point.
+	crate::tb_cases! {
+		fn the_policy_verifies_a_key((key, signer): (Certificate, SigningKey)) -> TestResult {
+			verify(&key, &signer)?;
+			Ok(())
+		}
+		cases {
+			in_its_uncompressed_form => (
+				TestCertificate::self_signed(&TestKey::insecure_fixed_signing()),
+				TestKey::insecure_fixed_signing(),
+			),
+			/// The negated point verifies in its compressed form, so its
+			/// signature verifies under each form the policy admits.
+			in_its_compressed_form => (
+				TestCertificate::with_compressed_key(TestCertificate::insecure_fixed_negation()),
+				negation(),
+			),
+		}
+	}
+
+	// The policy refuses a second SubjectPublicKeyInfo of a key, other than the
+	// second SEC 1 form of its point, under a signature of that key.
+	crate::tb_cases! {
+		fn the_policy_refuses((key, signer): (Certificate, SigningKey)) {
+			let refused = verify(&key, &signer);
+			assert!(matches!(refused, Err(CertificateValidationError::SpkiError(_))));
+		}
+		cases {
+			/// `NULL` parameters, the `implicitCurve` of RFC 5480 §2.1.1.
+			a_key_with_null_parameters => (with_null_parameters(), TestKey::insecure_fixed_signing()),
+			/// The compact form, which RFC 5480 §2.2 refuses, of the point
+			/// that it decompacts to.
+			a_key_in_the_compact_form => (
+				TestCertificate::with_compact_key(TestCertificate::insecure_fixed_negation()),
+				negation(),
+			),
+		}
 	}
 
 	/// The crate signs with `s` in the low half of the curve order.

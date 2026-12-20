@@ -1198,17 +1198,18 @@ impl TestCertificate {
 	///
 	/// ```
 	/// use tightbeam::crypto::policy::{Secp256k1Policy, VerificationPolicy};
+	/// use tightbeam::der::referenced::OwnedToRef;
 	/// use tightbeam::der::Encode;
 	/// use tightbeam::testing::{TestCertificate, TestKey};
 	///
 	/// let certificate = TestCertificate::self_signed(&TestKey::insecure_fixed_signing());
 	/// let tbs = &certificate.tbs_certificate;
-	/// let key = tbs.subject_public_key_info.to_der()?;
+	/// let key = tbs.subject_public_key_info.owned_to_ref();
 	/// let message = tbs.to_der()?;
 	/// let signature = certificate.signature.raw_bytes();
 	///
 	/// let algorithm = &certificate.signature_algorithm.oid;
-	/// Secp256k1Policy::default().verify_signature(algorithm, &key, &message, signature)?;
+	/// Secp256k1Policy::default().verify_signature(algorithm, key, &message, signature)?;
 	/// # Ok::<(), Box<dyn core::error::Error>>(())
 	/// ```
 	#[cfg(all(feature = "secp256k1", feature = "signature", feature = "x509"))]

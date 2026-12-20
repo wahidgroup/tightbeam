@@ -574,7 +574,9 @@ impl AuthEnvelopedData {
 			decoded.auth_encrypted_content_info;
 
 		let encrypted_content = encrypted_content.ok_or(EnvelopeError::MissingContent)?;
-		let content = Self::span(arrived, encrypted_content.as_bytes())?;
+		let whole = Region::of(arrived);
+		let content = Region::of(encrypted_content.as_bytes()).within(whole);
+		let content = content.ok_or(EnvelopeError::MissingContent)?;
 		let content_enc_alg = content_enc_alg.ref_to_owned();
 		let auth_encrypted_content_info =
 			EncryptedContentInfo { content_type: encrypted_type, content_enc_alg, encrypted_content: None };
@@ -591,23 +593,6 @@ impl AuthEnvelopedData {
 
 		let associated_data = envelope.aad_as_arrived(content_type, decoded.auth_attrs)?;
 		Ok((envelope, associated_data, content))
-	}
-
-	/// The range of `whole` that `part`, a slice the decoder borrowed from
-	/// it, spans.
-	///
-	/// # Errors
-	///
-	/// - [`EnvelopeError::MissingContent`] -- `part` lies outside `whole`.
-	fn span(whole: &[u8], part: &[u8]) -> Result<Range<usize>, EnvelopeError> {
-		let whole_start = whole.as_ptr() as usize;
-		let start = (part.as_ptr() as usize).checked_sub(whole_start);
-		let start = start.ok_or(EnvelopeError::MissingContent)?;
-		let end = start.checked_add(part.len()).ok_or(EnvelopeError::MissingContent)?;
-
-		let slice = whole.get(start..end);
-		let spanned = slice.is_some_and(|slice| core::ptr::eq(slice.as_ptr(), part.as_ptr()));
-		spanned.then_some(start..end).ok_or(EnvelopeError::MissingContent)
 	}
 
 	/// The nonce of `algorithm`, which must name the cipher `A`.
@@ -976,6 +961,31 @@ impl FixedTag for ArrivedAttributes<'_> {
 	const TAG: DerTag = DerTag::Set;
 }
 
+/// A slice as its address and its length, which locate a slice that a
+/// decoder borrowed inside the buffer it borrowed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Region {
+	/// The address of the first octet.
+	start: usize,
+	/// The length in octets.
+	len: usize,
+}
+
+impl Region {
+	/// The region that `slice` spans.
+	fn of(slice: &[u8]) -> Self {
+		Self { start: slice.as_ptr() as usize, len: slice.len() }
+	}
+
+	/// The range of this region inside `whole`, when every octet of it lies
+	/// inside `whole`.
+	fn within(self, whole: Self) -> Option<Range<usize>> {
+		let start = self.start.checked_sub(whole.start)?;
+		let end = start.checked_add(self.len)?;
+		(end <= whole.len).then_some(start..end)
+	}
+}
+
 /// The authenticated attributes of a seal: the content-type attribute that
 /// names `content_type`, and `attributes`.
 ///
@@ -1066,6 +1076,34 @@ mod tests {
 		cases {
 			shorter => (refusal_of::<ShortTagCipher>(), ReceivedExpectedError { received: 8, expected: 12 }),
 			longer => (refusal_of::<LongTagCipher>(), ReceivedExpectedError { received: 32, expected: 16 }),
+		}
+	}
+}
+
+/// Code proofs of the range that an open decrypts in place, which
+/// `cargo kani` runs over every address and length.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// A part has a range in a whole exactly when its octets lie inside the
+	/// whole. The range starts at the offset of the part and spans its length,
+	/// so an open decrypts the octets of the part and no others.
+	#[kani::proof]
+	fn a_part_has_a_range_exactly_when_it_lies_inside_the_whole() {
+		let whole = Region { start: kani::any(), len: kani::any() };
+		let part = Region { start: kani::any(), len: kani::any() };
+		let whole_end = whole.start as u128 + whole.len as u128;
+		let part_end = part.start as u128 + part.len as u128;
+		let inside = whole.start <= part.start && part_end <= whole_end;
+
+		match part.within(whole) {
+			Some(range) => {
+				assert!(inside);
+				assert!(range.start == part.start - whole.start);
+				assert!(range.end - range.start == part.len);
+			}
+			None => assert!(!inside),
 		}
 	}
 }

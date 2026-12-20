@@ -216,6 +216,15 @@ impl Requirement {
 			Self::Priority => T::MUST_BE_PRIORITIZED,
 		}
 	}
+
+	/// The first requirement, in the order of [`Self::ALL`], that `set` names
+	/// and `met` finds unmet. A Frame build and a typed decode each read it, so
+	/// both sides refuse a Frame by one rule.
+	pub(crate) fn first_unmet(set: impl Fn(Self) -> bool, met: impl Fn(Self) -> bool) -> Option<Self> {
+		Self::ALL
+			.into_iter()
+			.find(|requirement| set(*requirement) && !met(*requirement))
+	}
 }
 
 impl core::fmt::Display for Requirement {
@@ -308,8 +317,7 @@ impl FrameShape {
 	pub(crate) fn admit<T: Message>(&self) -> core::result::Result<(), RequirementError> {
 		self.version.admit_for::<T>()?;
 
-		let mut requirements = Requirement::ALL.into_iter();
-		let unmet = requirements.find(|requirement| requirement.is_set_by::<T>() && !self.carries(*requirement));
+		let unmet = Requirement::first_unmet(Requirement::is_set_by::<T>, |requirement| self.carries(requirement));
 		if let Some(requirement) = unmet {
 			return Err(RequirementError::Unprotected(requirement));
 		}
@@ -998,6 +1006,38 @@ mod tests {
 			let frame = TestFrame::sealed("sealed");
 			let refused = frame.decode_message::<TestMessage>();
 			assert!(matches!(refused, Err(TightBeamError::OpaqueBody(BodyTransform::Decrypt))));
+		}
+	}
+}
+
+/// Code proofs of the requirement rule that a Frame build and a typed decode
+/// share, which `cargo kani` runs over every set of requirements and every
+/// set of protections.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The rule answers no requirement when each requirement it is given is
+	/// met. Otherwise it answers a given requirement that is unmet, and each
+	/// requirement ahead of it in the order of `ALL` is met or not given.
+	#[kani::proof]
+	#[kani::unwind(7)]
+	fn the_rule_names_the_first_unmet_requirement() {
+		let set: [bool; Requirement::ALL.len()] = kani::any();
+		let met: [bool; Requirement::ALL.len()] = kani::any();
+		let index = |requirement: Requirement| Requirement::ALL.iter().position(|each| *each == requirement);
+		let unmet = Requirement::first_unmet(
+			|requirement| index(requirement).is_some_and(|at| set[at]),
+			|requirement| index(requirement).is_some_and(|at| met[at]),
+		);
+		let open = |at: usize| set[at] && !met[at];
+
+		match unmet.and_then(index) {
+			None => assert!(!(0..Requirement::ALL.len()).any(open)),
+			Some(at) => {
+				assert!(open(at));
+				assert!(!(0..at).any(open));
+			}
 		}
 	}
 }

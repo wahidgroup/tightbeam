@@ -96,9 +96,15 @@ pub trait RecipientKem {
 
 	/// Parse `spki` as a recipient key of this KEM.
 	///
+	/// The parse MUST refuse a second SubjectPublicKeyInfo of a key it admits,
+	/// other than the second SEC 1 form of a point, so each key it admits has
+	/// one [`CanonicalKey`]. The house KEM refuses it.
+	///
 	/// # Errors
 	///
 	/// - [`CertificateValidationError`] -- `spki` names another algorithm, or holds no key of this KEM.
+	///
+	/// [`CanonicalKey`]: crate::crypto::x509::CanonicalKey
 	fn public_key(spki: SubjectPublicKeyInfoRef<'_>) -> Result<Self::PublicKey, CertificateValidationError>;
 
 	/// `Encap(pkR)` to `recipient`.

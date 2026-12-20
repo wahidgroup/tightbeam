@@ -571,10 +571,53 @@ pub struct SendCipher {
 	/// The `kekid` of every record of this key, built once.
 	key_identifier: Vec<u8>,
 	counter: AtomicU64,
-	rekey_limit: u64,
-	/// The record volume the renewal trigger admits at this cipher's envelope
-	/// ceiling. A configured limit clamps to it.
+	/// The record limit, and the volume bound that clamps it.
+	limit: SendLimit,
+}
+
+/// The record limit of one send key, and the volume bound that clamps it.
+///
+/// Each step keeps the limit at or below the volume bound, and the volume
+/// bound at or below [`DEFAULT_REKEY_RECORD_LIMIT`], the bound below which a
+/// receiver admits a sequence number.
+#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SendLimit {
+	/// The record count at which encryption demands a rekey.
+	records: u64,
+	/// The record volume the renewal trigger admits at the key's envelope
+	/// ceiling.
 	volume_bound: u64,
+}
+
+#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+impl SendLimit {
+	/// The limit of a new key: the record limit at the default envelope
+	/// ceiling.
+	const DEFAULT: Self = Self { records: DEFAULT_REKEY_RECORD_LIMIT, volume_bound: DEFAULT_REKEY_RECORD_LIMIT };
+
+	/// This limit with `records` as its record count, clamped to the volume
+	/// bound.
+	fn with_records(self, records: u64) -> Self {
+		Self { records: records.min(self.volume_bound), ..self }
+	}
+
+	/// This limit with its volume bound lowered to `volume_records`, and its
+	/// record count with it. A higher value leaves both where they are.
+	fn with_volume_records(self, volume_records: u64) -> Self {
+		let volume_bound = self.volume_bound.min(volume_records);
+		Self { records: self.records.min(volume_bound), volume_bound }
+	}
+
+	/// The counter after one more record, when `used` records leave room
+	/// under the limit. The record takes the sequence number `used`.
+	fn reserve(self, used: u64) -> Option<u64> {
+		if used >= self.records {
+			return None;
+		}
+
+		used.checked_add(1)
+	}
 }
 
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
@@ -588,8 +631,7 @@ impl SendCipher {
 			epoch,
 			key_identifier,
 			counter: AtomicU64::new(0),
-			rekey_limit: DEFAULT_REKEY_RECORD_LIMIT,
-			volume_bound: DEFAULT_REKEY_RECORD_LIMIT,
+			limit: SendLimit::DEFAULT,
 		}
 	}
 
@@ -599,7 +641,7 @@ impl SendCipher {
 	/// ceiling, [`DEFAULT_REKEY_RECORD_LIMIT`] by default, because the record
 	/// limit of RFC 9846 §5.5 is a MUST that no configuration may raise.
 	pub fn with_rekey_limit(mut self, limit: u64) -> Self {
-		self.rekey_limit = limit.min(self.volume_bound);
+		self.limit = self.limit.with_records(limit);
 		self
 	}
 
@@ -609,14 +651,14 @@ impl SendCipher {
 	///
 	/// A ceiling at or below the default leaves both where they are.
 	pub fn with_envelope_ceiling(mut self, encrypted_envelope: usize) -> Self {
-		self.volume_bound = self.volume_bound.min(rekey_record_limit(encrypted_envelope));
-		self.rekey_limit = self.rekey_limit.min(self.volume_bound);
+		let volume_records = rekey_record_limit(encrypted_envelope);
+		self.limit = self.limit.with_volume_records(volume_records);
 		self
 	}
 
 	/// Returns the record limit at which this cipher halts.
 	pub fn rekey_limit(&self) -> u64 {
-		self.rekey_limit
+		self.limit.records
 	}
 
 	/// Returns the content-encryption algorithm OID that this cipher seals
@@ -629,7 +671,7 @@ impl SendCipher {
 	/// halts this cipher.
 	pub fn remaining_records(&self) -> u64 {
 		let used = self.counter.load(Ordering::Relaxed);
-		self.rekey_limit.saturating_sub(used)
+		self.limit.records.saturating_sub(used)
 	}
 
 	/// Whether this cipher has no record left to seal, so every seal fails
@@ -653,13 +695,7 @@ impl SendCipher {
 	pub fn encrypt_next(&self, payload: impl Into<Vec<u8>>) -> TbResult<AuthEnvelopedData> {
 		// A failed update leaves the counter at the limit, so every later call
 		// fails and the sequence stays unique.
-		let reserve = |value: u64| {
-			if value >= self.rekey_limit {
-				return None;
-			}
-
-			value.checked_add(1)
-		};
+		let reserve = |used: u64| self.limit.reserve(used);
 		let reserved = self
 			.counter
 			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, reserve)
@@ -686,8 +722,7 @@ impl SendCipher {
 			epoch: 0,
 			key_identifier,
 			counter: AtomicU64::new(counter),
-			rekey_limit: DEFAULT_REKEY_RECORD_LIMIT,
-			volume_bound: DEFAULT_REKEY_RECORD_LIMIT,
+			limit: SendLimit::DEFAULT,
 		}
 	}
 
@@ -1414,9 +1449,7 @@ mod tests {
 	#[test]
 	fn a_record_of_two_recipients_is_refused_before_its_epoch() {
 		let record = with_two_recipients(&record_of(&test_sender(1)));
-
 		let refused = refusal_of(record);
-
 		assert!(matches!(
 			refused,
 			Some(TightBeamError::EnvelopeError(EnvelopeError::RecipientKind))
@@ -1540,7 +1573,6 @@ mod tests {
 		let record = record_of(&test_sender(1));
 
 		let refused = refusal_of(record);
-
 		let expected = ReceivedExpectedError { received: 1, expected: 0 };
 		assert!(matches!(refused, Some(TightBeamError::RecordEpoch(found)) if found == expected));
 	}
@@ -1845,10 +1877,11 @@ mod tests {
 	}
 }
 
-/// Code proofs of the receive key's position, which `cargo kani` runs over
-/// every position, sequence number, and record size. They cover
-/// `Progress::admit`. `open` checks the epoch first, and it commits the
-/// position only after the tag passes.
+/// Code proofs of the record limits of one key, which `cargo kani` runs over
+/// every position, limit, sequence number, and record size. They cover
+/// `Progress::admit` and `SendLimit`. `open` checks the epoch first, and it
+/// commits the position only after the tag passes. `encrypt_next` reserves
+/// each sequence number in one atomic update of the counter.
 #[cfg(all(kani, feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 mod proofs {
 	use super::*;
@@ -1884,6 +1917,38 @@ mod proofs {
 				assert!(next.counter == sequence + 1);
 				assert!(next.opened_bytes == progress.opened_bytes + record_bytes);
 			}
+		}
+	}
+
+	/// Over any two steps, a send limit keeps its volume bound at the lowest
+	/// volume it took, and its record count at the count it took, clamped to
+	/// that bound. A reserve admits a counter below the limit alone and moves
+	/// it one on, so each record takes its own sequence number below the
+	/// receive bound.
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn a_send_key_reserves_each_sequence_once_below_the_receive_bound() {
+		let mut limit = SendLimit::DEFAULT;
+		let mut configured = DEFAULT_REKEY_RECORD_LIMIT;
+		let mut lowest_volume = DEFAULT_REKEY_RECORD_LIMIT;
+		for _ in 0..2 {
+			let value: u64 = kani::any();
+			if kani::any() {
+				limit = limit.with_records(value);
+				configured = value;
+			} else {
+				limit = limit.with_volume_records(value);
+				lowest_volume = lowest_volume.min(value);
+			}
+		}
+
+		assert!(limit.volume_bound == lowest_volume);
+		assert!(limit.records == configured.min(limit.volume_bound));
+
+		let used: u64 = kani::any();
+		match limit.reserve(used) {
+			Some(next) => assert!(used < limit.records && next == used + 1),
+			None => assert!(used >= limit.records),
 		}
 	}
 }
