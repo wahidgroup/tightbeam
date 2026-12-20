@@ -972,10 +972,35 @@ mod tests {
 }
 
 /// Code proofs of the arithmetic of an instant, which `cargo kani` runs over
-/// every pair of instants and every span.
+/// every pair of instants and every span. The module also holds
+/// [`HeldClock`](crate::clock::proofs::HeldClock), which the proofs of other
+/// modules share.
 #[cfg(kani)]
-mod proofs {
+pub(crate) mod proofs {
 	use super::*;
+
+	/// A clock for a rule that reads unix time alone. It holds one unix
+	/// reading, each of its sleeps ends at once, and a monotonic read panics.
+	#[derive(Debug)]
+	pub(crate) struct HeldClock(pub(crate) UnixMillis);
+
+	impl Clock for HeldClock {
+		fn unix(&self) -> UnixMillis {
+			self.0
+		}
+
+		fn monotonic(&self) -> MonotonicInstant {
+			unreachable!("a rule on a held clock reads unix time alone")
+		}
+
+		fn sleep(&self, _span: Duration) -> MaybeSendFuture<'_, ()> {
+			Box::pin(core::future::ready(()))
+		}
+
+		fn timing(&self) -> Timing {
+			Timing::Parks
+		}
+	}
 
 	/// The span from an earlier instant is zero exactly when the clock reads no
 	/// later than that instant, so a clock that stepped back yields no wrapped

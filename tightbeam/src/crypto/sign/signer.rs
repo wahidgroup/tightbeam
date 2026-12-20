@@ -203,49 +203,60 @@ fn signer_version(sid: &SignerIdentifier) -> CmsVersion {
 	}
 }
 
-/// The `SignedData` version that a certificate of this choice demands
-/// (RFC 5652 §5.1).
+/// The four parts of a `SignedData` that decide its version (RFC 5652 §5.1).
 ///
 /// `CertificateChoices` decodes an X.509 certificate or an `other` format.
 /// An attribute certificate, the version 4 case and one version 3 case of the
-/// rule, decodes as neither, so a `SignedData` that holds one fails to decode.
-fn certificate_version(choice: &CertificateChoices) -> CmsVersion {
-	match choice {
-		CertificateChoices::Certificate(_) => CmsVersion::V1,
-		CertificateChoices::Other(_) => CmsVersion::V5,
+/// rule, decodes as neither, so a `SignedData` that holds one fails to decode,
+/// and the four parts cover each `SignedData` that decodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VersionParts {
+	/// A certificate of type `other` is present.
+	pub(super) other_certificate: bool,
+	/// A revocation entry of type `other` is present.
+	pub(super) other_revocation: bool,
+	/// A `SignerInfo` is version 3.
+	pub(super) version_3_signer: bool,
+	/// The `eContentType` is other than `id-data`.
+	pub(super) other_content: bool,
+}
+
+impl VersionParts {
+	/// The `SignedData` version that RFC 5652 §5.1 gives these parts.
+	///
+	/// - 5 for a certificate or a revocation entry of type `other`.
+	/// - 3 for a version 3 signer or a content other than `id-data`.
+	/// - 1 otherwise.
+	pub(super) fn version(self) -> CmsVersion {
+		if self.other_certificate || self.other_revocation {
+			return CmsVersion::V5;
+		}
+		if self.version_3_signer || self.other_content {
+			return CmsVersion::V3;
+		}
+
+		CmsVersion::V1
 	}
 }
 
-/// The `SignedData` version that a revocation entry of this choice demands
-/// (RFC 5652 §5.1).
-fn crl_version(choice: &RevocationInfoChoice) -> CmsVersion {
-	match choice {
-		RevocationInfoChoice::Crl(_) => CmsVersion::V1,
-		RevocationInfoChoice::Other(_) => CmsVersion::V5,
-	}
-}
-
-/// The `SignedData` version that RFC 5652 §5.1 gives these parts.
-///
-/// - 5 for a certificate or a revocation entry of type `other`.
-/// - 3 for a version 3 signer or a content other than `id-data`.
-/// - 1 otherwise.
+/// The `SignedData` version that RFC 5652 §5.1 gives these fields, as
+/// [`VersionParts::version`] decides it.
 fn signed_data_version(
 	certificates: Option<&CertificateSet>,
 	crls: Option<&RevocationInfoChoices>,
 	signer_infos: &SignerInfos,
 	content_type: ObjectIdentifier,
 ) -> CmsVersion {
-	let certificate_floor = certificates.iter().flat_map(|set| set.0.iter()).map(certificate_version);
-	let crl_floor = crls.iter().flat_map(|set| set.0.iter()).map(crl_version);
-	let version_3_signer = signer_infos.0.iter().any(|signer| signer.version == CmsVersion::V3);
-	let content_floor = if version_3_signer || content_type != DATA {
-		CmsVersion::V3
-	} else {
-		CmsVersion::V1
-	};
+	let mut certificate_choices = certificates.iter().flat_map(|set| set.0.iter());
+	let mut revocation_choices = crls.iter().flat_map(|set| set.0.iter());
 
-	certificate_floor.chain(crl_floor).fold(content_floor, Ord::max)
+	let other_certificate = certificate_choices.any(|choice| matches!(choice, CertificateChoices::Other(_)));
+	let other_revocation = revocation_choices.any(|choice| matches!(choice, RevocationInfoChoice::Other(_)));
+	let version_3_signer = signer_infos.0.iter().any(|signer| signer.version == CmsVersion::V3);
+	let other_content = content_type != DATA;
+
+	let parts = VersionParts { other_certificate, other_revocation, version_3_signer, other_content };
+	parts.version()
 }
 
 /// Refuse `received` unless it names `expected`.
@@ -913,8 +924,7 @@ impl WireDer<SignedData> {
 		let signed_data = self.value();
 		let signer_info = signed_data.sole_signer()?;
 
-		// 1. Find the `certificates` field as it arrived, and refuse a set
-		//    past the cap.
+		// 1. Find the `certificates` field as it arrived, and refuse a set past the cap.
 		let Some(arrived) = ArrivedCertificates::read(self.der())? else {
 			return Ok(None);
 		};

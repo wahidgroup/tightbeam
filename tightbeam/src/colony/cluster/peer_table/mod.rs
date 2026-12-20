@@ -32,7 +32,13 @@ use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use core::str::{from_utf8, FromStr};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+
+#[cfg(not(all(test, tightbeam_loom)))]
+use std::sync::Mutex;
+
+#[cfg(all(test, tightbeam_loom))]
+use loom::sync::Mutex;
 
 mod guard;
 
@@ -1645,10 +1651,15 @@ mod tests {
 		handle.join().expect("the thread ends without a panic")
 	}
 
+	/// Has `table` learn the hint of the fixture socket `spelling`.
+	fn learn_one(table: &PeerTable, spelling: &str) -> Result<usize, ClusterError> {
+		table.learn(vec![PeerHint::fixture(spelling)], UnixMillis::default())
+	}
+
 	/// A thread that has `table` learn the hint of `spelling`.
 	fn learn_on(table: &Arc<PeerTable>, spelling: &'static str) -> JoinHandle<Result<usize, ClusterError>> {
 		let table = Arc::clone(table);
-		std::thread::spawn(move || table.learn(vec![PeerHint::fixture(spelling)], UnixMillis::default()))
+		std::thread::spawn(move || learn_one(&table, spelling))
 	}
 
 	/// Whether a writer that reached the driver gate of `table` now would wait
@@ -1722,11 +1733,49 @@ mod tests {
 		let store = Arc::new(ReentrantStore::default());
 		let table = Arc::new(anchored("10.0.0.1:9000", Arc::clone(&store) as Arc<dyn PeerStore>));
 		store.attach(&table);
-
 		table.learn(vec![PeerHint::fixture("10.1.0.1:9000")], UnixMillis::default())?;
-
 		assert_eq!(store.observed.load(Ordering::SeqCst), 1);
 		Ok(())
+	}
+
+	/// The loom models of the driver gate, which orders the writes of the
+	/// mutations that race on one table.
+	#[cfg(tightbeam_loom)]
+	mod loom_models {
+		use loom::thread;
+
+		use super::*;
+		use crate::testing::loom_model::{joined, outcomes_of};
+
+		/// Two learns of hints in two prefixes race. The snapshot of
+		/// generation N holds N peers, so the row count of each write names
+		/// its generation.
+		///
+		/// - The writes reach the driver in rising generation order, and the last one is the newest snapshot.
+		/// - An older snapshot written last would roll the store back, and
+		///   return an evicted peer at the next hydrate.
+		/// - The race reaches both the write and the drop of the first generation.
+		#[test]
+		fn racing_mutations_write_the_store_in_generation_order() {
+			let outcomes = outcomes_of(|| {
+				let store = Arc::new(RecordingStore::default());
+				let table = Arc::new(table_over(Arc::clone(&store) as Arc<dyn PeerStore>));
+				let racing = Arc::clone(&table);
+				let racer = thread::spawn(move || learn_one(&racing, "10.1.0.1:9000"));
+
+				let here = learn_one(&table, "10.2.0.1:9000");
+				let there = joined(racer);
+				assert!(matches!((here, there), (Ok(1), Ok(1))));
+
+				let generations = store.widths();
+				let rising = generations.windows(2).all(|pair| pair[0] < pair[1]);
+				assert!(rising);
+				assert_eq!(generations.last(), Some(&2));
+				generations
+			});
+
+			assert_eq!(outcomes, HashSet::from([vec![1, 2], vec![2]]));
+		}
 	}
 }
 

@@ -25,7 +25,7 @@
 //! [`MemoryGossipJournal`] is its in-memory default.
 
 use core::mem::discriminant;
-use core::num::NonZeroU128;
+use core::num::NonZeroU64;
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -726,9 +726,76 @@ pub trait GossipAdmission: Send + Sync {
 }
 
 /// One signer's bucket, with the tokens it holds and its last refill instant.
+///
+/// Each decision of the bucket takes the burst and the refill interval of
+/// its admission, in whole milliseconds.
 struct TokenBucket {
 	tokens: u32,
 	refilled_at: UnixMillis,
+}
+
+impl TokenBucket {
+	/// A bucket that holds its whole `burst`, refilled at `now`.
+	fn full(burst: u32, now: UnixMillis) -> Self {
+		Self { tokens: burst, refilled_at: now }
+	}
+
+	/// Whether this bucket's last refill lies `burst` refill intervals or more
+	/// from `now`, in either clock direction, so its admission drops it.
+	///
+	/// - A bucket that far behind `now` is full from any token count, and a
+	///   full bucket admits the same as an absent one.
+	/// - A bucket that far ahead of `now` follows a clock that stepped back, so
+	///   its drop refills the signer once, as a restart does.
+	fn is_stale(&self, burst: u32, refill_ms: NonZeroU64, now: UnixMillis) -> bool {
+		let Some(full_after_ms) = refill_ms.get().checked_mul(u64::from(burst)) else {
+			return false;
+		};
+
+		now.get().abs_diff(self.refilled_at.get()) >= full_after_ms
+	}
+
+	/// Refills this bucket up to `now`, then spends one token. `false` means
+	/// the bucket holds no token for the rumor.
+	fn admit(&mut self, burst: u32, refill_ms: NonZeroU64, now: UnixMillis) -> bool {
+		self.refill(burst, refill_ms, now);
+		self.spend()
+	}
+
+	/// Adds one token for each whole refill interval from the last refill to
+	/// `now`, up to `burst`.
+	///
+	/// The refill instant advances by whole intervals, so the fractional
+	/// remainder carries over toward the next token. A bucket that reaches its
+	/// burst drops its remainder, so its refill restarts at `now`. The refill
+	/// counts a clock that stepped back as zero elapsed time.
+	fn refill(&mut self, burst: u32, refill_ms: NonZeroU64, now: UnixMillis) {
+		let elapsed_ms = now.get().saturating_sub(self.refilled_at.get());
+		let regained = elapsed_ms / refill_ms;
+
+		let tokens = u64::from(self.tokens).saturating_add(regained);
+		if tokens >= u64::from(burst) {
+			*self = Self::full(burst, now);
+			return;
+		}
+
+		// Below the burst, the tokens fit the bucket's own width, and the whole
+		// intervals regained end at or before `now`.
+		let advanced_ms = regained.saturating_mul(refill_ms.get());
+
+		self.tokens = tokens as u32;
+		self.refilled_at = UnixMillis::new(self.refilled_at.get().saturating_add(advanced_ms));
+	}
+
+	/// Spends one token. `false` means the bucket holds none.
+	fn spend(&mut self) -> bool {
+		let Some(remaining) = self.tokens.checked_sub(1) else {
+			return false;
+		};
+
+		self.tokens = remaining;
+		true
+	}
 }
 
 /// An in-memory token-bucket [`GossipAdmission`] keyed on the signer.
@@ -745,7 +812,8 @@ struct TokenBucket {
 pub struct TokenBucketAdmission {
 	buckets: Mutex<HashMap<Vec<u8>, TokenBucket>>,
 	burst: u32,
-	refill_interval: Duration,
+	/// The refill interval in whole milliseconds.
+	refill_ms: NonZeroU64,
 	capacity: usize,
 }
 
@@ -766,25 +834,9 @@ impl TokenBucketAdmission {
 	#[must_use]
 	pub fn with_limits(burst: u32, refill_interval: Duration, capacity: usize) -> Self {
 		let whole_ms = u64::try_from(refill_interval.as_millis()).unwrap_or(u64::MAX);
+		let refill_ms = NonZeroU64::new(whole_ms).unwrap_or(NonZeroU64::MIN);
 
-		Self {
-			buckets: Mutex::new(HashMap::new()),
-			burst,
-			refill_interval: Duration::from_millis(whole_ms.max(1)),
-			capacity,
-		}
-	}
-
-	/// Drop each bucket whose last refill lies `burst` refill intervals or
-	/// more from `now`, in either clock direction.
-	///
-	/// - A bucket that far behind `now` is full from any token count, and a
-	///   full bucket admits the same as an absent one.
-	/// - A bucket that far ahead of `now` follows a clock that stepped back, so
-	///   its drop refills the signer once, as a restart does.
-	fn prune(buckets: &mut HashMap<Vec<u8>, TokenBucket>, burst: u32, refill_interval: Duration, now: UnixMillis) {
-		let full_after = refill_interval.saturating_mul(burst);
-		buckets.retain(|_, bucket| now.abs_diff(bucket.refilled_at) < full_after);
+		Self { buckets: Mutex::new(HashMap::new()), burst, refill_ms, capacity }
 	}
 }
 
@@ -797,41 +849,18 @@ impl Default for TokenBucketAdmission {
 impl GossipAdmission for TokenBucketAdmission {
 	fn allow(&self, signer: &[u8], now: UnixMillis) -> Result<bool, ClusterError> {
 		let mut buckets = self.buckets.lock()?;
-		Self::prune(&mut buckets, self.burst, self.refill_interval, now);
+		buckets.retain(|_, bucket| !bucket.is_stale(self.burst, self.refill_ms, now));
 
-		if !buckets.contains_key(signer) && buckets.len() >= self.capacity {
+		if let Some(bucket) = buckets.get_mut(signer) {
+			return Ok(bucket.admit(self.burst, self.refill_ms, now));
+		}
+		if buckets.len() >= self.capacity {
 			return Ok(false);
 		}
 
-		let bucket = buckets
-			.entry(signer.to_vec())
-			.or_insert(TokenBucket { tokens: self.burst, refilled_at: now });
-
-		// Refill advances by whole intervals, so the fractional remainder
-		// carries over toward the next token.
-		let elapsed = now.saturating_since(bucket.refilled_at);
-		let interval_ms = NonZeroU128::new(self.refill_interval.as_millis()).unwrap_or(NonZeroU128::MIN);
-		let regained = u64::try_from(elapsed.as_millis() / interval_ms).unwrap_or(u64::MAX);
-		let tokens = u64::from(bucket.tokens).saturating_add(regained);
-
-		if tokens >= u64::from(self.burst) {
-			bucket.tokens = self.burst;
-			bucket.refilled_at = now;
-		} else {
-			// Below the burst, the regained count fits the bucket's own width.
-			let regained_tokens = u32::try_from(regained).unwrap_or(u32::MAX);
-			let advanced = self.refill_interval.saturating_mul(regained_tokens);
-
-			bucket.tokens = tokens as u32;
-			bucket.refilled_at = bucket.refilled_at.saturating_add(advanced);
-		}
-
-		let Some(remaining) = bucket.tokens.checked_sub(1) else {
-			return Ok(false);
-		};
-
-		bucket.tokens = remaining;
-		Ok(true)
+		// The map copies the key of a signer at its first rumor alone.
+		let bucket = buckets.entry(signer.to_vec()).or_insert(TokenBucket::full(self.burst, now));
+		Ok(bucket.admit(self.burst, self.refill_ms, now))
 	}
 }
 
@@ -2341,7 +2370,8 @@ mod tests {
 	}
 }
 
-/// Code proofs of the rumor reach, which `cargo kani` runs.
+/// Code proofs of the rumor reach and of the token bucket of a signer, which
+/// `cargo kani` runs.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
@@ -2430,5 +2460,315 @@ mod proofs {
 			Some(1) => RumorReach::Local,
 			_ => RumorReach::requested(lifetime),
 		});
+	}
+
+	/// The rule of a bucket over one rumor from any token count at or below
+	/// its burst, at any clock reading, a step back included, as
+	/// [`TokenBucket::admit`] and its control decide it:
+	///
+	/// - The refill fills the bucket to its burst at most, so the tokens it
+	///   keeps and the token the rumor spends add up to the burst at most.
+	/// - A refusal leaves the bucket empty.
+	///
+	/// A first bucket holds its burst, so over any run of rumors a signer holds
+	/// no more than its burst.
+	fn a_bucket_stays_at_or_below_its_burst(admit: impl Fn(&mut TokenBucket, u32, NonZeroU64, UnixMillis) -> bool) {
+		let burst: u32 = kani::any();
+		let tokens = kani::any_where(|tokens: &u32| *tokens <= burst);
+		let refill_ms = NonZeroU64::new(kani::any()).unwrap_or(NonZeroU64::MIN);
+		let refilled_at: u64 = kani::any();
+		let now: u64 = kani::any();
+		let mut bucket = TokenBucket { tokens, refilled_at: UnixMillis::new(refilled_at) };
+
+		kani::cover!(tokens == burst, "a full bucket");
+		kani::cover!(tokens == 0 && burst > 0, "an empty bucket");
+		kani::cover!(now < refilled_at, "a clock that stepped back");
+		kani::cover!(refill_ms.get() == u64::MAX, "the longest interval");
+
+		let admitted = admit(&mut bucket, burst, refill_ms, UnixMillis::new(now));
+		let held = u64::from(bucket.tokens) + u64::from(admitted);
+
+		kani::cover!(admitted && tokens < burst && held == u64::from(burst), "a refill to the burst");
+		kani::cover!(
+			admitted && bucket.tokens >= tokens && held < u64::from(burst),
+			"a refill short of the burst"
+		);
+		kani::cover!(!admitted && burst > 0, "a refusal of a signer with a burst");
+
+		assert!(held <= u64::from(burst));
+		assert!(admitted || bucket.tokens == 0);
+	}
+
+	/// A bucket holds the rule of [`a_bucket_stays_at_or_below_its_burst`].
+	#[kani::proof]
+	fn a_bucket_holds_no_more_than_its_burst() {
+		a_bucket_stays_at_or_below_its_burst(TokenBucket::admit);
+	}
+
+	/// The control: a refill that adds each whole interval with no cap at the
+	/// burst breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_refill_with_no_cap_breaks_the_rule() {
+		a_bucket_stays_at_or_below_its_burst(|bucket, _burst, refill_ms, now| {
+			let elapsed_ms = now.get().saturating_sub(bucket.refilled_at.get());
+			let regained = u32::try_from(elapsed_ms / refill_ms).unwrap_or(u32::MAX);
+
+			bucket.tokens = bucket.tokens.saturating_add(regained);
+			bucket.spend()
+		});
+	}
+
+	/// Whether `held` tokens lie at or below `burst` plus one token for each
+	/// whole refill interval of `refill_ms` from `start` to `instant`, an
+	/// instant at or after `start`. The count past the burst takes a whole
+	/// interval each, so the rule compares that count times the interval with
+	/// the span.
+	fn within_the_elapsed_intervals(held: u64, burst: u32, start: u64, instant: u64, refill_ms: NonZeroU64) -> bool {
+		let Some(past_burst) = held.checked_sub(u64::from(burst)) else {
+			return true;
+		};
+
+		u128::from(past_burst) * u128::from(refill_ms.get()) <= u128::from(instant - start)
+	}
+
+	/// The figures of one rumor of the rate rule: the burst and the refill
+	/// interval of the admission, the bucket of the signer and its admits since
+	/// `start`, and the clock.
+	struct RateStep {
+		burst: u32,
+		tokens: u32,
+		refill_ms: NonZeroU64,
+		start: u64,
+		refilled_at: u64,
+		now: u64,
+		admitted_before: u64,
+	}
+
+	impl RateStep {
+		/// A rumor at the default refill interval, with the burst from one
+		/// octet, each clock reading from two octets, and the admits from four.
+		/// A step from this domain lands in it, so the rule holds over every
+		/// run of the default interval whose clock readings fit two octets.
+		fn at_the_default_interval() -> Self {
+			let burst = u32::from(kani::any::<u8>());
+			let start = u64::from(kani::any::<u16>());
+			let refilled_at = u64::from(kani::any_where(|refilled_at: &u16| start <= u64::from(*refilled_at)));
+
+			Self {
+				burst,
+				tokens: kani::any_where(|tokens: &u32| *tokens <= burst),
+				refill_ms: NonZeroU64::new(DEFAULT_GOSSIP_RATE_REFILL_MS).unwrap_or(NonZeroU64::MIN),
+				start,
+				refilled_at,
+				now: u64::from(kani::any_where(|now: &u16| refilled_at <= u64::from(*now))),
+				admitted_before: u64::from(kani::any::<u32>()),
+			}
+		}
+
+		/// A rumor at any burst and refill interval of one octet, with the
+		/// refill instant and the admits within one octet of `start`, and the
+		/// clock up to two octets past the refill instant. A step can leave
+		/// this domain, so the draw checks one rumor at each such interval.
+		fn at_any_short_interval() -> Self {
+			let burst = u32::from(kani::any::<u8>());
+			let refill_ms = NonZeroU64::new(u64::from(kani::any::<u8>())).unwrap_or(NonZeroU64::MIN);
+			let start = u64::from(kani::any::<u8>());
+			let refilled_at = start + u64::from(kani::any::<u8>());
+
+			kani::cover!(refill_ms.get() == 1, "the shortest interval");
+			kani::cover!(refill_ms.get() == u64::from(u8::MAX), "the longest interval of the draw");
+
+			Self {
+				burst,
+				tokens: kani::any_where(|tokens: &u32| *tokens <= burst),
+				refill_ms,
+				start,
+				refilled_at,
+				now: refilled_at + u64::from(kani::any::<u16>()),
+				admitted_before: u64::from(kani::any::<u8>()),
+			}
+		}
+	}
+
+	/// The rule of the admits of one signer over any run of rumors on a forward
+	/// clock, from the doc of [`TokenBucketAdmission`], as
+	/// [`TokenBucket::admit`] and its control decide it. From any bucket that
+	/// holds the rule up to its refill instant, one rumor keeps these:
+	///
+	/// - The refill instant lies at or after `start`, and at or before the clock.
+	/// - The admits since `start`, a ghost count, plus the tokens the bucket
+	///   holds stay [`within_the_elapsed_intervals`] up to the refill instant,
+	///   and so up to the clock, since the intervals grow with the instant.
+	///
+	/// A first bucket holds its burst at `start` with no admit, so the rule
+	/// holds over every run that stays inside the domain of one draw.
+	fn admits_stay_within_the_burst_and_the_elapsed_intervals(
+		step: RateStep,
+		admit: impl Fn(&mut TokenBucket, u32, NonZeroU64, UnixMillis) -> bool,
+	) {
+		let RateStep { burst, tokens, refill_ms, start, refilled_at, now, admitted_before } = step;
+		let held_before = admitted_before + u64::from(tokens);
+		let at_bound = !within_the_elapsed_intervals(held_before + 1, burst, start, refilled_at, refill_ms);
+		kani::assume(within_the_elapsed_intervals(held_before, burst, start, refilled_at, refill_ms));
+
+		let mut bucket = TokenBucket { tokens, refilled_at: UnixMillis::new(refilled_at) };
+		let admitted = admit(&mut bucket, burst, refill_ms, UnixMillis::new(now));
+		let held = admitted_before + u64::from(admitted) + u64::from(bucket.tokens);
+		let refilled_after = bucket.refilled_at.get();
+
+		kani::cover!(admitted, "an admit");
+		kani::cover!(!admitted, "a refusal");
+		kani::cover!(at_bound && admitted_before > 0, "a signer at its bound");
+		kani::cover!(tokens == burst, "a full bucket");
+		kani::cover!(tokens == 0 && burst > 0, "an empty bucket");
+		kani::cover!(refilled_after < now, "a bucket that carries a part of an interval");
+		kani::cover!(
+			tokens < burst && u64::from(bucket.tokens) + u64::from(admitted) == u64::from(burst),
+			"a refill to the burst"
+		);
+		kani::cover!(
+			burst == DEFAULT_GOSSIP_RATE_BURST
+				&& refill_ms.get() == DEFAULT_GOSSIP_RATE_REFILL_MS
+				&& refilled_after < now
+				&& u64::from(bucket.tokens) > u64::from(tokens) + 1,
+			"a partial refill of more than one token under the default admission"
+		);
+		kani::cover!(now - refilled_at == u64::from(u16::MAX), "the longest span of a draw");
+
+		assert!(start <= refilled_after && refilled_after <= now);
+		assert!(within_the_elapsed_intervals(held, burst, start, refilled_after, refill_ms));
+	}
+
+	/// The control refill: a bucket regains a token at each rumor, inside a
+	/// refill interval too.
+	fn a_token_at_each_rumor(bucket: &mut TokenBucket, burst: u32, refill_ms: NonZeroU64, now: UnixMillis) -> bool {
+		bucket.tokens = bucket.tokens.saturating_add(1).min(burst);
+		bucket.admit(burst, refill_ms, now)
+	}
+
+	/// A signer at the default refill interval holds the rule of
+	/// [`admits_stay_within_the_burst_and_the_elapsed_intervals`].
+	#[kani::proof]
+	fn a_signer_admits_no_more_than_its_burst_and_its_refills() {
+		let step = RateStep::at_the_default_interval();
+		admits_stay_within_the_burst_and_the_elapsed_intervals(step, TokenBucket::admit);
+	}
+
+	/// The control: [`a_token_at_each_rumor`] breaks the rule at the default
+	/// refill interval.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_token_at_each_rumor_breaks_the_rule() {
+		let step = RateStep::at_the_default_interval();
+		admits_stay_within_the_burst_and_the_elapsed_intervals(step, a_token_at_each_rumor);
+	}
+
+	/// One rumor at any short refill interval holds the rule of
+	/// [`admits_stay_within_the_burst_and_the_elapsed_intervals`].
+	#[kani::proof]
+	fn a_rumor_at_any_short_interval_keeps_the_rule() {
+		let step = RateStep::at_any_short_interval();
+		admits_stay_within_the_burst_and_the_elapsed_intervals(step, TokenBucket::admit);
+	}
+
+	/// The control: [`a_token_at_each_rumor`] breaks the rule at a short
+	/// refill interval.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_token_at_each_rumor_at_a_short_interval_breaks_the_rule() {
+		let step = RateStep::at_any_short_interval();
+		admits_stay_within_the_burst_and_the_elapsed_intervals(step, a_token_at_each_rumor);
+	}
+
+	/// The rule of the prune of a bucket on a forward clock, from the doc of
+	/// [`TokenBucket::is_stale`], as the prune test and its control decide it:
+	///
+	/// - A bucket that the admission drops at `now` answers the rumor as the full bucket in its place.
+	/// - Both end in one state, so a drop changes no verdict of the signer.
+	///
+	/// The proof draws each figure from one octet, and the refill instant and
+	/// the span from two octets, which keeps the division of the refill small.
+	fn a_dropped_bucket_answers_as_a_full_one(is_stale: impl Fn(&TokenBucket, u32, NonZeroU64, UnixMillis) -> bool) {
+		let burst = u32::from(kani::any::<u8>());
+		let tokens = u32::from(kani::any_where(|tokens: &u8| u32::from(*tokens) <= burst));
+		let refill_ms = NonZeroU64::new(u64::from(kani::any::<u8>())).unwrap_or(NonZeroU64::MIN);
+		let refilled_at = u64::from(kani::any::<u16>());
+		let span = u64::from(kani::any::<u16>());
+		let now = UnixMillis::new(refilled_at + span);
+		let full_after_ms = refill_ms.get() * u64::from(burst);
+
+		let mut kept = TokenBucket { tokens, refilled_at: UnixMillis::new(refilled_at) };
+		let stale = is_stale(&kept, burst, refill_ms, now);
+
+		kani::cover!(!stale, "a bucket the admission keeps");
+		kani::cover!(stale && span == full_after_ms, "a bucket dropped at its first stale instant");
+		kani::cover!(stale && tokens == 0 && burst > 0, "a dropped bucket that was empty");
+		kani::cover!(stale && burst == 0, "a dropped bucket of a burst of 0");
+
+		if !stale {
+			return;
+		}
+
+		let mut full = TokenBucket::full(burst, now);
+		let kept_admits = kept.admit(burst, refill_ms, now);
+		let full_admits = full.admit(burst, refill_ms, now);
+
+		kani::cover!(kept_admits, "an admit after the drop");
+		kani::cover!(!kept_admits, "a refusal after the drop");
+
+		assert!(kept_admits == full_admits);
+		assert!(kept.tokens == full.tokens && kept.refilled_at == full.refilled_at);
+	}
+
+	/// The prune of a bucket holds the rule of
+	/// [`a_dropped_bucket_answers_as_a_full_one`].
+	#[kani::proof]
+	fn a_prune_changes_no_verdict_on_a_forward_clock() {
+		a_dropped_bucket_answers_as_a_full_one(TokenBucket::is_stale);
+	}
+
+	/// The control: a prune that drops a bucket one interval early breaks the
+	/// rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_prune_one_interval_early_breaks_the_rule() {
+		a_dropped_bucket_answers_as_a_full_one(|bucket, burst, refill_ms, now| {
+			bucket.is_stale(burst.saturating_sub(1), refill_ms, now)
+		});
+	}
+
+	/// The rule of the bucket of a signer at its first rumor, as
+	/// [`TokenBucket::full`] and its control decide it: the bucket holds its
+	/// whole burst, refilled at the instant of that rumor.
+	///
+	/// With no admit before it, the first bucket starts in a state of
+	/// [`a_bucket_stays_at_or_below_its_burst`] and of
+	/// [`admits_stay_within_the_burst_and_the_elapsed_intervals`].
+	fn a_first_bucket_holds_its_burst(full: impl Fn(u32, UnixMillis) -> TokenBucket) {
+		let burst: u32 = kani::any();
+		let start: u64 = kani::any();
+
+		kani::cover!(burst == 0, "a burst of 0");
+		kani::cover!(burst == u32::MAX, "the largest burst");
+
+		let bucket = full(burst, UnixMillis::new(start));
+		assert!(bucket.tokens == burst);
+		assert!(bucket.refilled_at.get() == start);
+	}
+
+	/// The first bucket of a signer holds the rule of
+	/// [`a_first_bucket_holds_its_burst`].
+	#[kani::proof]
+	fn a_first_bucket_starts_at_its_burst() {
+		a_first_bucket_holds_its_burst(TokenBucket::full);
+	}
+
+	/// The control: a first bucket that holds one token past its burst breaks
+	/// the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_first_bucket_past_its_burst_breaks_the_rule() {
+		a_first_bucket_holds_its_burst(|burst, now| TokenBucket { tokens: burst.saturating_add(1), refilled_at: now });
 	}
 }

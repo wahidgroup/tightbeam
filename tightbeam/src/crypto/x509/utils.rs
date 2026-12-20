@@ -25,12 +25,14 @@ use crate::crypto::x509::error::CertificateValidationError;
 use crate::crypto::x509::ext::pkix::{
 	BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages, NameConstraints, SubjectAltName, SubjectKeyIdentifier,
 };
+use crate::crypto::x509::name::Name;
+use crate::crypto::x509::time::Validity;
 use crate::crypto::x509::Certificate;
-use crate::der::asn1::{GeneralizedTime, ObjectIdentifier, OctetString, OctetStringRef};
+use crate::der::asn1::{ObjectIdentifier, OctetString, OctetStringRef};
 use crate::der::flagset::FlagSet;
 use crate::der::oid::db::rfc5280::ANY_EXTENDED_KEY_USAGE;
 use crate::der::oid::AssociatedOid;
-use crate::der::{Decode, Encode, Reader};
+use crate::der::{DateTime, Decode, Encode, Reader};
 use crate::error::ReceivedExpectedError;
 use crate::x509::certificate::{CertificateInner, Profile};
 use crate::x509::serial_number::SerialNumber;
@@ -211,6 +213,84 @@ impl<'a> Decode<'a> for SubjectKeyIdentifierRef<'a> {
 	}
 }
 
+/// The CMS `SignerIdentifier` of a certificate (RFC 5652 §5.3), read in place.
+///
+/// RFC 5652 lets a signer name its certificate by either arm. The conversion
+/// from a certificate holds the rule of [`CertificateExt::signer_identifier`],
+/// which picks one arm, so the owned identifier and a check of a received one
+/// agree on it.
+pub(crate) enum SignerIdentifierRef<'a> {
+	/// The value of the `subjectKeyIdentifier` extension.
+	SubjectKeyIdentifier(SubjectKeyIdentifierRef<'a>),
+	/// The issuer and the serial number.
+	IssuerAndSerialNumber {
+		/// The issuer name.
+		issuer: &'a Name,
+		/// The content octets of the serial number.
+		serial_number: &'a [u8],
+	},
+}
+
+impl<'a> SignerIdentifierRef<'a> {
+	/// The issuer-and-serial arm of `certificate`, whatever extensions it
+	/// carries.
+	fn issuer_and_serial_number<P: Profile>(certificate: &'a CertificateInner<P>) -> Self {
+		let tbs = &certificate.tbs_certificate;
+		let serial_number = tbs.serial_number.as_bytes();
+		Self::IssuerAndSerialNumber { issuer: &tbs.issuer, serial_number }
+	}
+}
+
+impl<'a, P: Profile> TryFrom<&'a CertificateInner<P>> for SignerIdentifierRef<'a> {
+	type Error = CertificateValidationError;
+
+	/// Read the identifier that names `certificate`: its
+	/// `subjectKeyIdentifier` when it carries one, and its issuer and serial
+	/// number when it carries none.
+	fn try_from(certificate: &'a CertificateInner<P>) -> Result<Self, Self::Error> {
+		let own = match certificate.extension::<SubjectKeyIdentifierRef<'a>>()? {
+			Some(key_identifier) => Self::SubjectKeyIdentifier(key_identifier),
+			None => Self::issuer_and_serial_number(certificate),
+		};
+		Ok(own)
+	}
+}
+
+impl PartialEq<SignerIdentifier> for SignerIdentifierRef<'_> {
+	/// Whether `sid` names the same value under the same arm.
+	fn eq(&self, sid: &SignerIdentifier) -> bool {
+		match (self, sid) {
+			(Self::SubjectKeyIdentifier(own), SignerIdentifier::SubjectKeyIdentifier(named)) => {
+				own.0.as_bytes() == named.0.as_bytes()
+			}
+			(Self::IssuerAndSerialNumber { issuer, serial_number }, SignerIdentifier::IssuerAndSerialNumber(named)) => {
+				**issuer == named.issuer && *serial_number == named.serial_number.as_bytes()
+			}
+			(Self::SubjectKeyIdentifier(_), SignerIdentifier::IssuerAndSerialNumber(_))
+			| (Self::IssuerAndSerialNumber { .. }, SignerIdentifier::SubjectKeyIdentifier(_)) => false,
+		}
+	}
+}
+
+impl TryFrom<SignerIdentifierRef<'_>> for SignerIdentifier {
+	type Error = crate::der::Error;
+
+	/// Copy the identifier out of the certificate that it borrows.
+	fn try_from(own: SignerIdentifierRef<'_>) -> Result<Self, Self::Error> {
+		match own {
+			SignerIdentifierRef::SubjectKeyIdentifier(key_identifier) => {
+				let octets = OctetString::new(key_identifier.0.as_bytes())?;
+				Ok(Self::SubjectKeyIdentifier(SubjectKeyIdentifier::from(octets)))
+			}
+			SignerIdentifierRef::IssuerAndSerialNumber { issuer, serial_number } => {
+				let serial_number = SerialNumber::new(serial_number)?;
+				let named = IssuerAndSerialNumber { issuer: issuer.clone(), serial_number };
+				Ok(Self::IssuerAndSerialNumber(named))
+			}
+		}
+	}
+}
+
 #[macro_export]
 macro_rules! pem {
 	(
@@ -240,7 +320,8 @@ pub trait CertificateExt {
 	/// - [`CertificateValidationError::Expired`] -- the current time is after `not_after`.
 	/// - [`CertificateValidationError::InvalidTimestamp`] -- the build carries
 	///   no clock, so a higher layer owns temporal validation, or the clock
-	///   reading does not convert to a certificate time.
+	///   reading is past 9999-12-31T23:59:59Z, the last instant that a
+	///   certificate time names.
 	///
 	/// # Sources
 	///
@@ -258,8 +339,8 @@ pub trait CertificateExt {
 	///
 	/// - [`CertificateValidationError::NotYetValid`] -- `now_unix` is before `not_before`.
 	/// - [`CertificateValidationError::Expired`] -- `now_unix` is after `not_after`.
-	/// - [`CertificateValidationError::InvalidTimestamp`] -- `now_unix` does
-	///   not convert to a certificate time.
+	/// - [`CertificateValidationError::InvalidTimestamp`] -- `now_unix` is past
+	///   9999-12-31T23:59:59Z, the last instant that a certificate time names.
 	fn validate_expiry_at(&self, now_unix: u64) -> Result<(), CertificateValidationError>;
 
 	/// Enforce algorithm-identifier consistency within the certificate.
@@ -408,15 +489,8 @@ pub trait CertificateExt {
 
 impl<P: Profile> CertificateExt for CertificateInner<P> {
 	fn validate_expiry_at(&self, now_unix: u64) -> Result<(), CertificateValidationError> {
-		let not_before = self.tbs_certificate.validity.not_before.to_unix_duration();
-		let not_after = self.tbs_certificate.validity.not_after.to_unix_duration();
-		let now_duration = GeneralizedTime::from_unix_duration(Duration::from_secs(now_unix))
-			.map_err(|_| CertificateValidationError::InvalidTimestamp)?
-			.to_unix_duration();
-
-		let period = ValidityPeriod { not_before: not_before.as_secs(), not_after: not_after.as_secs() };
-		let now = now_duration.as_secs();
-		Ok(period.admit(now)?)
+		let period = ValidityPeriod::from(&self.tbs_certificate.validity);
+		Ok(period.admit(now_unix)?)
 	}
 
 	/// Runs the check at the reading of [`UnixMillis::now`], so certificate
@@ -475,14 +549,8 @@ impl<P: Profile> CertificateExt for CertificateInner<P> {
 	///
 	/// [`CertificateExt::signer_identifier`] owns the RFC 5652 §5.3 contract.
 	fn signer_identifier(&self) -> Result<SignerIdentifier, CertificateValidationError> {
-		if let Some(key_identifier) = self.extension::<SubjectKeyIdentifier>()? {
-			return Ok(SignerIdentifier::SubjectKeyIdentifier(key_identifier));
-		}
-
-		let issuer = self.tbs_certificate.issuer.clone();
-		let serial_number = SerialNumber::new(self.tbs_certificate.serial_number.as_bytes())?;
-		let named = IssuerAndSerialNumber { issuer, serial_number };
-		Ok(SignerIdentifier::IssuerAndSerialNumber(named))
+		let own = SignerIdentifierRef::try_from(self)?;
+		Ok(SignerIdentifier::try_from(own)?)
 	}
 
 	/// Name this certificate as a CMS recipient.
@@ -497,16 +565,14 @@ impl<P: Profile> CertificateExt for CertificateInner<P> {
 	///
 	/// [`CertificateExt::is_named_by`] owns the RFC 5652 §5.3 contract.
 	fn is_named_by(&self, sid: &SignerIdentifier) -> Result<bool, CertificateValidationError> {
-		match sid {
-			SignerIdentifier::IssuerAndSerialNumber(named) => {
-				let tbs = &self.tbs_certificate;
-				Ok(tbs.issuer == named.issuer && tbs.serial_number.as_bytes() == named.serial_number.as_bytes())
-			}
-			SignerIdentifier::SubjectKeyIdentifier(named) => {
-				let own = self.extension::<SubjectKeyIdentifierRef<'_>>()?;
-				Ok(own.is_some_and(|own| own.0.as_bytes() == named.0.as_bytes()))
-			}
-		}
+		let own = match sid {
+			SignerIdentifier::IssuerAndSerialNumber(_) => SignerIdentifierRef::issuer_and_serial_number(self),
+			SignerIdentifier::SubjectKeyIdentifier(_) => match self.extension::<SubjectKeyIdentifierRef<'_>>()? {
+				Some(key_identifier) => SignerIdentifierRef::SubjectKeyIdentifier(key_identifier),
+				None => return Ok(false),
+			},
+		};
+		Ok(own == *sid)
 	}
 
 	/// Check `usage` against the `keyUsage` this certificate asserts.
@@ -613,15 +679,30 @@ struct ValidityPeriod {
 	not_after: u64,
 }
 
+impl From<&Validity> for ValidityPeriod {
+	/// Read both bounds from the instant that each certificate time stores as
+	/// a field.
+	fn from(validity: &Validity) -> Self {
+		let not_before = validity.not_before.to_unix_duration().as_secs();
+		let not_after = validity.not_after.to_unix_duration().as_secs();
+		Self { not_before, not_after }
+	}
+}
+
 impl ValidityPeriod {
 	/// Refuse `now`, in seconds since the Unix epoch, when it lies outside
-	/// this period.
+	/// this period, or past the last instant that a certificate time names.
 	///
 	/// # Errors
 	///
+	/// - [`ValidityRefusal::OutOfRange`] -- `now` is past 9999-12-31T23:59:59Z.
 	/// - [`ValidityRefusal::NotYetValid`] -- `now` is before `notBefore`.
 	/// - [`ValidityRefusal::Expired`] -- `now` is after `notAfter`.
 	fn admit(self, now: u64) -> Result<(), ValidityRefusal> {
+		let last_instant = DateTime::INFINITY.unix_duration().as_secs();
+		if now > last_instant {
+			return Err(ValidityRefusal::OutOfRange);
+		}
 		if now < self.not_before {
 			return Err(ValidityRefusal::NotYetValid);
 		}
@@ -636,6 +717,9 @@ impl ValidityPeriod {
 /// Why a validity period refuses an instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValidityRefusal {
+	/// The instant is past 9999-12-31T23:59:59Z, the last instant that a
+	/// certificate time names (RFC 5280 §4.1.2.5).
+	OutOfRange,
 	/// The instant is before `notBefore`.
 	NotYetValid,
 	/// The instant is after `notAfter`.
@@ -645,6 +729,7 @@ enum ValidityRefusal {
 impl From<ValidityRefusal> for CertificateValidationError {
 	fn from(refusal: ValidityRefusal) -> Self {
 		match refusal {
+			ValidityRefusal::OutOfRange => Self::InvalidTimestamp,
 			ValidityRefusal::NotYetValid => Self::NotYetValid,
 			ValidityRefusal::Expired => Self::Expired,
 		}
@@ -765,7 +850,9 @@ pub(crate) fn recipient_identifier_of(sid: &SignerIdentifier) -> RecipientIdenti
 mod tests {
 	use crate::asn1::admission::fixtures::{tlv, DESCENDING_LEN};
 	use crate::crypto::hash::{Digest, Sha3_256};
-	use crate::crypto::x509::error::CertificateValidationError::EncodingError;
+	use crate::crypto::x509::error::CertificateValidationError::{EncodingError, InvalidTimestamp};
+	use crate::crypto::x509::fixtures::Verdict;
+	use crate::crypto::x509::time::Time;
 	use crate::crypto::x509::Certificate;
 	use crate::der::asn1::OctetString;
 	use crate::der::oid::AssociatedOid;
@@ -833,6 +920,29 @@ mod tests {
 		let identifier = SubjectKeyIdentifier::try_from(skid)?;
 		assert_eq!(identifier.0.as_bytes(), skid.as_bytes());
 		Ok(())
+	}
+
+	// A certificate time names each second through 9999-12-31T23:59:59Z, the
+	// `notAfter` of a certificate with no expiry (RFC 5280 §4.1.2.5), and
+	// `der` refuses the next second as a date. The check of a certificate
+	// valid through that second admits it, and refuses the next second as a
+	// time that no certificate names.
+	crate::tb_cases! {
+		fn the_last_certificate_second((now, verdict): (u64, Verdict)) {
+			let mut certificate = TestCertificate::insecure_fixed();
+			certificate.tbs_certificate.validity.not_after = Time::INFINITY;
+
+			let checked = certificate.validate_expiry_at(now);
+			assert!(verdict(&checked));
+		}
+		cases {
+			// 253402300799 is 9999-12-31T23:59:59Z.
+			is_admitted => (253_402_300_799, Result::is_ok),
+			is_followed_by_a_second_that_no_certificate_names => (
+				253_402_300_800,
+				|r| matches!(r, Err(InvalidTimestamp)),
+			),
+		}
 	}
 
 	/// The `pem!` macro trims the indent of each line of an inline PEM block,
@@ -903,6 +1013,7 @@ mod tests {
 		};
 		use crate::crypto::x509::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages};
 		use crate::crypto::x509::fixtures::Verdict;
+		use crate::crypto::x509::KeyPurposes;
 		use crate::der::asn1::ObjectIdentifier;
 		use crate::der::flagset::FlagSet;
 		use crate::der::oid::db::rfc5280::{
@@ -1065,38 +1176,111 @@ mod tests {
 			}
 		}
 
-		// The client role admits a certificate whose `extendedKeyUsage` names
-		// its purpose or `anyExtendedKeyUsage`, and a certificate with no
-		// `extendedKeyUsage` (RFC 5280 §4.2.1.12).
+		/// The house purpose of the server role.
+		const SERVER: ObjectIdentifier = KeyPurposes::HOUSE.server;
+
+		/// The house purpose of the client role.
+		const CLIENT: ObjectIdentifier = KeyPurposes::HOUSE.client;
+
+		/// The house purpose of the signer role.
+		const SIGNER: ObjectIdentifier = KeyPurposes::HOUSE.signer;
+
+		/// The fixed test certificate with no `extendedKeyUsage`.
+		fn without_purposes() -> Certificate {
+			TestCertificate::without_extension(TestCertificate::insecure_fixed(), ExtendedKeyUsage::OID)
+		}
+
+		/// The fixed test certificate with two `extendedKeyUsage` extensions,
+		/// each of which names `purpose` alone.
+		fn with_repeated_purposes(purpose: ObjectIdentifier) -> Certificate {
+			let repeat = TestCertificate::extension(&ExtendedKeyUsage(vec![purpose]), false);
+			TestCertificate::with_extension(with_purposes([purpose]), repeat)
+		}
+
+		// The purpose check of RFC 5280 §4.2.1.12, for the purpose of each
+		// role:
+		//
+		// - A certificate with no `extendedKeyUsage` serves every role.
+		// - An `extendedKeyUsage` admits the role whose purpose it names, at any place in its list.
+		// - An `extendedKeyUsage` that names `anyExtendedKeyUsage` admits every role.
+		// - An `extendedKeyUsage` that names neither refuses the role, and so
+		//   does an empty one, which the `SIZE (1..MAX)` of `ExtKeyUsageSyntax`
+		//   forbids.
+		// - A repeated `extendedKeyUsage` refuses every role (RFC 5280 §4.2).
 		crate::tb_cases! {
-			fn the_client_purpose_check((certificate, verdict): (Certificate, Verdict)) {
-				let checked = certificate.require_purpose(ID_KP_CLIENT_AUTH);
+			fn the_purpose_check((certificate, purpose, verdict): (Certificate, ObjectIdentifier, Verdict)) {
+				let checked = certificate.require_purpose(purpose);
 				assert!(verdict(&checked));
 			}
 			cases {
-				/// An `extendedKeyUsage` that omits a purpose refuses its role
-				/// (RFC 5280 §4.2.1.12).
-				refuses_a_certificate_that_omits_it => (
-					with_purposes([ID_KP_TIME_STAMPING]),
+				an_absent_extended_key_usage_for_the_server => (without_purposes(), SERVER, Result::is_ok),
+				an_absent_extended_key_usage_for_the_client => (without_purposes(), CLIENT, Result::is_ok),
+				an_absent_extended_key_usage_for_the_signer => (without_purposes(), SIGNER, Result::is_ok),
+				/// A certificate with no `extensions` field carries no
+				/// `extendedKeyUsage`.
+				no_extensions_for_the_client => (
+					TestCertificate::without_extensions(TestCertificate::insecure_fixed()),
+					CLIENT,
+					Result::is_ok,
+				),
+				an_empty_extended_key_usage_for_the_client => (
+					with_purposes(Vec::<ObjectIdentifier>::new()),
+					CLIENT,
 					|r| matches!(r, Err(CertificateValidationError::ExcludedKeyPurpose)),
 				),
-				/// An `extendedKeyUsage` that names a purpose among others
-				/// admits its role.
-				admits_a_certificate_that_names_it_among_others => (
-					with_purposes([ID_KP_TIME_STAMPING, ID_KP_CLIENT_AUTH]),
+				a_repeated_extended_key_usage_for_the_client => (
+					with_repeated_purposes(CLIENT),
+					CLIENT,
+					|r| matches!(r, Err(DuplicateExtension(oid)) if *oid == ExtendedKeyUsage::OID),
+				),
+				the_server_purpose_for_the_server => (with_purposes([SERVER]), SERVER, Result::is_ok),
+				the_client_purpose_for_the_client => (with_purposes([CLIENT]), CLIENT, Result::is_ok),
+				the_signer_purpose_for_the_signer => (with_purposes([SIGNER]), SIGNER, Result::is_ok),
+				the_client_purpose_among_others_for_the_client => (
+					with_purposes([ID_KP_TIME_STAMPING, CLIENT]),
+					CLIENT,
 					Result::is_ok,
 				),
-				/// `anyExtendedKeyUsage` admits every role (RFC 5280
-				/// §4.2.1.12).
-				admits_any_extended_key_usage => (with_purposes([ANY_EXTENDED_KEY_USAGE]), Result::is_ok),
-				/// `anyExtendedKeyUsage` admits every role from any place in
-				/// the list.
-				admits_any_extended_key_usage_among_others => (
+				the_server_purpose_for_the_client => (
+					with_purposes([SERVER]),
+					CLIENT,
+					|r| matches!(r, Err(CertificateValidationError::ExcludedKeyPurpose)),
+				),
+				the_client_purpose_for_the_signer => (
+					with_purposes([CLIENT]),
+					SIGNER,
+					|r| matches!(r, Err(CertificateValidationError::ExcludedKeyPurpose)),
+				),
+				the_signer_purpose_for_the_server => (
+					with_purposes([SIGNER]),
+					SERVER,
+					|r| matches!(r, Err(CertificateValidationError::ExcludedKeyPurpose)),
+				),
+				the_time_stamping_purpose_for_the_client => (
+					with_purposes([ID_KP_TIME_STAMPING]),
+					CLIENT,
+					|r| matches!(r, Err(CertificateValidationError::ExcludedKeyPurpose)),
+				),
+				any_extended_key_usage_for_the_server => (
+					with_purposes([ANY_EXTENDED_KEY_USAGE]),
+					SERVER,
+					Result::is_ok,
+				),
+				any_extended_key_usage_for_the_client => (
+					with_purposes([ANY_EXTENDED_KEY_USAGE]),
+					CLIENT,
+					Result::is_ok,
+				),
+				any_extended_key_usage_for_the_signer => (
+					with_purposes([ANY_EXTENDED_KEY_USAGE]),
+					SIGNER,
+					Result::is_ok,
+				),
+				any_extended_key_usage_among_others_for_the_client => (
 					with_purposes([ID_KP_TIME_STAMPING, ANY_EXTENDED_KEY_USAGE]),
+					CLIENT,
 					Result::is_ok,
 				),
-				/// A certificate with no `extendedKeyUsage` serves every role.
-				admits_a_certificate_with_no_extended_key_usage => (TestCertificate::insecure_fixed(), Result::is_ok),
 			}
 		}
 
@@ -1125,6 +1309,9 @@ mod tests {
 /// `cargo kani` runs over every instant and every set of `keyUsage` bits.
 #[cfg(kani)]
 mod proofs {
+	use crate::crypto::x509::time::Time;
+	use crate::der::asn1::{GeneralizedTime, UtcTime};
+
 	use super::*;
 
 	/// Every use of `keyUsage`, at the place of its bit number (RFC 5280
@@ -1141,30 +1328,108 @@ mod proofs {
 		KeyUsages::DecipherOnly,
 	];
 
-	/// A period admits each second from its first through its last. It
-	/// refuses an earlier second as not yet valid and a later one as
-	/// expired.
-	#[kani::proof]
-	fn a_period_admits_each_second_from_its_first_through_its_last() {
-		let period = ValidityPeriod { not_before: kani::any(), not_after: kani::any() };
+	/// The last second that a certificate time names, 9999-12-31T23:59:59Z,
+	/// which is the `notAfter` of a certificate with no expiry (RFC 5280
+	/// §4.1.2.5).
+	const LAST_SECOND: u64 = 253_402_300_799;
+
+	/// The last second that a UTCTime names, 2049-12-31T23:59:59Z (RFC 5280
+	/// §4.1.2.5.1).
+	const LAST_UTC_SECOND: u64 = 2_524_607_999;
+
+	/// Any certificate time in either form of RFC 5280 §4.1.2.5, beside the
+	/// second that its date names, or `None` for parts that name no date.
+	fn any_time() -> Option<(Time, u64)> {
+		let parts = DateTime::new(kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any());
+		let date = parts.ok()?;
+		let second = date.unix_duration().as_secs();
+
+		let utc: bool = kani::any();
+		let time = if utc {
+			Time::UtcTime(UtcTime::from_date_time(date).ok()?)
+		} else {
+			Time::GeneralTime(GeneralizedTime::from_date_time(date))
+		};
+
+		Some((time, second))
+	}
+
+	/// The rule of the validity check, from the times that a certificate
+	/// stores to the answer (RFC 5280 §4.1.2.5, §6.1.3(a)(2)):
+	///
+	/// - A second passes exactly when it is at or after `notBefore`, at or
+	///   before `notAfter`, and at or before [`LAST_SECOND`].
+	/// - A refusal names a bound that the second breaks, and the check refuses
+	///   a second past [`LAST_SECOND`] as out of range whatever the period.
+	///
+	/// The rule reads each bound from the date that the proof draws, and the
+	/// check reads it from the certificate time that holds that date.
+	fn a_second_passes_inside_its_period_alone(admit: impl Fn(&Validity, u64) -> Result<(), ValidityRefusal>) {
+		let Some((not_before, first)) = any_time() else {
+			return;
+		};
+		let Some((not_after, last)) = any_time() else {
+			return;
+		};
+		let validity = Validity { not_before, not_after };
 		let now: u64 = kani::any();
-		let admission = period.admit(now);
 
-		kani::cover!(admission.is_ok(), "an instant inside the period is admitted");
+		kani::cover!(matches!(not_before, Time::UtcTime(_)), "a notBefore in UTCTime");
 		kani::cover!(
-			admission == Err(ValidityRefusal::NotYetValid),
-			"an instant before the period is not yet valid"
+			matches!(not_before, Time::UtcTime(_)) && first == LAST_UTC_SECOND,
+			"the last second that a UTCTime names"
 		);
-		kani::cover!(
-			admission == Err(ValidityRefusal::Expired),
-			"an instant after the period is expired"
-		);
+		kani::cover!(matches!(not_after, Time::GeneralTime(_)), "a notAfter in GeneralizedTime");
+		kani::cover!(first == 0, "the first second that a certificate time names");
+		kani::cover!(last == LAST_SECOND, "the notAfter of a certificate with no expiry");
+		kani::cover!(now == first, "the first second of the period");
+		kani::cover!(now == last, "the last second of the period");
+		kani::cover!(now == LAST_SECOND, "the last second that a certificate time names");
+		kani::cover!(now == LAST_SECOND + 1, "the second after the last certificate time");
 
+		let named = now <= LAST_SECOND;
+		let inside = first <= now && now <= last && named;
+
+		kani::cover!(inside, "a second inside the period");
+		kani::cover!(named && now < first, "a second before the period");
+		kani::cover!(named && last < now, "a second after the period");
+		kani::cover!(!named, "a second past the last certificate time");
+
+		let admission = admit(&validity, now);
+		assert!(admission.is_ok() == inside);
 		match admission {
-			Ok(()) => assert!(period.not_before <= now && now <= period.not_after),
-			Err(ValidityRefusal::NotYetValid) => assert!(now < period.not_before),
-			Err(ValidityRefusal::Expired) => assert!(period.not_before <= now && period.not_after < now),
+			Ok(()) => {}
+			Err(ValidityRefusal::OutOfRange) => assert!(!named),
+			Err(ValidityRefusal::NotYetValid) => assert!(named && now < first),
+			Err(ValidityRefusal::Expired) => assert!(named && last < now),
 		}
+	}
+
+	/// The validity check of a certificate holds the rule of
+	/// [`a_second_passes_inside_its_period_alone`].
+	#[kani::proof]
+	fn a_certificate_admits_each_second_of_its_period_through_9999() {
+		a_second_passes_inside_its_period_alone(|validity: &Validity, now: u64| {
+			ValidityPeriod::from(validity).admit(now)
+		});
+	}
+
+	/// The control: a check with no last second refuses a second past it as
+	/// expired, which breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_check_with_no_last_second_breaks_the_rule() {
+		a_second_passes_inside_its_period_alone(|validity: &Validity, now: u64| {
+			let period = ValidityPeriod::from(validity);
+			if now < period.not_before {
+				return Err(ValidityRefusal::NotYetValid);
+			}
+			if now > period.not_after {
+				return Err(ValidityRefusal::Expired);
+			}
+
+			Ok(())
+		});
 	}
 
 	/// A use is admitted exactly when the certificate asserts its bit and,

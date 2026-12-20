@@ -384,3 +384,172 @@ mod tests {
 		}
 	}
 }
+
+/// Code proofs of the preimage layout, which `cargo kani` runs.
+///
+/// Each proof forgets its salts, because the zeroize drop of a salt runs
+/// inline assembly, past the reach of Kani.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The salt lengths that a proof draws: the plain mode, the floor, and one
+	/// octet past it.
+	const SALT_LENS: [usize; 3] = [0, MIN_SALT_SIZE, MIN_SALT_SIZE + 1];
+
+	/// The most octets of the data that a proof draws.
+	const DATA: usize = 2;
+
+	/// The most octets of a drawn preimage: the mode, the length of the salt,
+	/// the salt, and the data.
+	const PREIMAGE: usize = 1 + 8 + MIN_SALT_SIZE + 1 + DATA;
+
+	/// The octets of a preimage, joined in the order they stream.
+	struct Joined {
+		/// The octets, of which the first `len` are written.
+		octets: [u8; PREIMAGE],
+		/// The count of the octets written.
+		len: usize,
+	}
+
+	impl Joined {
+		/// A preimage with no octet written.
+		fn new() -> Self {
+			Self { octets: [0; PREIMAGE], len: 0 }
+		}
+
+		/// Write `part` after the octets written.
+		fn push(&mut self, part: &[u8]) {
+			let end = self.len + part.len();
+			self.octets[self.len..end].copy_from_slice(part);
+			self.len = end;
+		}
+
+		/// The octets written.
+		fn as_slice(&self) -> &[u8] {
+			&self.octets[..self.len]
+		}
+	}
+
+	/// A pair of a salt and data that a proof draws.
+	struct DrawnPair {
+		/// The salt, built in place, because [`CommitmentSalt::parse`] returns
+		/// the crate error, past the reach of Kani.
+		salt: CommitmentSalt,
+		/// The drawn octets, of which the first `salt_len` form the salt.
+		salt_octets: [u8; MIN_SALT_SIZE + 1],
+		/// The length of the salt, one of [`SALT_LENS`].
+		salt_len: usize,
+		/// The drawn octets, of which the first `data_len` form the data.
+		data_octets: [u8; DATA],
+		/// The length of the data, at most [`DATA`].
+		data_len: usize,
+	}
+
+	impl DrawnPair {
+		/// A pair with a salt of one of [`SALT_LENS`] and data of at most
+		/// [`DATA`] octets.
+		fn draw() -> Self {
+			let salt_octets: [u8; MIN_SALT_SIZE + 1] = kani::any();
+			let salt_len = kani::any_where(|len: &usize| SALT_LENS.contains(len));
+			let data_octets: [u8; DATA] = kani::any();
+			let data_len = kani::any_where(|len: &usize| *len <= DATA);
+
+			let salt = match salt_len {
+				0 => CommitmentSalt::Plain,
+				len => CommitmentSalt::Hiding(HidingSalt(SecretSlice::from(salt_octets[..len].to_vec()))),
+			};
+
+			Self { salt, salt_octets, salt_len, data_octets, data_len }
+		}
+
+		/// The octets of the salt, empty in the plain mode.
+		fn raw_salt(&self) -> &[u8] {
+			&self.salt_octets[..self.salt_len]
+		}
+
+		/// The octets of the data.
+		fn data(&self) -> &[u8] {
+			&self.data_octets[..self.data_len]
+		}
+
+		/// The salt and the data joined with no mode and no length between
+		/// them.
+		fn unframed(&self) -> Joined {
+			let mut joined = Joined::new();
+			joined.push(self.raw_salt());
+			joined.push(self.data());
+			joined
+		}
+	}
+
+	/// A preimage with no length frame: the mode, the salt, and the data.
+	fn without_the_length_frame(salt: &CommitmentSalt, data: &[u8], joined: &mut Joined) {
+		match salt {
+			CommitmentSalt::Plain => joined.push(&[PLAIN_MODE]),
+			CommitmentSalt::Hiding(salt) => salt.with(|salt| {
+				joined.push(&[HIDING_MODE]);
+				joined.push(salt);
+			}),
+		}
+
+		joined.push(data);
+	}
+
+	/// The rule of the preimage, as [`CommitmentSalt::preimage`] and its
+	/// control stream it: two pairs of a salt and data stream the same octets
+	/// exactly when the pairs are equal, so a digest of the preimage binds
+	/// both the salt and the data. An empty salt names the plain mode.
+	fn two_pairs_stream_one_preimage_only_when_equal(preimage: impl Fn(&CommitmentSalt, &[u8], &mut Joined)) {
+		let first = DrawnPair::draw();
+		let second = DrawnPair::draw();
+
+		let mut first_preimage = Joined::new();
+		preimage(&first.salt, first.data(), &mut first_preimage);
+
+		let mut second_preimage = Joined::new();
+		preimage(&second.salt, second.data(), &mut second_preimage);
+
+		let same_pair = first.raw_salt() == second.raw_salt() && first.data() == second.data();
+		let same_preimage = first_preimage.as_slice() == second_preimage.as_slice();
+		let one_run = first.unframed().as_slice() == second.unframed().as_slice();
+
+		kani::cover!(first.salt_len == 0, "a salt of the plain mode");
+		kani::cover!(first.salt_len == MIN_SALT_SIZE, "a salt at the floor");
+		kani::cover!(first.salt_len == MIN_SALT_SIZE + 1, "a salt one octet past the floor");
+		kani::cover!(first.data_len == 0, "no data");
+		kani::cover!(first.data_len == DATA, "the most data");
+		kani::cover!(same_pair, "two equal pairs");
+		kani::cover!(first.salt_len == 0 && second.salt_len != 0, "a plain pair beside a hiding pair");
+		kani::cover!(
+			!same_pair && one_run && first.salt_len != 0 && second.salt_len != 0,
+			"two hiding pairs whose salt and data join to one run"
+		);
+
+		assert!(same_preimage == same_pair);
+
+		core::mem::forget((first, second));
+	}
+
+	/// The preimage that [`CommitmentSalt::preimage`] streams holds the rule
+	/// of [`two_pairs_stream_one_preimage_only_when_equal`]. The compare of
+	/// two preimages loops over at most [`PREIMAGE`] octets, so the unwind
+	/// bound is one more.
+	#[kani::proof]
+	#[kani::unwind(29)]
+	fn each_pair_streams_its_own_preimage() {
+		two_pairs_stream_one_preimage_only_when_equal(|salt: &CommitmentSalt, data: &[u8], joined: &mut Joined| {
+			salt.preimage(data, |part| joined.push(part));
+		});
+	}
+
+	/// The control: a preimage without the length of the salt breaks the
+	/// rule, because a salt that ends in the first octet of the data and a
+	/// salt one octet shorter join to one run.
+	#[kani::proof]
+	#[kani::should_panic]
+	#[kani::unwind(29)]
+	fn a_preimage_without_the_length_frame_breaks_the_rule() {
+		two_pairs_stream_one_preimage_only_when_equal(without_the_length_frame);
+	}
+}

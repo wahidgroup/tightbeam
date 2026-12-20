@@ -640,6 +640,185 @@ mod tests {
 		Ok(())
 	}
 
+	/// Each array of `N` values from 0 to 3, which take two bits each from one
+	/// index.
+	///
+	/// The arrangement reads the order of the values alone, and four values
+	/// reach each order of up to four elements and each tie, so a walk over
+	/// these arrays meets each case of a SET of `N` elements.
+	fn every_draw<const N: usize>() -> impl Iterator<Item = [u8; N]> {
+		(0..1u16 << (2 * N)).map(|index| core::array::from_fn(|place| (index >> (2 * place) & 0b11) as u8))
+	}
+
+	/// The DER of a one-octet OCTET STRING of `value`.
+	fn octet(value: u8) -> Vec<u8> {
+		tlv(Tag::OctetString, &[value])
+	}
+
+	/// The DER of a SET of `elements`, in the order given.
+	fn set_of(elements: &[Vec<u8>]) -> Vec<u8> {
+		tlv(Tag::Set, &elements.concat())
+	}
+
+	/// The DER of a SET of `values`, each a one-octet OCTET STRING, in the
+	/// order given.
+	fn set_of_values(values: &[u8]) -> Vec<u8> {
+		let elements: Vec<Vec<u8>> = values.iter().copied().map(octet).collect();
+		set_of(&elements)
+	}
+
+	/// The arrangement turns `sent` into `ascending`, the same SET with the
+	/// elements of each SET in the ascending order of X.690 § 11.6. `repeats`
+	/// states whether a SET of it holds one element twice, and the SET order
+	/// then admits it exactly when none does.
+	fn is_arranged_into(sent: Vec<u8>, ascending: &[u8], repeats: bool) -> TestResult {
+		let mut arranged = sent;
+		DerAdmission::arrange(&mut arranged)?;
+		assert_eq!(arranged, ascending);
+
+		let admitted = DerAdmission::SetOrder.admit(&arranged).is_ok();
+		assert_eq!(admitted, !repeats);
+		Ok(())
+	}
+
+	/// The arrangement orders every SET of two one-octet values, and the SET
+	/// order admits it when no value repeats.
+	#[test]
+	fn every_set_of_two_is_arranged_and_admitted_without_a_repeat() -> TestResult {
+		for first in 0..=u8::MAX {
+			for second in 0..=u8::MAX {
+				let ascending = set_of_values(&[first.min(second), first.max(second)]);
+				is_arranged_into(set_of_values(&[first, second]), &ascending, first == second)?;
+			}
+		}
+
+		Ok(())
+	}
+
+	/// The arrangement orders every SET of three values of [`every_draw`], and
+	/// the SET order admits it when no value repeats.
+	#[test]
+	fn every_set_of_three_is_arranged_and_admitted_without_a_repeat() -> TestResult {
+		for sent in every_draw::<3>() {
+			let mut values = sent;
+			values.sort_unstable();
+
+			let repeats = values[0] == values[1] || values[1] == values[2];
+			is_arranged_into(set_of_values(&sent), &set_of_values(&values), repeats)?;
+		}
+
+		Ok(())
+	}
+
+	/// The arrangement orders every SET of two SETs of two values of
+	/// [`every_draw`]. It orders each inner SET first, because the order of
+	/// the outer SET reads the encodings of the inner SETs once they are in
+	/// order. The SET order admits it when no SET repeats an element.
+	#[test]
+	fn every_set_of_sets_is_arranged_and_admitted_without_a_repeat() -> TestResult {
+		for [first, second, third, fourth] in every_draw::<4>() {
+			let first_set = (first.min(second), first.max(second));
+			let second_set = (third.min(fourth), third.max(fourth));
+			let (low, high) = (first_set.min(second_set), first_set.max(second_set));
+
+			let ascending = set_of(&[set_of_values(&[low.0, low.1]), set_of_values(&[high.0, high.1])]);
+			let repeats = first == second || third == fourth || first_set == second_set;
+			let sent = set_of(&[set_of_values(&[first, second]), set_of_values(&[third, fourth])]);
+			is_arranged_into(sent, &ascending, repeats)?;
+		}
+
+		Ok(())
+	}
+
+	/// The arrangement orders every SET of a NULL and two values of
+	/// [`every_draw`], with the NULL at each place. The tag of an OCTET
+	/// STRING, `0x04`, sorts before the tag of a NULL, `0x05`, so the longer
+	/// elements go first. The SET order admits it when no value repeats.
+	#[test]
+	fn every_set_with_a_null_is_arranged_and_admitted_without_a_repeat() -> TestResult {
+		let null = tlv(Tag::Null, &[]);
+		for null_at in 0..3 {
+			for [first, second] in every_draw::<2>() {
+				let mut sent = vec![octet(first), octet(second)];
+				sent.insert(null_at, null.clone());
+
+				let ascending = set_of(&[octet(first.min(second)), octet(first.max(second)), null.clone()]);
+				is_arranged_into(set_of(&sent), &ascending, first == second)?;
+			}
+		}
+
+		Ok(())
+	}
+
+	/// The identifier octets that a short input draws, beside the tag that
+	/// each names in one octet (X.690 § 8.1.2): two primitive universal tags,
+	/// the two constructed universal tags, a constructed context-specific tag,
+	/// and two octets of the high-tag-number form, whose tag runs past them.
+	const SHORT_INPUT_TAGS: [(u8, Option<Tag>); 7] = [
+		(0x04, Some(Tag::OctetString)),
+		(0x05, Some(Tag::Null)),
+		(0x30, Some(Tag::Sequence)),
+		(0x31, Some(Tag::Set)),
+		(0xA0, Some(Tag::ContextSpecific { constructed: true, number: TagNumber::N0 })),
+		(0x1F, None),
+		(0xFF, None),
+	];
+
+	/// The length octets that a short input draws (X.690 § 8.1.3): the short
+	/// form from 0 to 4, the indefinite form, the long form of one and of four
+	/// octets, and the reserved octet.
+	const SHORT_INPUT_LENGTHS: [u8; 9] = [0, 1, 2, 3, 4, 0x80, 0x81, 0x84, 0xFF];
+
+	/// Each header of a short input: an identifier octet of
+	/// [`SHORT_INPUT_TAGS`] beside its tag, and a length octet of
+	/// [`SHORT_INPUT_LENGTHS`].
+	fn short_headers() -> impl Iterator<Item = (u8, Option<Tag>, u8)> {
+		SHORT_INPUT_TAGS
+			.into_iter()
+			.flat_map(|(octet, tag)| SHORT_INPUT_LENGTHS.into_iter().map(move |length| (octet, tag, length)))
+	}
+
+	/// The walk on each short input, under each set of rules:
+	///
+	/// - It ends, and its arithmetic does not overflow, since a debug build panics on an overflow.
+	/// - It refuses a child whose contents run past the end of its parent,
+	///   with the [`ErrorKind::Length`] of the child (X.690 § 8.1.1), when the
+	///   parent is a constructed element that fits the input and holds a whole
+	///   child header, and both headers take the short form.
+	///
+	/// A short input holds at most six octets that alternate an identifier
+	/// octet of [`SHORT_INPUT_TAGS`] and a length octet of
+	/// [`SHORT_INPUT_LENGTHS`], which hold each form of a header.
+	#[test]
+	fn the_walk_refuses_each_child_past_its_parent_on_short_input() {
+		// Bit 6 of an identifier octet marks a constructed encoding (X.690
+		// § 8.1.2.5). A header holds the short form when its tag fits the
+		// identifier octet and its length fits the length octet (X.690
+		// § 8.1.2.2, § 8.1.3.4).
+		let constructed = |octet: u8| octet & 0x20 != 0;
+		let short_form = |octet: u8, length: u8| octet & 0x1F != 0x1F && length < 0x80;
+		for (parent, _, parent_len) in short_headers() {
+			for (child, child_tag, child_len) in short_headers() {
+				for (last, _, last_len) in short_headers() {
+					let input = [parent, parent_len, child, child_len, last, last_len];
+					let short = short_form(parent, parent_len) && short_form(child, child_len);
+					let (parent_len, child_len) = (usize::from(parent_len), usize::from(child_len));
+					for len in 0..=input.len() {
+						let parent_fits = constructed(parent) && parent_len >= 2 && 2 + parent_len <= len;
+						let child_past_parent = short && parent_fits && 2 + child_len > parent_len;
+						for rules in [DerAdmission::SetOrder, DerAdmission::Cms] {
+							let verdict = der_refusal(rules.admit(&input[..len]));
+							if child_past_parent {
+								let refusal = child_tag.map(|tag| ErrorKind::Length { tag });
+								assert_eq!(verdict, refusal);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	/// An OCTET STRING is its contents octets in DER.
 	impl Canonical for OctetString {}
 

@@ -37,10 +37,10 @@
 //! ╚════════════════════════════════════════════════════════════════════════╝
 //!
 //!         ┌──────────────────────────────────────────────────────┐
-//!         │  🔐 Security Model: Sign-Then-Encrypt                │
-//!         │  ├─ Hash:    Integrity verification on plaintext     │
-//!         │  ├─ Sign:    Non-repudiation & authentication        │
-//!         │  └─ Encrypt: Confidentiality of transmitted data     │
+//!         │  🔐 Security Model: Commit, Encrypt, Sign            │
+//!         │  ├─ Commit:  Integrity of the plaintext body         │
+//!         │  ├─ Encrypt: Confidentiality of the body             │
+//!         │  └─ Sign:    Non-repudiation of the whole frame      │
 //!         └──────────────────────────────────────────────────────┘
 //!
 //!         ┌──────────────────────────────────────────────────────┐

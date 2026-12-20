@@ -1311,10 +1311,12 @@ The built-in store, public-key pinning, the hive's peer list gate, and the key i
   - A session reads its peer's key under it, and the hive's circuit breaker keys on that key.
 - An outside crate brings the decoder of its own curve. [docs/handshake.md](docs/handshake.md#key-identity) states the whole rule.
 
-A store resolves a `SignerInfo` by its `sid`:
+A store resolves a `SignerInfo` by its `sid`, under the one form that names each certificate:
 
 - A `subjectKeyIdentifier` resolves through the extension of each certificate it holds.
-- An `issuerAndSerialNumber` resolves through the issuer and serial number.
+- An `issuerAndSerialNumber` resolves through the issuer and serial number of a certificate that carries no subjectKeyIdentifier.
+
+Each per-signer limit keys on the `sid`, so the one form holds each signer to one limit.
 
 Every certificate that tightbeam creates carries a subjectKeyIdentifier by [RFC 7093][rfc7093] §2 method 1: the leftmost 160 bits of the SHA-256 of the subjectPublicKey BIT STRING value. A certificate it issues also carries the authorityKeyIdentifier of its issuer.
 

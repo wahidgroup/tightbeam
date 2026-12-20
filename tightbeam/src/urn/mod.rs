@@ -227,14 +227,12 @@ impl<'a> Urn<'a> {
 
 		Self::validate_nid(self.nid.as_ref())?;
 
-		// 1. Read the NSS with the grammar of the spec, then run the steps that
-		//    the builder runs under it.
+		// 1. Read the NSS with the grammar of the spec, then run the steps that the builder runs under it.
 		let mut components = S::components(self.nss.as_ref())?;
 		S::transform(&mut components);
 		S::validate(&components)?;
 
-		// 2. Refuse a parse, or a form of the NSS, that the spec builds
-		//    otherwise.
+		// 2. Refuse a parse, or a form of the NSS, that the spec builds otherwise.
 		let rebuilt = S::build_nss(&components)?;
 		if rebuilt.as_ref() != self.nss.as_ref() {
 			return Err(UrnValidationError::NssMismatch);
@@ -599,15 +597,13 @@ impl<'a> OptionalComponents<'a> {
 			return Ok(None);
 		}
 
-		// 1. The f-component runs from the first `#` to the end, because no
-		//    other component admits a `#`.
+		// 1. The f-component runs from the first `#` to the end, because no other component admits a `#`.
 		let (rq_components, f_component) = match tail.split_once('#') {
 			Some((rq_components, f_component)) => (rq_components, Some(f_component)),
 			None => (tail, None),
 		};
 
-		// 2. The first `?=` ends the r-component and starts the q-component
-		//    (RFC 8141 § 2.3.1).
+		// 2. The first `?=` ends the r-component and starts the q-component (RFC 8141 § 2.3.1).
 		let (r_part, q_component) = match rq_components.split_once("?=") {
 			Some((r_part, q_component)) => (r_part, Some(q_component)),
 			None => (rq_components, None),
@@ -1134,6 +1130,44 @@ mod tests {
 			scoped_ipv6 => ("[fe80::1%eth0]:9000", "%5Bfe80::1%25eth0%5D:9000"),
 			path => ("unix/tmp/a b", "unix/tmp/a%20b"),
 			non_ascii => ("h\u{f4}te:1", "h%C3%B4te:1"),
+		}
+	}
+
+	/// The NSS text that the colony writes round-trips: [`NssText::decoded`]
+	/// reads the text that [`NssText::encode`] writes for `text` back as the
+	/// octets of `text`.
+	#[cfg(feature = "colony")]
+	fn reads_back(text: &str) {
+		let written = NssText::encode(text);
+		let decoded = NssText::segment(&written).decoded();
+		assert_eq!(decoded.as_ref(), text.as_bytes(), "{text:?} written as {written:?}");
+	}
+
+	/// Each ASCII text of at most three octets reads back, so each octet the
+	/// writer keeps, each triplet it writes, and each `%` followed by two hex
+	/// digits in the text round-trips.
+	#[cfg(feature = "colony")]
+	#[test]
+	fn each_written_ascii_text_reads_back_as_its_text() {
+		let mut text = String::with_capacity(3);
+		for len in 0..=3u32 {
+			for index in 0..128u32.pow(len) {
+				text.clear();
+				let octets = (0..len).map(|place| (index / 128u32.pow(place) % 128) as u8);
+				text.extend(octets.map(char::from));
+				reads_back(&text);
+			}
+		}
+	}
+
+	/// Each character reads back as its UTF-8 octets, so each octet past `0x7F`
+	/// round-trips through a triplet whose first hex digit is 8 to F.
+	#[cfg(feature = "colony")]
+	#[test]
+	fn each_written_character_reads_back_as_its_octets() {
+		let mut octets = [0; 4];
+		for character in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+			reads_back(character.encode_utf8(&mut octets));
 		}
 	}
 }

@@ -38,6 +38,8 @@ pub mod fault;
 pub mod fmea;
 #[cfg(feature = "testing-fuzz")]
 pub mod fuzz;
+#[cfg(all(test, tightbeam_loom))]
+pub(crate) mod loom_model;
 #[cfg(all(feature = "testing-fuzz", feature = "colony"))]
 pub mod routes;
 #[cfg(feature = "testing-timing")]

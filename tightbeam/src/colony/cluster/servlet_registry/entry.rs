@@ -1,7 +1,12 @@
 use core::num::NonZeroU32;
 use core::str::{from_utf8, FromStr};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+
+#[cfg(not(all(test, tightbeam_loom)))]
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+#[cfg(all(test, tightbeam_loom))]
+use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::basis_points::BasisPoints;
 use crate::cms::signed_data::SignerIdentifier;
@@ -814,5 +819,96 @@ impl Clone for ServletEntry {
 			trial_count: AtomicU32::new(self.trial_count.load(Ordering::Relaxed)),
 			abandonment_limit: self.abandonment_limit,
 		}
+	}
+}
+
+/// The loom models of the route counters. The selection paths update one
+/// entry under the read lock of the registry, so these updates race.
+#[cfg(all(test, tightbeam_loom))]
+mod loom_models {
+	use std::collections::HashSet;
+
+	use loom::thread::{self, JoinHandle};
+
+	use super::*;
+	use crate::colony::cluster::{DEFAULT_ABANDONMENT_LIMIT, DEFAULT_INITIAL_PHEROMONE};
+	use crate::testing::loom_model::{joined, outcomes_of};
+
+	/// The quality of each reinforcement under test.
+	const QUALITY: u64 = 500;
+
+	/// The evaporation rate under test, which takes half of the level.
+	const HALF: BasisPoints = crate::bps!(5000);
+
+	/// The level that `level` rises to on a reinforcement of [`QUALITY`],
+	/// which stops at [`MAX_PHEROMONE`].
+	fn boosted(level: u64) -> u64 {
+		level.saturating_add(QUALITY).min(MAX_PHEROMONE)
+	}
+
+	/// The level that `level` keeps when an evaporation at [`HALF`] takes half
+	/// of it, rounded down.
+	fn halved(level: u64) -> u64 {
+		level - level / 2
+	}
+
+	/// The two levels that a reinforcement and an evaporation reach from
+	/// `level`, one for each order of the two.
+	fn either_order(level: u64) -> HashSet<u64> {
+		HashSet::from([halved(boosted(level)), boosted(halved(level))])
+	}
+
+	/// A peer route at the default pheromone and abandonment limit, with
+	/// `trials` failures counted, which the model threads share.
+	fn shared_route(trials: u32) -> Arc<ServletEntry> {
+		let route = ServletEntry::peer_fixture(b"ping", b"peer", "192.0.2.7:9000");
+		Arc::new(route.with_trials(trials))
+	}
+
+	/// Runs `step` on `route` on a new thread.
+	fn spawn_on<T: 'static>(
+		route: &Arc<ServletEntry>,
+		step: impl FnOnce(&ServletEntry) -> T + 'static,
+	) -> JoinHandle<T> {
+		let route = Arc::clone(route);
+		thread::spawn(move || step(&route))
+	}
+
+	/// Three failures race from one below the abandonment limit. Each sets a
+	/// count of its own, so exactly one of them reports the limit, and the
+	/// count ends two past the limit.
+	#[test]
+	fn racing_failures_from_one_below_the_limit_report_it_once() {
+		loom::model(|| {
+			let limit = DEFAULT_ABANDONMENT_LIMIT.get();
+			let route = shared_route(limit - 1);
+			let first = spawn_on(&route, ServletEntry::weaken_to_limit);
+			let second = spawn_on(&route, ServletEntry::weaken_to_limit);
+			let here = route.weaken_to_limit();
+
+			let reports = [here, joined(first), joined(second)];
+			let at_limit = reports.iter().filter(|reported| **reported).count();
+			assert_eq!(at_limit, 1);
+			assert_eq!(route.trial_count(), limit + 2);
+		});
+	}
+
+	/// A reinforcement races an evaporation. The level ends where one order of
+	/// the two leaves it, and the race reaches both orders.
+	#[test]
+	fn a_reinforcement_racing_an_evaporation_ends_in_one_order() {
+		let outcomes = outcomes_of(|| {
+			let route = shared_route(2);
+			let evaporating = spawn_on(&route, |entry| entry.evaporate(HALF));
+
+			route.reinforce(QUALITY);
+			joined(evaporating);
+
+			let level = route.pheromone_level();
+			assert!(either_order(DEFAULT_INITIAL_PHEROMONE).contains(&level));
+			level
+		});
+
+		assert_eq!(outcomes, either_order(DEFAULT_INITIAL_PHEROMONE));
 	}
 }
