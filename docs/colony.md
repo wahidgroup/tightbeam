@@ -253,11 +253,13 @@ These errors come from the trait:
 
 A drain takes five steps:
 
-1. The hive refuses every later command but the heartbeat, and stops its background beats.
+1. The hive refuses every later command but the heartbeat, and stops its scaling loop and its scaling fan-outs.
 2. It waits until no command is in flight, or until the drain timeout passes.
 3. Each servlet drains through `ServletBox::drain_boxed` within what remains of the timeout.
 4. A servlet that still drains when the timeout passes drops unfinished.
 5. The hive announces its empty slate, so gateways retire its routes, and records each gateway's answer as `HIVE_REREGISTERED`.
+
+The re-announce beat runs until the hive stops, so a gateway that refuses the empty slate of the drain takes it at a later beat.
 
 ### `HiveConfig`
 

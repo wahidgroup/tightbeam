@@ -8,7 +8,7 @@
 //! - The hive installs or removes one route and sends an update that names that
 //!   route, sends its slate of both routes in a beat, or drains.
 //! - Each frame takes the next order of the hive, and the network delivers any frame in flight.
-//! - While the hive runs, it answers the refusal of a frame with its slate.
+//! - The hive answers the refusal of a frame with its slate, and a drained hive still beats.
 //! - The lease of a drained hive ends at the gateway, which keeps its order as a tombstone.
 //!
 //! The properties hold over every state:
@@ -109,7 +109,7 @@ enum Step {
 	Toggle(usize),
 	/// The hive sends its slate.
 	Beat,
-	/// The hive removes its routes, sends its empty slate, and stops.
+	/// The hive removes its routes and sends its empty slate.
 	Drain,
 	/// The lease of the drained hive ends at the gateway.
 	Retire,
@@ -282,8 +282,14 @@ impl Network {
 	}
 
 	/// Whether the hive may send a frame of its budget.
+	fn may_send(&self) -> bool {
+		self.sent < BUDGET
+	}
+
+	/// Whether the hive may change a route: it has not drained, and it may
+	/// send.
 	fn runs(&self) -> bool {
-		!self.drained && self.sent < BUDGET
+		!self.drained && self.may_send()
 	}
 
 	/// Puts `body` in flight at the next order of the hive.
@@ -329,7 +335,7 @@ impl Network {
 		}
 	}
 
-	/// The network delivers the frame in flight at `place`, and a running hive
+	/// The network delivers the frame in flight at `place`, and the hive
 	/// answers its refusal with its slate.
 	///
 	/// A refused update falls back to the slate. A gateway that refuses a slate
@@ -348,7 +354,7 @@ impl Network {
 			Err(_refused) => true,
 		};
 		let answers = frame.body.is_an_update() || self.rules.resends_a_refused_slate;
-		if refused && answers && !self.drained {
+		if refused && answers {
 			self.send(Body::Slate(self.hive));
 		}
 	}
@@ -392,7 +398,7 @@ impl Model for Network {
 				self.hive[route] = install;
 				self.spend(Body::Update { route, install });
 			}
-			Step::Beat if self.runs() => self.spend(Body::Slate(self.hive)),
+			Step::Beat if self.may_send() => self.spend(Body::Slate(self.hive)),
 			Step::Drain if !self.drained => {
 				self.hive = [false; 2];
 				self.drained = true;

@@ -2067,6 +2067,61 @@ async fn a_restarted_hive_behind_its_last_order_lands_its_drain_on_a_retry() -> 
 	Ok(())
 }
 
+/// The beat interval of the restarted hive whose notify retry is spent, a
+/// span that no other loop of the hive sleeps on its clock.
+const RESTART_BEAT: Duration = Duration::from_millis(3_500);
+
+/// A hive that restarts with its clock behind the order of its last frame, by
+/// more than its notify retry covers, ends its drain answered `Aborted`. The
+/// re-announce beat runs past the drain, so the gateway takes the emptied
+/// slate once the clock of the hive passes that order (CWE-362).
+#[tokio::test]
+async fn a_restarted_hive_past_its_retry_lands_its_drained_slate_at_a_beat() -> TestResult {
+	let certs = cluster_certs();
+	let cluster = start_cluster(&TraceCollector::new(), ClusterConfig::new(certs.cluster_tls())).await?;
+
+	let trace = TraceCollector::new();
+	let clock = Arc::new(ParkingClock::default());
+	let no_retry = RestartExponentialBackoff { max_attempts: 0, base_delay: RESTART_RETRY, jitter: None };
+	let mut hive_conf = hive_tls_config(&certs);
+	hive_conf.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+	hive_conf.control.notify_retry = Arc::new(no_retry);
+	hive_conf.control.reregister_interval = Some(RESTART_BEAT);
+
+	let mut hive = ClusterTestHive::new(Some(hive_conf))?;
+	hive.establish(Arc::new(trace.share())).await?;
+
+	let hive_addr = hive.addr().ok_or(TightBeamError::NotEstablished)?.to_string();
+	let last_order = clock.unix().saturating_add(EARLIER_RUN_AHEAD);
+	let request = registration_request(&hive_addr);
+	let earlier = signed_control_frame_with_order(&certs.key, b"earlier-run", request, last_order.get()).await?;
+	let mut client = connect_cluster(&certs, cluster.addr()).await?;
+	emit_frame(&mut client, earlier).await?;
+
+	let registered = hive.register_with_cluster(cluster.addr()).await?;
+
+	hive.drain().await?;
+
+	let drained = recorded_values(&trace, events::HIVE_REREGISTERED);
+
+	// The beat sleeps from the establish, so its next announcement takes an
+	// order past the order of the earlier run.
+	clock.parked(RESTART_BEAT).await;
+	clock.advance(RESTART_BEAT);
+
+	let beat = || trace.recorded(events::HIVE_REREGISTERED) >= 1;
+	poll_until(50, Duration::from_millis(20), beat).await;
+
+	hive.stop();
+	cluster.stop();
+
+	let at_beat = recorded_values(&trace, events::HIVE_REREGISTERED);
+	let aborted = vec![Some(AssertionValue::TransitStatus(TransitStatus::Aborted))];
+	let landed = vec![Some(AssertionValue::TransitStatus(TransitStatus::Ok))];
+	assert_eq!((registered.status, drained, at_beat), (TransitStatus::Aborted, aborted, landed));
+	Ok(())
+}
+
 /// An address update that names a hive outside the namespace refuses with its
 /// cause in the label, so the trail tells a foreign identity from a refused
 /// route (CWE-778).

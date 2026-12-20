@@ -225,8 +225,9 @@ where
 
 	/// Runs the anti-entropy beat that re-announces the slate on an interval.
 	///
-	/// The beat ends once the hive drains, so the hive stops its
-	/// advertisements, and the drain announces its emptied slate once.
+	/// The beat runs until the hive stops. A drained hive announces its
+	/// emptied slate at each beat, so a gateway that refused the announcement
+	/// of the drain retires the routes of the hive at a later beat.
 	pub fn spawn_reregister(&self) -> rt::JoinHandle {
 		let link = self.clone();
 		rt::spawn(async move {
