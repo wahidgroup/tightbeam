@@ -647,24 +647,93 @@ mod tests {
 }
 
 /// Code proofs of the rapid-cancel window, which `cargo kani` runs over every
-/// keepalive interval and elapsed time of whole milliseconds up to `u32::MAX`.
+/// read deadline and elapsed time of whole nanoseconds up to `u64::MAX`.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
+	use crate::clock::UnixMillis;
+	use crate::marker::MaybeSendFuture;
 
-	/// A cancel is rapid exactly when it comes before the keepalive interval
-	/// and before [`MUX_RAPID_CANCEL_WINDOW`].
+	/// A clock that the rule reads no instant from. Its unix reading is the
+	/// epoch, and each of its sleeps ends at once.
+	#[derive(Debug)]
+	struct StillClock;
+
+	impl Clock for StillClock {
+		fn unix(&self) -> UnixMillis {
+			UnixMillis::new(0)
+		}
+
+		fn monotonic(&self) -> MonotonicInstant {
+			unreachable!("the rule reads no instant")
+		}
+
+		fn sleep(&self, _span: Duration) -> MaybeSendFuture<'_, ()> {
+			Box::pin(core::future::ready(()))
+		}
+
+		fn timing(&self) -> Timing {
+			Timing::Parks
+		}
+	}
+
+	/// The rule of the rapid-cancel window of a pace, from the doc of
+	/// [`Pulse::is_rapid_since`], as the window and its control decide it. A
+	/// cancel `elapsed` after the start of its stream is rapid exactly when
+	/// each of these holds:
+	///
+	/// - It comes before [`MUX_RAPID_CANCEL_WINDOW`].
+	/// - It comes before the keepalive interval. The interval is a share of the
+	///   read deadline in whole nanoseconds, one of
+	///   [`KEEPALIVE_PROBES_PER_DEADLINE`], or the whole deadline when that
+	///   share is zero.
+	///
+	/// Kani reads no instant of a standard library clock, so the rule starts
+	/// from the span that the clock read yields.
+	fn rapid_inside_a_share_of_the_deadline(rapid: impl Fn(&Pulse, Duration) -> bool) {
+		let deadline_nanos: u64 = kani::any();
+		let elapsed_nanos: u64 = kani::any();
+		let clock: Arc<dyn Clock> = Arc::new(StillClock);
+		let pulse = Pulse { clock, deadline: Duration::from_nanos(deadline_nanos) };
+		let elapsed = Duration::from_nanos(elapsed_nanos);
+
+		let probes = u128::from(KEEPALIVE_PROBES_PER_DEADLINE);
+		let (deadline, since) = (u128::from(deadline_nanos), u128::from(elapsed_nanos));
+		let before_interval = if deadline < probes {
+			since < deadline
+		} else {
+			(since + 1) * probes <= deadline
+		};
+
+		let before_window = since < MUX_RAPID_CANCEL_WINDOW.as_nanos();
+
+		kani::cover!(
+			before_window && before_interval && (since + 2) * probes > deadline,
+			"the last nanosecond before the interval"
+		);
+		kani::cover!(
+			before_interval && since + 1 == MUX_RAPID_CANCEL_WINDOW.as_nanos(),
+			"the last nanosecond before the window"
+		);
+		kani::cover!(before_window && !before_interval, "a cancel past a short interval");
+		kani::cover!(before_interval && !before_window, "a cancel past the window");
+		kani::cover!(before_interval && deadline < probes, "a deadline of less than one share");
+
+		let is_rapid = rapid(&pulse, elapsed);
+		assert!(is_rapid == (before_interval && before_window));
+	}
+
+	/// The window of a pace holds the rule of
+	/// [`rapid_inside_a_share_of_the_deadline`].
 	#[kani::proof]
 	fn a_cancel_is_rapid_exactly_inside_the_window() {
-		let interval = Duration::from_millis(kani::any::<u32>().into());
-		let elapsed = Duration::from_millis(kani::any::<u32>().into());
+		rapid_inside_a_share_of_the_deadline(|pulse, elapsed| Pulse::is_rapid(elapsed, pulse.interval()));
+	}
 
-		let rapid = Pulse::is_rapid(elapsed, interval);
-
-		kani::cover!(rapid, "a cancel inside the window is rapid");
-		kani::cover!(!rapid && elapsed < MUX_RAPID_CANCEL_WINDOW, "a short interval ends the window");
-		kani::cover!(!rapid && elapsed < interval, "a cancel past the window is not rapid");
-
-		assert!(rapid == (elapsed < interval && elapsed < MUX_RAPID_CANCEL_WINDOW));
+	/// The control: a window with no cap breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_window_with_no_cap_breaks_the_rule() {
+		rapid_inside_a_share_of_the_deadline(|pulse: &Pulse, elapsed: Duration| elapsed < pulse.interval());
 	}
 }

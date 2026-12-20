@@ -164,7 +164,7 @@ proofs: setup
 	@echo "Running the code proofs..."
 	@mkdir -p target
 	cargo kani --lib --package tightbeam-rs --no-default-features --features "$(PROOF_FEATURES)" \
-		>target/kani.log 2>&1; status=$$?; cat target/kani.log; exit $$status
+		-Z unstable-options --harness-timeout 30m >target/kani.log 2>&1; status=$$?; cat target/kani.log; exit $$status
 	@awk '/cover properties satisfied/ && $$2 != $$4 { print; bad = 1 } END { exit bad }' target/kani.log
 
 bench:

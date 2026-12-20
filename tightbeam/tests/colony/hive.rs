@@ -44,7 +44,7 @@ use tightbeam::{
 #[cfg(feature = "instrument")]
 use tightbeam::colony::servlet::UtilizationGauge;
 
-use crate::common::hive::{anonymous_hive_tls, servlet_urn};
+use crate::common::hive::{anonymous_hive_tls, issue_order, servlet_urn};
 use crate::common::poll::{joined, poll_until};
 use crate::common::result::TestResult;
 use crate::common::security::{
@@ -249,7 +249,8 @@ where
 		.build()
 }
 
-/// A [`command_frame_with_order`] frame issued at the time of the call.
+/// A [`command_frame_with_order`] frame issued at the time of the call, at an
+/// order of its own.
 ///
 /// # Errors
 ///
@@ -259,7 +260,7 @@ where
 	M: Message + CheckDigestOid<Sha3_256>,
 {
 	let id = id.as_ref();
-	command_frame_with_order(id, cmd, UnixMillis::now().get())
+	command_frame_with_order(id, cmd, issue_order())
 }
 
 /// Builds a manage command frame with a stop request. Each call site

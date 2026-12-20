@@ -1393,6 +1393,13 @@ mod tests {
 		use crate::crypto::sign::ecdsa::Secp256k1Signature;
 		use crate::testing::fixtures::RecentNote;
 
+		#[cfg(feature = "zstd")]
+		use crate::crypto::aead::Aes256GcmOid;
+		#[cfg(feature = "zstd")]
+		use crate::testing::SeededStream;
+		#[cfg(feature = "zstd")]
+		use crate::MessagePriority;
+
 		use super::*;
 
 		/// The requirement constants of a message type: whether it requires a
@@ -1559,6 +1566,88 @@ mod tests {
 					RequirementError::Version((Version::V1, Version::V2).into()),
 				),
 			}
+		}
+
+		/// A note whose type sets each requirement, in a frame of V2 or later.
+		#[cfg(feature = "zstd")]
+		#[derive(Beamable, Clone, Debug, PartialEq, crate::der::Sequence)]
+		#[beam(
+			confidential,
+			nonrepudiable,
+			compressed,
+			message_integrity,
+			frame_integrity,
+			prioritized,
+			min_version = "V2"
+		)]
+		struct GuardedNote {
+			content: String,
+		}
+
+		/// Returns a V2 builder of `message` that holds the call that meets
+		/// each requirement of `setup`.
+		#[cfg(feature = "zstd")]
+		fn set_up<T>(message: T, setup: &[Requirement]) -> FrameBuilder<T>
+		where
+			T: Message + CheckAeadOid<Aes256GcmOid> + CheckSignatureOid<Secp256k1Signature> + CheckDigestOid<Sha3_256>,
+		{
+			let builder = FrameBuilder::<T>::from(Version::V2)
+				.with_id("guarded")
+				.with_order(1)
+				.with_message(message);
+
+			setup
+				.iter()
+				.fold(builder.with_rng(SeededStream(0)), |builder, requirement| match requirement {
+					Requirement::Confidentiality => builder.with_encryptor(TestKey::insecure_fixed_cipher().1),
+					Requirement::NonRepudiation => {
+						let signer = TestIdentity::certified(TestKey::insecure_fixed_signing());
+						builder.with_signer::<Secp256k1Signature, _>(signer)
+					}
+					Requirement::Compression => builder.with_compression(ZstdCompression::default()),
+					Requirement::MessageIntegrity => builder.with_message_hasher::<Sha3_256>([]),
+					Requirement::FrameIntegrity => builder.with_witness_hasher::<Sha3_256>(),
+					Requirement::Priority => builder.with_priority(MessagePriority::LowLatency),
+				})
+		}
+
+		/// Over every subset of the six builder calls, the build of a type that
+		/// sets each requirement and the typed decode of a frame of a type that
+		/// sets none agree. Each refuses exactly when a call is missing, and
+		/// names the first missing call in the order of [`Requirement::ALL`]. A
+		/// frame that the build accepts meets each requirement of its type.
+		#[cfg(feature = "zstd")]
+		#[test]
+		fn a_build_and_a_typed_decode_refuse_a_missing_protection_alike() -> TestResult {
+			for subset in 0..1u8 << Requirement::ALL.len() {
+				let held = |at: usize| subset & 1 << at != 0;
+				let setup: Vec<Requirement> = Requirement::ALL
+					.into_iter()
+					.enumerate()
+					.filter(|(at, _)| held(*at))
+					.map(|(_, met)| met)
+					.collect();
+
+				let missing = Requirement::ALL.into_iter().find(|requirement| !setup.contains(requirement));
+				let guarded = set_up(GuardedNote { content: "guarded".into() }, &setup).build();
+				let refusal = match &guarded {
+					Err(TightBeamError::MissingProtection { marker, call }) => Some((*marker, *call)),
+					_ => None,
+				};
+
+				let plain = set_up(TestMessage::sample(None), &setup).build()?;
+				assert_eq!(guarded.is_ok(), missing.is_none());
+				assert_eq!(refusal, missing.map(|missing| (missing.marker(), missing.builder_call())));
+				assert_eq!(
+					plain.validate_for::<GuardedNote>().err(),
+					missing.map(RequirementError::Unprotected)
+				);
+				if let Ok(frame) = guarded {
+					frame.validate_for::<GuardedNote>()?;
+				}
+			}
+
+			Ok(())
 		}
 	}
 }

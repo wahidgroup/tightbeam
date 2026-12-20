@@ -146,3 +146,8 @@ syn = { version = "=2.0.119", features = ["full", "derive"] }
 ## Fuzzing dependencies
 afl = { version = "=0.17.1" }
 proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
+
+# The model searches of the test suite run real crypto on each step, and the
+# crypto crates run about five times faster built with optimization.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1138,44 +1138,89 @@ mod tests {
 }
 
 /// Code proofs of the cancel budget against Rapid Reset (CVE-2023-44487),
-/// which `cargo kani` runs over every budget up to 3 and every run of five
-/// cancels.
+/// which `cargo kani` runs over every budget, every count of rapid cancels
+/// that passed, and every cancel from there.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
 
-	/// From a budget of `start`, the first `start` rapid cancels pass, the
-	/// next one is refused, and a cancel that is not rapid spends nothing.
-	#[kani::proof]
-	#[kani::unwind(6)]
-	fn the_budget_refuses_the_first_rapid_cancel_past_it() {
-		let start = kani::any_where(|start: &u32| *start <= 3);
-		let mut budget = CancelBudget(start);
-		let mut rapid_cancels = 0;
+	/// Whether `budget` accounts for each rapid cancel that passed: the budget
+	/// that is left and the `passed` rapid cancels add up to `start`, the
+	/// budget that the connection begins with.
+	fn accounts_for_each_rapid_cancel(start: u32, budget: CancelBudget, passed: u64) -> bool {
+		let CancelBudget(left) = budget;
+		u128::from(left) + u128::from(passed) == u128::from(start)
+	}
 
-		kani::cover!(start == 3, "the largest budget");
+	/// The rule of the cancel budget over one cancel from any budget and any
+	/// count of rapid cancels that passed, as [`CancelBudget::after`] and its
+	/// control decide it:
+	///
+	/// - A cancel that is not rapid passes and spends nothing.
+	/// - A rapid cancel passes and spends one while fewer rapid cancels passed than the budget allows.
+	/// - The rapid cancel that finds the count at the budget is refused.
+	///
+	/// A cancel that passes keeps the budget accounting for each rapid cancel.
+	/// So over any run of cancels, the rapid cancels that pass stay at or below
+	/// the budget, and the first rapid cancel past it is refused.
+	fn no_rapid_cancel_passes_past_the_budget(after: impl Fn(CancelBudget, bool) -> Result<CancelBudget, CancelAbuse>) {
+		let start: u32 = kani::any();
+		let left: u32 = kani::any();
+		let passed: u32 = kani::any();
+		let rapid: bool = kani::any();
+
+		kani::assume(accounts_for_each_rapid_cancel(start, CancelBudget(left), u64::from(passed)));
+
+		let refused = rapid && passed == start;
+		let passed_after = u64::from(passed) + u64::from(rapid);
+
 		kani::cover!(start == 0, "an empty budget");
+		kani::cover!(start == u32::MAX, "the largest budget");
+		kani::cover!(!rapid && passed < start, "a cancel that is not rapid inside the budget");
+		kani::cover!(!rapid && passed == start, "a cancel that is not rapid at a spent budget");
+		kani::cover!(rapid && passed == 0 && start > 0, "the first rapid cancel of a budget");
+		kani::cover!(
+			rapid && passed_after == u64::from(start),
+			"the last rapid cancel inside the budget"
+		);
+		kani::cover!(refused, "a rapid cancel past the budget");
 
-		for _ in 0..5 {
-			let rapid: bool = kani::any();
-
-			rapid_cancels += u32::from(rapid);
-
-			match budget.after(rapid) {
-				Ok(next) => {
-					kani::cover!(rapid, "a rapid cancel inside the budget passes");
-					kani::cover!(!rapid, "a cancel that is not rapid passes");
-
-					assert!(rapid_cancels <= start);
-					budget = next;
-				}
-				Err(CancelAbuse) => {
-					kani::cover!(true, "a rapid cancel past the budget is refused");
-
-					assert!(rapid && rapid_cancels == start + 1);
-					return;
-				}
+		let cancel = after(CancelBudget(left), rapid);
+		match cancel {
+			Ok(budget) => {
+				assert!(!refused);
+				assert!(accounts_for_each_rapid_cancel(start, budget, passed_after));
+				assert!(passed_after <= u64::from(start));
 			}
+			Err(CancelAbuse) => assert!(refused),
 		}
+	}
+
+	/// The cancel budget of a responder holds the rule of
+	/// [`no_rapid_cancel_passes_past_the_budget`].
+	#[kani::proof]
+	fn the_budget_refuses_the_first_rapid_cancel_past_it() {
+		no_rapid_cancel_passes_past_the_budget(CancelBudget::after);
+	}
+
+	/// A responder starts its cancel budget at any budget with no rapid cancel
+	/// passed, as [`MuxResponder::new`] and [`MuxResponder::set_cancel_budget`]
+	/// build it. So its start holds the rule of
+	/// [`no_rapid_cancel_passes_past_the_budget`].
+	#[kani::proof]
+	fn a_budget_starts_with_no_rapid_cancel_spent() {
+		let start: u32 = kani::any();
+		assert!(accounts_for_each_rapid_cancel(start, CancelBudget(start), 0));
+	}
+
+	/// The control: a budget that saturates at zero, and so passes each rapid
+	/// cancel past it, breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_budget_that_saturates_at_zero_breaks_the_rule() {
+		no_rapid_cancel_passes_past_the_budget(|budget: CancelBudget, rapid: bool| {
+			let CancelBudget(left) = budget;
+			Ok(CancelBudget(left.saturating_sub(u32::from(rapid))))
+		});
 	}
 }

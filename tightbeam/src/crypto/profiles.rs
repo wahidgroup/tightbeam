@@ -1197,10 +1197,31 @@ mod proofs {
 		assert!(smaller < 160 || usize::from(rating.bits()) * 2 <= smaller);
 	}
 
-	/// The default floor admits a profile exactly when each part meets its
-	/// floor, so no part below the floor passes on the strength of another.
-	#[kani::proof]
-	fn the_default_floor_admits_a_profile_whose_every_part_meets_it() {
+	/// The rule of the default floor, from its requirements and Table 2 of
+	/// NIST SP 800-57 Part 1 Rev. 5, as [`DefaultStrengthFloor`] and its
+	/// control decide it. A profile passes exactly when each of these holds:
+	///
+	/// - The AEAD key holds 256 bits or more.
+	/// - The digest output holds 256 bits or more.
+	/// - The key exchange rates 128 bits or more. An elliptic-curve exchange
+	///   rates by the order of its base point, and any other exchange rates a
+	///   row of the table.
+	///
+	/// So a curve whose order holds fewer than 256 bits, as P-192 and P-224
+	/// do, falls below the floor, and no part below the floor passes on the
+	/// strength of another.
+	fn passes_at_256_bit_keys_and_a_128_bit_exchange(floor: impl Fn(&ProfileStrength) -> bool) {
+		let aead_key_bytes: usize = kani::any();
+		let digest_bytes: usize = kani::any();
+		let order_bits: usize = kani::any();
+		let row = ROWS[kani::any_where(|at: &usize| *at < ROWS.len())];
+		let elliptic = kani::any();
+		let key_exchange = if elliptic {
+			SecurityStrength::of_ecc_order(order_bits)
+		} else {
+			row
+		};
+
 		let descriptor = SecurityProfileDesc {
 			digest: None,
 			aead: None,
@@ -1209,33 +1230,51 @@ mod proofs {
 			key_exchange: None,
 			key_wrap: None,
 		};
-		let strength = ProfileStrength {
-			descriptor,
-			aead_key_bytes: kani::any(),
-			digest_bytes: kani::any(),
-			key_exchange: SecurityStrength(kani::any()),
+
+		let strength = ProfileStrength { descriptor, aead_key_bytes, digest_bytes, key_exchange };
+		let holds_256_bits = |bytes: usize| bytes.checked_mul(8).is_none_or(|bits| bits >= 256);
+		let keys_pass = holds_256_bits(aead_key_bytes) && holds_256_bits(digest_bytes);
+		let exchange_passes = if elliptic {
+			order_bits >= 256
+		} else {
+			row.bits() >= 128
 		};
 
-		let aead_meets = strength.aead_key_bytes >= 32;
-		let digest_meets = strength.digest_bytes >= 32;
-		let exchange_meets = strength.key_exchange >= SecurityStrength::BITS_128;
-		let every_part_meets = aead_meets && digest_meets && exchange_meets;
-		let admitted = DefaultStrengthFloor.meets_floor(&strength);
-
-		kani::cover!(admitted, "a profile that meets the floor is admitted");
+		kani::cover!(keys_pass && elliptic && order_bits == 256, "a curve of a 256-bit order");
+		kani::cover!(keys_pass && elliptic && order_bits == 255, "a curve of a 255-bit order");
 		kani::cover!(
-			!admitted && !aead_meets && digest_meets && exchange_meets,
-			"a short aead key alone fails the floor"
+			keys_pass && !elliptic && row == SecurityStrength::BITS_112,
+			"an exchange of 112 bits"
 		);
 		kani::cover!(
-			!admitted && aead_meets && !digest_meets && exchange_meets,
-			"a short digest alone fails the floor"
+			aead_key_bytes == 31 && digest_bytes == 32 && exchange_passes,
+			"a 248-bit AEAD key"
 		);
 		kani::cover!(
-			!admitted && aead_meets && digest_meets && !exchange_meets,
-			"a weak key exchange alone fails the floor"
+			aead_key_bytes == 32 && digest_bytes == 31 && exchange_passes,
+			"a 248-bit digest"
 		);
 
-		assert!(admitted == every_part_meets);
+		let passes = floor(&strength);
+
+		assert!(passes == (keys_pass && exchange_passes));
+	}
+
+	/// The default floor holds the rule of
+	/// [`passes_at_256_bit_keys_and_a_128_bit_exchange`].
+	#[kani::proof]
+	fn the_default_floor_admits_a_profile_whose_every_part_meets_it() {
+		passes_at_256_bit_keys_and_a_128_bit_exchange(|strength| DefaultStrengthFloor.meets_floor(strength));
+	}
+
+	/// The control: a floor that admits a key exchange of 112 bits, the least
+	/// strength that applies protection, admits P-224 and breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_floor_at_112_bits_breaks_the_rule() {
+		passes_at_256_bit_keys_and_a_128_bit_exchange(|strength: &ProfileStrength| {
+			let keys_meet = strength.aead_key_bytes >= 32 && strength.digest_bytes >= 32;
+			keys_meet && strength.key_exchange >= SecurityStrength::BITS_112
+		});
 	}
 }

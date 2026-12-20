@@ -104,7 +104,7 @@ use tightbeam::testing::TestCertificate;
 use tightbeam::trace::{AssertionLabel, AssertionValue, IntoEventLabel};
 use tightbeam::{cluster, compose, hive, servlet};
 
-use crate::common::hive::{anonymous_hive_tls, scenario_hive_config};
+use crate::common::hive::{anonymous_hive_tls, issue_order, scenario_hive_config};
 use crate::common::security::{expectation_failure, random_signing_key};
 
 /// The address that the simulated peer gateway advertises itself at.
@@ -648,7 +648,7 @@ pub async fn signed_control_frame_with(
 	request: ClusterRequest,
 ) -> Result<Frame, TightBeamError> {
 	let id = id.as_ref();
-	signed_control_frame_with_order(key, id, request, UnixMillis::now().get()).await
+	signed_control_frame_with_order(key, id, request, issue_order()).await
 }
 
 /// Signs a control frame of `request` with the key of `certs`, issued at the
@@ -1031,7 +1031,7 @@ pub async fn signed_work_frame(key: &Secp256k1SigningKey, id: impl AsRef<[u8]>) 
 	let unsigned = Version::V1
 		.compose()
 		.with_id(id)
-		.with_order(UnixMillis::now().get())
+		.with_order(issue_order())
 		.with_message(PingRequest { value: 21 })
 		.build()?;
 

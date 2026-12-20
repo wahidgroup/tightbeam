@@ -675,7 +675,6 @@ mod tests {
 	#[test]
 	fn a_body_at_the_reassembly_ceiling_is_collected() {
 		let (body, _notes) = forwarded_body(CEILING_CHUNKS);
-
 		let collected = poll_now(body.into_bytes());
 		assert!(matches!(collected, Poll::Ready(Ok(bytes)) if bytes.len() == MAX_MUX_REASSEMBLY_BYTES));
 	}
@@ -703,7 +702,6 @@ mod tests {
 	#[test]
 	fn a_body_of_garbage_reports_a_der_error() {
 		let (body, _forwarder, _notes) = body_carrying([BodyEvent::Chunk(vec![0xFF, 0xFF]), BodyEvent::End]);
-
 		let decoded = poll_now(body.into_frame());
 		assert!(matches!(decoded, Poll::Ready(Err(TransportError::DerError(_)))));
 	}
@@ -811,48 +809,184 @@ mod tests {
 	}
 }
 
-/// Code proofs of the grant clamp of a streaming body, which `cargo kani`
-/// runs over every window and every run of four steps.
+/// Code proofs of the window of a streaming body, which `cargo kani` runs
+/// over every body within its window and every step from it, and over every
+/// window that the settings admit at the start.
 #[cfg(kani)]
 mod proofs {
 	use super::*;
+	use crate::constants::MAX_MUX_STREAM_CREDIT;
 
-	/// Over any run of four steps, each a chunk that arrives within its
-	/// credit, a chunk the consumer takes, or a grant of any value, two facts
-	/// hold. No grant takes back the credit of a chunk that arrived. The
-	/// chunks that wait in the body channel never pass the window, so a
-	/// credited chunk always finds room.
-	#[kani::proof]
-	#[kani::unwind(5)]
-	fn a_body_buffers_no_more_than_its_window_under_any_grantor() {
+	/// One step of a streaming body.
+	#[derive(Clone, Copy, PartialEq, Eq, kani::Arbitrary)]
+	enum Step {
+		/// A chunk arrives from the sender.
+		Chunk,
+		/// The consumer takes a chunk from the body channel.
+		Take,
+		/// A grant arrives from the grantor of the connection.
+		Grant,
+	}
+
+	/// Whether a body holds its window: the consumer took no more chunks than
+	/// arrived, no more chunks arrived than `grant` allows, and the limit
+	/// reaches no further than the window above the `consumed` chunks taken.
+	fn within_window(consumed: u64, received: u64, grant: GrantWindow) -> bool {
+		let ceiling = u128::from(consumed) + u128::from(grant.window);
+		consumed <= received && received <= grant.limit && u128::from(grant.limit) <= ceiling
+	}
+
+	/// The rule of the window of a streaming body over one step from any body
+	/// within its window, as [`ForwardedStream::accept_chunk`] and
+	/// [`GrantWindow::raise`] and their controls decide it:
+	///
+	/// - A chunk passes exactly when fewer chunks arrived than the limit allows, and it counts as arrived.
+	/// - The consumer takes one chunk when a chunk waits in the body channel.
+	/// - A grant of any value raises the limit to the grant clamped to the
+	///   window above the count of a drain note, which is at most the chunks
+	///   taken. A clamped grant at or below the limit raises nothing.
+	///
+	/// Each step keeps the body within its window and lowers no limit. So over
+	/// any run of steps under any grantor, the chunks that wait in the body
+	/// channel never pass the window, and a credited chunk always finds room.
+	fn a_body_stays_within_its_window(
+		accept: impl Fn(&mut ForwardedStream) -> bool,
+		raise: impl Fn(GrantWindow, u64, u64) -> Option<u64>,
+	) {
+		let limit: u64 = kani::any();
 		let window: u64 = kani::any();
-		let mut grant = GrantWindow { limit: window, window };
-		let mut received: u64 = 0;
-		let mut consumed: u64 = 0;
-		for _ in 0..4 {
-			match kani::any::<u8>() % 3 {
-				0 if received < grant.limit => received += 1,
-				1 if consumed < received => consumed += 1,
-				2 => {
-					let granted: u64 = kani::any();
-					let raised = grant.raise(consumed, granted);
 
-					kani::cover!(raised.is_some(), "a grant raises the limit");
-					kani::cover!(raised.is_none(), "a grant at or below the limit raises nothing");
-					kani::cover!(raised.is_some_and(|limit| limit < granted), "a clamped grant raises the limit");
+		let received: u64 = kani::any();
+		let consumed: u64 = kani::any();
+		let grant = GrantWindow { limit, window };
+		kani::assume(within_window(consumed, received, grant));
 
-					if let Some(raised) = raised {
-						grant.limit = raised;
-					}
+		let (events, receiver) = mpsc::channel(0);
+		let mut stream = ForwardedStream { events, received, grant };
+		let step: Step = kani::any();
+		let noted = kani::any_where(|noted: &u64| *noted <= consumed);
+		let granted: u64 = kani::any();
+		let passes = received < limit;
+		let waits = consumed < received;
+		let taken = consumed + u64::from(step == Step::Take && waits);
+		let ceiling = u128::from(consumed) + u128::from(window);
+		let noted_ceiling = u128::from(noted) + u128::from(window);
+		let clamped = u128::from(granted).min(noted_ceiling);
+		let raises = clamped > u128::from(limit);
+
+		kani::cover!(
+			step == Step::Chunk && passes && u128::from(received) + 1 == u128::from(limit),
+			"a chunk that takes the last credit"
+		);
+		kani::cover!(
+			step == Step::Chunk && passes && u128::from(received) + 1 == ceiling,
+			"a chunk that fills the window"
+		);
+		kani::cover!(step == Step::Chunk && !passes, "a chunk past the credit");
+		kani::cover!(step == Step::Take && waits, "the consumer takes a chunk that waits");
+		kani::cover!(step == Step::Take && !waits, "the consumer finds no chunk that waits");
+		kani::cover!(
+			step == Step::Grant && raises && clamped == u128::from(granted),
+			"a grant inside the window raises the limit"
+		);
+		kani::cover!(
+			step == Step::Grant && raises && clamped < u128::from(granted),
+			"a clamped grant raises the limit"
+		);
+		kani::cover!(step == Step::Grant && !raises, "a grant at or below the limit raises nothing");
+		kani::cover!(step == Step::Grant && noted == consumed, "a grant against a current drain note");
+		kani::cover!(
+			step == Step::Grant && raises && noted < consumed,
+			"a grant against a stale drain note raises the limit"
+		);
+		kani::cover!(
+			step == Step::Grant && noted_ceiling > u128::from(u64::MAX),
+			"a grant whose window ceiling saturates"
+		);
+
+		match step {
+			Step::Chunk => {
+				let accepted = accept(&mut stream);
+				assert!(accepted == passes);
+				assert!(u128::from(stream.received) == u128::from(received) + u128::from(passes));
+				assert!(stream.limits() == grant);
+			}
+			// A take moves the count of the consumer alone, which the forwarder
+			// learns through a drain note.
+			Step::Take => {}
+			Step::Grant => {
+				let raised = raise(stream.limits(), noted, granted);
+				if let Some(new_limit) = raised {
+					stream.raise_limit(new_limit);
 				}
-				_ => {}
+
+				assert!(raised.map(u128::from) == raises.then_some(clamped));
+				assert!(u128::from(stream.limits().limit) == clamped.max(u128::from(limit)));
+				assert!(stream.received == received && stream.limits().window == window);
+			}
+		}
+
+		assert!(stream.limits().limit >= limit);
+		assert!(within_window(taken, stream.received, stream.limits()));
+		assert!(u128::from(stream.received) <= u128::from(taken) + u128::from(window));
+
+		// The drop of a channel end takes Kani past the 12 GB cap, so the proof
+		// forgets both ends.
+		core::mem::forget((stream, receiver));
+	}
+
+	/// A streaming body holds the rule of [`a_body_stays_within_its_window`].
+	#[kani::proof]
+	fn a_body_buffers_no_more_than_its_window_under_any_grantor() {
+		a_body_stays_within_its_window(ForwardedStream::accept_chunk, GrantWindow::raise);
+	}
+
+	/// A body starts within its window at each window from 1 to
+	/// [`MAX_MUX_STREAM_CREDIT`], the clamp of the settings, with no chunk
+	/// arrived, no chunk taken, and the whole window granted. So the start of
+	/// each body holds the rule of [`a_body_stays_within_its_window`].
+	#[kani::proof]
+	fn a_body_starts_within_its_window() {
+		let window = kani::any_where(|window: &u64| (1..=MAX_MUX_STREAM_CREDIT).contains(window));
+		let (drained, notes) = mpsc::channel(0);
+		let budget = Arc::new(ReassemblyBudget::default());
+
+		kani::cover!(window == 1, "the smallest window");
+		kani::cover!(window == MAX_MUX_STREAM_CREDIT, "the largest window");
+
+		let (body, stream) = StreamBody::pair(OpenSlot::assigned(1), window, drained, budget);
+		assert!(stream.limits() == GrantWindow { limit: window, window });
+		assert!(within_window(body.consumed, stream.received, stream.limits()));
+
+		// The drop of a channel end takes Kani past the 12 GB cap, so the proof
+		// forgets the body, its forwarder, and the drain notes.
+		core::mem::forget((body, stream, notes));
+	}
+
+	/// The control: a forwarder that passes a chunk at its limit breaks the
+	/// rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_forwarder_that_passes_a_chunk_at_its_limit_breaks_the_rule() {
+		let accept = |stream: &mut ForwardedStream| {
+			if stream.received > stream.grant.limit {
+				return false;
 			}
 
-			kani::cover!(received > 0 && received == grant.limit, "a body takes chunks up to its limit");
-			kani::cover!(window > 0 && received - consumed == window, "a full window of chunks waits");
+			stream.received = stream.received.saturating_add(1);
 
-			assert!(received <= grant.limit);
-			assert!(received - consumed <= window);
-		}
+			true
+		};
+
+		a_body_stays_within_its_window(accept, GrantWindow::raise);
+	}
+
+	/// The control: a grant that skips the clamp to the window breaks the
+	/// rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn an_unclamped_grant_breaks_the_rule() {
+		let raise = |grant: GrantWindow, _consumed: u64, granted: u64| (granted > grant.limit).then_some(granted);
+		a_body_stays_within_its_window(ForwardedStream::accept_chunk, raise);
 	}
 }

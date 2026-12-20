@@ -275,6 +275,7 @@ impl DerAdmission {
 			if sets.contains(&tag) {
 				let start = at.checked_add(header_len).ok_or(ErrorKind::Overflow)?;
 				let end = at.checked_add(len).ok_or(ErrorKind::Overflow)?;
+
 				let contents = fields.get_mut(start..end).ok_or(ErrorKind::Overflow)?;
 				Element::sort_run(contents)?;
 			}
@@ -388,6 +389,7 @@ impl<'a> Element<'a> {
 		let elements = Run(run).map(|element| element.map(|element| element.encoding));
 		let mut elements = elements.collect::<DerResult<Vec<&[u8]>>>()?;
 		elements.sort_unstable();
+
 		let sorted = elements.concat();
 		run.copy_from_slice(&sorted);
 		Ok(true)
@@ -667,34 +669,160 @@ mod tests {
 mod proofs {
 	use super::*;
 
-	/// A universal SET of two one-octet OCTET STRING values is admitted
-	/// exactly when the first value sorts below the second, under either rule,
-	/// so the walk refuses every reordered or repeated pair.
-	#[kani::proof]
-	#[kani::unwind(8)]
-	fn a_set_of_two_is_admitted_in_ascending_order_alone() {
-		let first: u8 = kani::any();
-		let second: u8 = kani::any();
+	/// A universal SET that a proof draws, with the order that X.690 § 11.6
+	/// gives its elements.
+	struct DrawnSet<const N: usize, const P: usize> {
+		/// The DER of the SET.
+		der: [u8; N],
+		/// The order of each element and the one after it, in each SET of
+		/// `der`, read from the drawn values apart from their encodings.
+		pairs: [Ordering; P],
+	}
+
+	/// The DER of a SET of the one-octet OCTET STRING values `first` and
+	/// `second`, in that order. The encodings `04 01 v` of two such values
+	/// differ at `v` alone, so they sort as the values do.
+	fn set_of_two(first: u8, second: u8) -> [u8; 8] {
+		[0x31, 0x06, 0x04, 0x01, first, 0x04, 0x01, second]
+	}
+
+	/// A SET of two one-octet OCTET STRING values.
+	fn a_set_of_two() -> DrawnSet<8, 1> {
+		let [first, second]: [u8; 2] = kani::any();
+		DrawnSet { der: set_of_two(first, second), pairs: [first.cmp(&second)] }
+	}
+
+	/// A SET of three one-octet OCTET STRING values.
+	fn a_set_of_three() -> DrawnSet<11, 2> {
+		let [first, second, third]: [u8; 3] = kani::any();
+		let pairs = [first.cmp(&second), second.cmp(&third)];
+		let rises = pairs.map(|pair| pair == Ordering::Less);
+
+		kani::cover!(rises == [false, true], "the first pair alone breaks the order");
+		kani::cover!(rises == [true, false], "the last pair alone breaks the order");
+
+		let der = [0x31, 0x09, 0x04, 0x01, first, 0x04, 0x01, second, 0x04, 0x01, third];
+		DrawnSet { der, pairs }
+	}
+
+	/// A SET of two SETs of two one-octet OCTET STRING values each. The two
+	/// inner SETs share their header octets and differ at their values alone,
+	/// so they sort as their pairs of values do, the first value first.
+	fn a_set_of_sets() -> DrawnSet<18, 3> {
+		let [first, second, third, fourth]: [u8; 4] = kani::any();
+		let outer = (first, second).cmp(&(third, fourth));
+		let pairs = [outer, first.cmp(&second), third.cmp(&fourth)];
+		let rises = pairs.map(|pair| pair == Ordering::Less);
+
+		kani::cover!(rises == [false, true, true], "the outer set alone breaks the order");
+		kani::cover!(rises == [true, false, true], "the first inner set alone breaks the order");
+		kani::cover!(rises == [true, true, false], "the second inner set alone breaks the order");
+
+		let mut der = [0; 18];
+		der[..2].copy_from_slice(&[0x31, 0x10]);
+		der[2..10].copy_from_slice(&set_of_two(first, second));
+		der[10..].copy_from_slice(&set_of_two(third, fourth));
+		DrawnSet { der, pairs }
+	}
+
+	/// The rule of the walk over a universal SET whose elements are one-octet
+	/// OCTET STRING values or SETs of them, as [`DerAdmission::admit`] and its
+	/// controls decide it under each set of rules:
+	///
+	/// - The walk admits the DER exactly when each SET in it holds each element
+	///   below the one after it, which is the ascending order of X.690 § 11.6.
+	/// - A refusal for a repeat needs two equal adjacent elements in a SET, and
+	///   a refusal for the order needs an element above the one after it.
+	///
+	/// So the walk refuses each SET that repeats an element or holds one out of
+	/// order, at each depth of the shape that `draw` gives.
+	fn each_set_holds_its_elements_in_ascending_order<const N: usize, const P: usize>(
+		draw: impl Fn() -> DrawnSet<N, P>,
+		admit: impl Fn(DerAdmission, [u8; N]) -> DerResult<()>,
+	) {
+		let DrawnSet { der, pairs } = draw();
 		let rules = if kani::any() {
 			DerAdmission::SetOrder
 		} else {
 			DerAdmission::Cms
 		};
 
-		let set = [0x31, 0x06, 0x04, 0x01, first, 0x04, 0x01, second];
-		let verdict = rules.admit(set);
+		let ascending = pairs.iter().all(|pair| *pair == Ordering::Less);
+		let repeats = pairs.contains(&Ordering::Equal);
+		let descends = pairs.contains(&Ordering::Greater);
 
-		kani::cover!(verdict.is_ok(), "an ascending pair is admitted");
-		kani::cover!(
-			verdict.as_ref().is_err_and(|error| error.kind() == ErrorKind::SetDuplicate),
-			"a repeated pair is refused"
-		);
-		kani::cover!(
-			verdict.as_ref().is_err_and(|error| error.kind() == ErrorKind::SetOrdering),
-			"a descending pair is refused"
-		);
+		kani::cover!(ascending, "each set holds its elements in ascending order");
+		kani::cover!(repeats && !descends, "a repeat alone breaks the order");
+		kani::cover!(descends && !repeats, "a descending pair alone breaks the order");
 
-		assert!(verdict.is_ok() == (first < second));
+		let verdict = admit(rules, der).map_err(|error| error.kind());
+		assert!(verdict.is_ok() == ascending);
+		if let Err(kind) = verdict {
+			let refused_for_a_repeat = kind == ErrorKind::SetDuplicate && repeats;
+			let refused_for_the_order = kind == ErrorKind::SetOrdering && descends;
+			assert!(refused_for_a_repeat || refused_for_the_order);
+		}
+	}
+
+	/// The walk holds the rule of
+	/// [`each_set_holds_its_elements_in_ascending_order`] over a SET of two.
+	#[kani::proof]
+	#[kani::unwind(8)]
+	fn a_set_of_two_is_admitted_in_ascending_order_alone() {
+		each_set_holds_its_elements_in_ascending_order(a_set_of_two, DerAdmission::admit);
+	}
+
+	/// The control: a walk that names a repeat as an element out of order
+	/// breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	#[kani::unwind(8)]
+	fn a_walk_that_names_a_repeat_out_of_order_breaks_the_rule() {
+		each_set_holds_its_elements_in_ascending_order(a_set_of_two, |rules: DerAdmission, der: [u8; 8]| {
+			rules.admit(der).map_err(|error| match error.kind() {
+				ErrorKind::SetDuplicate => ErrorKind::SetOrdering.into(),
+				_ => error,
+			})
+		});
+	}
+
+	/// The walk holds the rule of
+	/// [`each_set_holds_its_elements_in_ascending_order`] over a SET of three.
+	#[kani::proof]
+	#[kani::unwind(8)]
+	fn a_set_of_three_is_admitted_in_ascending_order_alone() {
+		each_set_holds_its_elements_in_ascending_order(a_set_of_three, DerAdmission::admit);
+	}
+
+	/// The control: a walk that stops one element short of the end of a SET,
+	/// as an off-by-one in its count of elements does, breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	#[kani::unwind(8)]
+	fn a_walk_that_stops_one_element_short_breaks_the_rule() {
+		each_set_holds_its_elements_in_ascending_order(a_set_of_three, |rules: DerAdmission, der: [u8; 11]| {
+			rules.admit(set_of_two(der[4], der[7]))
+		});
+	}
+
+	/// The walk holds the rule of
+	/// [`each_set_holds_its_elements_in_ascending_order`] over a SET of SETs.
+	/// The compare of the two inner SETs loops over their 8 octets, so the
+	/// unwind bound is 9.
+	#[kani::proof]
+	#[kani::unwind(9)]
+	fn a_set_of_sets_is_admitted_in_ascending_order_alone() {
+		each_set_holds_its_elements_in_ascending_order(a_set_of_sets, DerAdmission::admit);
+	}
+
+	/// The control: a walk that checks the outer SET alone breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	#[kani::unwind(9)]
+	fn a_walk_of_the_outer_set_alone_breaks_the_rule() {
+		each_set_holds_its_elements_in_ascending_order(a_set_of_sets, |rules: DerAdmission, der: [u8; 18]| {
+			rules.admit_elements(&Element::first(&der)?)
+		});
 	}
 
 	/// The most octets that the expected encoding and each run hold.
@@ -733,6 +861,7 @@ mod proofs {
 			for (run, len) in runs.iter().zip(run_lens) {
 				comparing.write(&run[..len])?;
 			}
+
 			Ok(())
 		});
 

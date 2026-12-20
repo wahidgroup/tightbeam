@@ -120,5 +120,3 @@ jobs:
 
       - name: Proofs
         run: make proofs
-        env:
-          LIMIT_SECONDS: "1800"
