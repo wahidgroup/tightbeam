@@ -108,12 +108,6 @@ fn test_entry(pheromone: u64, abandonment_limit: u32) -> ServletEntry {
 	local_entry(b"addr", b"type", b"hive", pheromone, abandonment_limit)
 }
 
-/// A local entry at `addr` that serves `servlet_type` for `hive`.
-fn named_entry(addr: impl AsRef<[u8]>, servlet_type: impl AsRef<[u8]>, hive: impl AsRef<[u8]>) -> ServletEntry {
-	let (addr, servlet_type, hive) = (addr.as_ref(), servlet_type.as_ref(), hive.as_ref());
-	local_entry(addr, servlet_type, hive, DEFAULT_INITIAL_PHEROMONE, DEFAULT_ABANDONMENT_LIMIT)
-}
-
 /// The signer of a fixture servlet's registration.
 fn servlet_signer() -> Arc<SignerIdentifier> {
 	Arc::new(ServletInfo::fixture_signer())
@@ -353,7 +347,7 @@ fn entry_reinforce_resets_trials() {
 /// A local entry routes as a local route.
 #[test]
 fn a_local_entry_routes_as_local() {
-	let entry = named_entry(b"addr1", b"calculator", b"hive1");
+	let entry = ServletEntry::local_fixture(b"addr1", b"calculator", b"hive1");
 	assert_eq!(entry.route_kind(), RouteKind::Local);
 }
 
@@ -367,7 +361,7 @@ tb_cases! {
 	}
 
 	cases {
-		a_local_route_names_its_signer => (named_entry(b"addr1", b"calc", b"hive1"), hive_plane(servlet_signer())),
+		a_local_route_names_its_signer => (ServletEntry::local_fixture(b"addr1", b"calc", b"hive1"), hive_plane(servlet_signer())),
 		a_direct_route_names_its_advertiser => (peer_entry(b"ping", b"peer-a"), peer_plane(b"peer-a")),
 		a_relay_trail_names_its_relay => (relay_trail_entry(b"peer-a", b"peer-b"), peer_plane(b"peer-b")),
 	}
@@ -377,7 +371,7 @@ tb_cases! {
 // it, and a socket in canonical form however the hive spelled it (CWE-706).
 tb_cases! {
 	fn entry_local_dials_the_endpoint_its_key_names((address, dialed): (&[u8], &[u8])) {
-		let entry = named_entry(address, b"calculator", b"hive1");
+		let entry = ServletEntry::local_fixture(address, b"calculator", b"hive1");
 		assert_eq!(entry.route_key().as_ref(), address);
 		assert_eq!(entry.dial_target().as_bytes(), dialed);
 	}
@@ -439,7 +433,7 @@ fn a_peer_slate_dials_the_advertised_socket() {
 #[test]
 fn peer_entries_filters_by_route_kind() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"local", b"calc", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"local", b"calc", b"hive1"))?;
 
 	let peer = peer_entry(b"calc", b"peer-colony");
 	let route_key = Arc::clone(peer.route_key());
@@ -482,7 +476,7 @@ tb_cases! {
 	}
 	cases {
 		beside_a_peer_route => (
-			vec![named_entry(b"local", b"calc", b"hive1"), calc_peer_route()],
+			vec![ServletEntry::local_fixture(b"local", b"calc", b"hive1"), calc_peer_route()],
 			vec![SharedId::from(b"local".as_slice())],
 		),
 		with_only_peer_routes => (vec![calc_peer_route()], Vec::new()),
@@ -539,9 +533,9 @@ fn reconcile_peer_slate_serializes_concurrent_slates() -> TestResult {
 #[test]
 fn local_servlets_dedups_and_excludes_peer_routes() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"a1", b"calc", b"hive1"))?;
-	registry.add(named_entry(b"a2", b"calc", b"hive1"))?;
-	registry.add(named_entry(b"a3", b"echo", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"a1", b"calc", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"a2", b"calc", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"a3", b"echo", b"hive1"))?;
 	registry.add(peer_entry(b"urn:t:x", b"gw"))?;
 
 	let types = registry.local_servlets()?;
@@ -555,8 +549,8 @@ fn local_servlets_dedups_and_excludes_peer_routes() -> TestResult {
 #[test]
 fn two_hives_serving_one_type_both_yield_routes() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"a1", b"calc", b"hive1"))?;
-	registry.add(named_entry(b"a2", b"calc", b"hive2"))?;
+	registry.add(ServletEntry::local_fixture(b"a1", b"calc", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"a2", b"calc", b"hive2"))?;
 
 	let routes = registry.entries_for_type(&type_key(b"calc"))?;
 	assert_eq!(routes.len(), 2);
@@ -568,8 +562,8 @@ fn two_hives_serving_one_type_both_yield_routes() -> TestResult {
 #[test]
 fn local_servlets_tracks_adds_and_removes() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"a1", b"calc", b"hive1"))?;
-	registry.add(named_entry(b"a2", b"echo", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"a1", b"calc", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"a2", b"echo", b"hive1"))?;
 	registry.remove(b"a2")?;
 
 	let types = registry.local_servlets()?;
@@ -644,7 +638,7 @@ fn reconcile_peer_slate_counts_a_first_slate_as_installed() -> TestResult {
 #[test]
 fn reconcile_peer_slate_leaves_local_routes_untouched() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"local", b"urn:t:a", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"local", b"urn:t:a", b"hive1"))?;
 
 	install_peer_slate(&registry, b"gw", vec![peer_entry(b"urn:t:a", b"gw")])?;
 	install_peer_slate(&registry, b"gw", vec![])?;
@@ -696,7 +690,10 @@ type Claim = fn(&ServletRegistry, &[u8]) -> Result<(), ClusterError>;
 
 /// The hive `hive1` that registers a servlet at `claimed`.
 fn claimed_by_the_hive(registry: &ServletRegistry, claimed: &[u8]) -> Result<(), ClusterError> {
-	registry.reconcile_by_hive(HiveSlate::of(b"hive1", vec![named_entry(claimed, b"calc", b"hive1")]))
+	registry.reconcile_by_hive(HiveSlate::of(
+		b"hive1",
+		vec![ServletEntry::local_fixture(claimed, b"calc", b"hive1")],
+	))
 }
 
 /// A peer `gw` that claims `claimed` as its gateway socket.
@@ -708,7 +705,10 @@ fn claimed_by_a_peer(registry: &ServletRegistry, claimed: &[u8]) -> Result<(), C
 
 /// A second hive that registers a servlet at `claimed`.
 fn claimed_by_another_hive(registry: &ServletRegistry, claimed: &[u8]) -> Result<(), ClusterError> {
-	registry.reconcile_by_hive(HiveSlate::of(b"hive2", vec![named_entry(claimed, b"calc", b"hive2")]))
+	registry.reconcile_by_hive(HiveSlate::of(
+		b"hive2",
+		vec![ServletEntry::local_fixture(claimed, b"calc", b"hive2")],
+	))
 }
 
 /// The first owner's claim and its socket, the second owner's claim and its
@@ -791,7 +791,7 @@ tb_cases! {
 #[test]
 fn a_peer_may_dial_a_socket_no_local_route_holds() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"127.0.0.1:9000", b"calc", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"127.0.0.1:9000", b"calc", b"hive1"))?;
 
 	let admitted_ad = admitted(
 		b"gw",
@@ -925,7 +925,7 @@ fn withdraw_peer_by_dial_keeps_the_fallback_trail_through_another_relay() -> Tes
 #[test]
 fn withdraw_peer_by_dial_keeps_a_local_route_at_the_socket() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"127.0.0.1:9000", b"calc", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"127.0.0.1:9000", b"calc", b"hive1"))?;
 
 	let withdrawn = registry.withdraw_peer_by_dial(PeerAddress::fixture("127.0.0.1:9000"))?;
 	let owner = owner_of(&registry, b"127.0.0.1:9000");
@@ -1283,7 +1283,7 @@ fn rounds_with_one_plane_holding_the_bucket(rounds: usize) -> usize {
 			// outcomes and reads what the bucket holds afterwards.
 			thread::scope(|scope| {
 				scope.spawn(|| {
-					let slate = HiveSlate::of(b"gw", vec![named_entry(b"gw", b"calc", b"gw")]);
+					let slate = HiveSlate::of(b"gw", vec![ServletEntry::local_fixture(b"gw", b"calc", b"gw")]);
 					let _outcome = registry.reconcile_by_hive(slate);
 				});
 				scope.spawn(|| {
@@ -1317,7 +1317,10 @@ fn racing_slates_for_one_bucket_leave_it_to_one_plane() {
 #[test]
 fn a_peer_cannot_advertise_under_a_hives_bucket() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.reconcile_by_hive(HiveSlate::of(b"gw", vec![named_entry(b"addr1", b"calc", b"gw")]))?;
+	registry.reconcile_by_hive(HiveSlate::of(
+		b"gw",
+		vec![ServletEntry::local_fixture(b"addr1", b"calc", b"gw")],
+	))?;
 
 	let refused = install_peer_slate(&registry, b"gw", vec![peer_entry(b"calc", b"gw")]);
 	assert!(matches!(refused, Err(ClusterError::PeerSlateConflict)));
@@ -1334,8 +1337,10 @@ fn a_hive_cannot_sweep_a_peers_bucket() -> TestResult {
 	let registry = ServletRegistry::fixture();
 	install_peer_slate(&registry, b"peer", vec![peer_entry(b"calc", b"peer")])?;
 
-	let refused =
-		registry.reconcile_by_hive(HiveSlate::of(b"peer", vec![named_entry(b"local-addr", b"calc", b"peer")]));
+	let refused = registry.reconcile_by_hive(HiveSlate::of(
+		b"peer",
+		vec![ServletEntry::local_fixture(b"local-addr", b"calc", b"peer")],
+	));
 	assert!(matches!(refused, Err(ClusterError::ServletNotOwned)));
 	assert!(routes(&registry).get(b"local-addr").is_none());
 	assert_eq!(registry.peer_entries()?.len(), 1);
@@ -1361,7 +1366,7 @@ fn removing_a_hive_leaves_a_peers_routes_under_the_same_bucket() -> TestResult {
 #[test]
 fn a_peer_may_share_bytes_with_a_local_address() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"gw", b"calc", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"gw", b"calc", b"hive1"))?;
 	install_peer_slate(&registry, b"gw", vec![peer_entry(b"calc", b"gw")])?;
 	assert_eq!(registry.len()?, 2);
 	Ok(())
@@ -1371,7 +1376,7 @@ fn a_peer_may_share_bytes_with_a_local_address() -> TestResult {
 #[test]
 fn an_added_route_resolves_by_its_type() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"addr1", b"calculator", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"addr1", b"calculator", b"hive1"))?;
 
 	let found = registry.entries_for_type(&type_key(b"calculator"))?;
 	assert_eq!(route_keys(&found), vec![SharedId::from(b"addr1".as_slice())]);
@@ -1380,7 +1385,7 @@ fn an_added_route_resolves_by_its_type() -> TestResult {
 
 /// A registry that registered one route twice at one address.
 fn seed_reregistered_registry() -> ServletRegistry {
-	let route = || named_entry(b"addr1", b"calculator", b"hive1");
+	let route = || ServletEntry::local_fixture(b"addr1", b"calculator", b"hive1");
 	registry_holding([route(), route()])
 }
 
@@ -1398,8 +1403,8 @@ fn a_reregistration_keeps_one_index_row() -> TestResult {
 #[test]
 fn a_reregistration_moves_the_route_to_its_new_type() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.add(named_entry(b"addr1", b"calculator", b"hive1"))?;
-	registry.add(named_entry(b"addr1", b"auth", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"addr1", b"calculator", b"hive1"))?;
+	registry.add(ServletEntry::local_fixture(b"addr1", b"auth", b"hive1"))?;
 
 	let calculator = registry.entries_for_type(&type_key(b"calculator"))?;
 	let auth = registry.entries_for_type(&type_key(b"auth"))?;
@@ -1413,12 +1418,15 @@ fn a_reregistration_moves_the_route_to_its_new_type() -> TestResult {
 #[test]
 fn a_hive_cannot_take_over_another_hives_address() -> TestResult {
 	let registry = ServletRegistry::fixture();
-	registry.reconcile_by_hive(HiveSlate::of(b"hive-b", vec![named_entry(b"addr-b", b"calc", b"hive-b")]))?;
+	registry.reconcile_by_hive(HiveSlate::of(
+		b"hive-b",
+		vec![ServletEntry::local_fixture(b"addr-b", b"calc", b"hive-b")],
+	))?;
 	let slate = HiveSlate::of(
 		b"hive-a",
 		vec![
-			named_entry(b"addr-a", b"calc", b"hive-a"),
-			named_entry(b"addr-b", b"calc", b"hive-a"),
+			ServletEntry::local_fixture(b"addr-a", b"calc", b"hive-a"),
+			ServletEntry::local_fixture(b"addr-b", b"calc", b"hive-a"),
 		],
 	);
 
@@ -1477,7 +1485,7 @@ tb_cases! {
 			b"fp-a",
 			2,
 		),
-		no_local_route => (vec![named_entry(b"addr", b"urn:t:a", b"hive-a")], b"hive-a", 0),
+		no_local_route => (vec![ServletEntry::local_fixture(b"addr", b"urn:t:a", b"hive-a")], b"hive-a", 0),
 	}
 }
 
@@ -1564,9 +1572,9 @@ fn calc_routes(registry: &ServletRegistry) -> Vec<(SharedId, SharedId)> {
 tb_cases! {
 	fn apply_address_update_ownership_and_atomicity(case: ApplyAddressUpdateCase) -> TestResult {
 		let registry = ServletRegistry::fixture();
-		registry.add(named_entry(case.seed.0, case.seed.1, case.seed.2))?;
+		registry.add(ServletEntry::local_fixture(case.seed.0, case.seed.1, case.seed.2))?;
 
-		let added = HiveSlate::of(case.caller_hive, case.add.map(|(a, t, h)| named_entry(a, t, h)));
+		let added = HiveSlate::of(case.caller_hive, case.add.map(|(a, t, h)| ServletEntry::local_fixture(a, t, h)));
 		let result = registry.apply_address_update(added, case.remove);
 		assert_eq!(ClusterError::variant_of(&result), case.expected.as_ref().map(discriminant));
 

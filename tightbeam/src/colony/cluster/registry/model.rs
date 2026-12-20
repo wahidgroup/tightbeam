@@ -318,7 +318,7 @@ fn the_lease_model_reaches_each_hazard() {
 #[test]
 fn the_lease_model_keeps_each_route_with_its_hive() {
 	let graph = graph(Rules::HOUSE);
-	let unmatched: Vec<&Snapshot> = graph.states().iter().filter(|state| state.unmatched() > 0).collect();
+	let unmatched = graph.states_where(|state| state.unmatched() > 0);
 	assert!(unmatched.is_empty(), "{unmatched:?}");
 }
 
@@ -326,7 +326,7 @@ fn the_lease_model_keeps_each_route_with_its_hive() {
 #[test]
 fn the_lease_model_keeps_no_hive_at_its_bound() {
 	let graph = graph(Rules::HOUSE);
-	let at_bound: Vec<&Snapshot> = graph.states().iter().filter(|state| state.at_bound() > 0).collect();
+	let at_bound = graph.states_where(|state| state.at_bound() > 0);
 	assert!(at_bound.is_empty(), "{at_bound:?}");
 }
 

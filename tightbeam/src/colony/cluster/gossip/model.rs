@@ -407,7 +407,7 @@ fn the_flood_model_reaches_a_duplicate_at_each_gateway() {
 /// Each gateway applies the rumor at most once.
 #[test]
 fn the_flood_model_applies_the_rumor_at_most_once_at_each_gateway() {
-	let twice: Vec<&Snapshot> = house().states().iter().filter(|state| state.applied_twice()).collect();
+	let twice = house().states_where(Snapshot::applied_twice);
 	assert!(twice.is_empty(), "{twice:?}");
 }
 
@@ -415,7 +415,7 @@ fn the_flood_model_applies_the_rumor_at_most_once_at_each_gateway() {
 /// where a path ends, gateway 2 two hops from the origin included.
 #[test]
 fn the_flood_model_ends_with_the_rumor_at_each_gateway() {
-	let short: Vec<&Snapshot> = house().states().iter().filter(|state| state.ends_short()).collect();
+	let short = house().states_where(Snapshot::ends_short);
 	assert_eq!(ends(house()), Completion::HOLDS);
 	assert!(short.is_empty(), "{short:?}");
 }
