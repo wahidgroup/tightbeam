@@ -1176,8 +1176,22 @@ mod proofs {
 		let smaller: usize = kani::any();
 		let larger: usize = kani::any_where(|larger: &usize| *larger >= smaller);
 
+		kani::cover!(larger == smaller, "two orders of one size");
+		kani::cover!(larger == usize::MAX, "the largest order");
+
 		let rating = SecurityStrength::of_ecc_order(smaller);
 		let larger_rating = SecurityStrength::of_ecc_order(larger);
+
+		kani::cover!(
+			smaller >= 160 && rating == SecurityStrength::BITS_80,
+			"an order of 160 to 223 bits rates 80 bits"
+		);
+		kani::cover!(rating == SecurityStrength::BITS_112, "an order rates 112 bits");
+		kani::cover!(rating == SecurityStrength::BITS_128, "an order rates 128 bits");
+		kani::cover!(rating == SecurityStrength::BITS_192, "an order rates 192 bits");
+		kani::cover!(rating == SecurityStrength::BITS_256, "an order rates 256 bits");
+		kani::cover!(rating < larger_rating, "a larger order rates higher");
+
 		assert!(rating <= larger_rating);
 		assert!(ROWS.contains(&rating));
 		assert!(smaller < 160 || usize::from(rating.bits()) * 2 <= smaller);
@@ -1206,6 +1220,22 @@ mod proofs {
 		let digest_meets = strength.digest_bytes >= 32;
 		let exchange_meets = strength.key_exchange >= SecurityStrength::BITS_128;
 		let every_part_meets = aead_meets && digest_meets && exchange_meets;
-		assert!(DefaultStrengthFloor.meets_floor(&strength) == every_part_meets);
+		let admitted = DefaultStrengthFloor.meets_floor(&strength);
+
+		kani::cover!(admitted, "a profile that meets the floor is admitted");
+		kani::cover!(
+			!admitted && !aead_meets && digest_meets && exchange_meets,
+			"a short aead key alone fails the floor"
+		);
+		kani::cover!(
+			!admitted && aead_meets && !digest_meets && exchange_meets,
+			"a short digest alone fails the floor"
+		);
+		kani::cover!(
+			!admitted && aead_meets && digest_meets && !exchange_meets,
+			"a weak key exchange alone fails the floor"
+		);
+
+		assert!(admitted == every_part_meets);
 	}
 }

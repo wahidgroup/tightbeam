@@ -682,7 +682,19 @@ mod proofs {
 		};
 
 		let set = [0x31, 0x06, 0x04, 0x01, first, 0x04, 0x01, second];
-		assert!(rules.admit(set).is_ok() == (first < second));
+		let verdict = rules.admit(set);
+
+		kani::cover!(verdict.is_ok(), "an ascending pair is admitted");
+		kani::cover!(
+			verdict.as_ref().is_err_and(|error| error.kind() == ErrorKind::SetDuplicate),
+			"a repeated pair is refused"
+		);
+		kani::cover!(
+			verdict.as_ref().is_err_and(|error| error.kind() == ErrorKind::SetOrdering),
+			"a descending pair is refused"
+		);
+
+		assert!(verdict.is_ok() == (first < second));
 	}
 
 	/// The most octets that the expected encoding and each run hold.
@@ -705,6 +717,11 @@ mod proofs {
 		let run_lens: [usize; RUNS] = kani::any();
 		kani::assume(run_lens.iter().all(|len| *len <= OCTETS));
 
+		kani::cover!(expected_len == OCTETS, "the longest expected encoding");
+		kani::cover!(expected_len == 0, "an empty expected encoding");
+		kani::cover!(run_lens.iter().all(|len| *len == OCTETS), "every run holds the most octets");
+		kani::cover!(run_lens.iter().all(|len| *len == 0), "every run is empty");
+
 		let mut written = [0u8; OCTETS * RUNS];
 		let mut written_len = 0;
 		for (run, len) in runs.iter().zip(run_lens) {
@@ -718,6 +735,23 @@ mod proofs {
 			}
 			Ok(())
 		});
+
+		kani::cover!(
+			verdict == Ok(true) && expected_len == OCTETS && run_lens.iter().all(|len| *len < OCTETS),
+			"the expected octets in several runs answer true"
+		);
+		kani::cover!(
+			verdict == Ok(false) && written_len < expected_len && written[..written_len] == expected[..written_len],
+			"a prefix of the expected octets answers false"
+		);
+		kani::cover!(
+			verdict == Ok(false) && written_len > expected_len && written[..expected_len] == expected[..expected_len],
+			"an extension of the expected octets answers false"
+		);
+		kani::cover!(
+			verdict == Ok(false) && written_len == expected_len,
+			"a changed octet answers false"
+		);
 
 		let same = written[..written_len] == expected[..expected_len];
 		assert!(verdict == Ok(same));

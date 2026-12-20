@@ -1170,7 +1170,20 @@ mod proofs {
 		let policy = LeasePolicy::new(Duration::ZERO, kani::any());
 		let bound = policy.max_failures.get();
 
-		match policy.counted(failures) {
+		kani::cover!(bound == 1, "the smallest bound");
+		kani::cover!(bound == u32::MAX, "the largest bound");
+
+		let next = policy.counted(failures);
+
+		kani::cover!(next.is_some(), "a failure below the bound counts one more");
+		kani::cover!(next == Some(bound - 1), "a failure reaches the last count below the bound");
+		kani::cover!(next.is_none(), "a failure at the bound ends the lease");
+		kani::cover!(
+			next.is_none() && failures == u32::MAX,
+			"the largest count ends the lease without a wrap"
+		);
+
+		match next {
 			Some(counted) => {
 				assert!(counted < bound);
 				assert!(counted.checked_sub(failures) == Some(1));

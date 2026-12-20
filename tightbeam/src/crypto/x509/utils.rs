@@ -1148,7 +1148,19 @@ mod proofs {
 	fn a_period_admits_each_second_from_its_first_through_its_last() {
 		let period = ValidityPeriod { not_before: kani::any(), not_after: kani::any() };
 		let now: u64 = kani::any();
-		match period.admit(now) {
+		let admission = period.admit(now);
+
+		kani::cover!(admission.is_ok(), "an instant inside the period is admitted");
+		kani::cover!(
+			admission == Err(ValidityRefusal::NotYetValid),
+			"an instant before the period is not yet valid"
+		);
+		kani::cover!(
+			admission == Err(ValidityRefusal::Expired),
+			"an instant after the period is expired"
+		);
+
+		match admission {
 			Ok(()) => assert!(period.not_before <= now && now <= period.not_after),
 			Err(ValidityRefusal::NotYetValid) => assert!(now < period.not_before),
 			Err(ValidityRefusal::Expired) => assert!(period.not_before <= now && period.not_after < now),
@@ -1167,8 +1179,23 @@ mod proofs {
 		let named = bits & (1 << bit) != 0;
 		let excluded = bit == 4 && bits & (1 << 8) != 0;
 
+		kani::cover!(bit == 0, "the bit of digitalSignature");
+		kani::cover!(bit == USAGES.len() - 1, "the bit of decipherOnly");
+
 		let asserted = FlagSet::<KeyUsages>::new_truncated(bits);
-		match AssertedUsages(asserted).admit(usage) {
+		let admission = AssertedUsages(asserted).admit(usage);
+
+		kani::cover!(admission.is_ok(), "an asserted use is admitted");
+		kani::cover!(
+			matches!(admission, Err(UsageRefusal::Missing(_))),
+			"a use whose bit is missing is refused"
+		);
+		kani::cover!(
+			matches!(admission, Err(UsageRefusal::Excluded(_))),
+			"keyAgreement beside decipherOnly is refused"
+		);
+
+		match admission {
 			Ok(()) => assert!(named && !excluded),
 			Err(UsageRefusal::Missing(missing)) => assert!(!named && missing == usage),
 			Err(UsageRefusal::Excluded(bit)) => assert!(named && excluded && bit == KeyUsages::DecipherOnly),

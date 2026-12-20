@@ -557,7 +557,16 @@ mod proofs {
 			return;
 		};
 
-		let Some(length) = parse_der_length(first, octets) else {
+		kani::cover!(count == field.len(), "the longest length field");
+		kani::cover!(count == 0, "an empty length field");
+
+		let parsed = parse_der_length(first, octets);
+
+		kani::cover!(parsed.is_none(), "a length field is refused");
+		kani::cover!(parsed.is_some() && first < 0x80, "a short form length parses");
+		kani::cover!(parsed.is_some() && first >= 0x80, "a long form length parses");
+
+		let Some(length) = parsed else {
 			return;
 		};
 		if first < 0x80 {
@@ -589,6 +598,10 @@ mod proofs {
 			};
 			(0x80 | octets.len() as u8, octets)
 		};
+
+		kani::cover!(octets.is_empty(), "a length in the short form");
+		kani::cover!(length == 0x80, "the smallest length in the long form");
+		kani::cover!(octets.len() == big_endian.len(), "the longest expected encoding");
 
 		assert!(parse_der_length(first, octets) == Some(length));
 	}

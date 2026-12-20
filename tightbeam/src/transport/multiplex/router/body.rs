@@ -834,12 +834,22 @@ mod proofs {
 				0 if received < grant.limit => received += 1,
 				1 if consumed < received => consumed += 1,
 				2 => {
-					if let Some(raised) = grant.raise(consumed, kani::any()) {
+					let granted: u64 = kani::any();
+					let raised = grant.raise(consumed, granted);
+
+					kani::cover!(raised.is_some(), "a grant raises the limit");
+					kani::cover!(raised.is_none(), "a grant at or below the limit raises nothing");
+					kani::cover!(raised.is_some_and(|limit| limit < granted), "a clamped grant raises the limit");
+
+					if let Some(raised) = raised {
 						grant.limit = raised;
 					}
 				}
 				_ => {}
 			}
+
+			kani::cover!(received > 0 && received == grant.limit, "a body takes chunks up to its limit");
+			kani::cover!(window > 0 && received - consumed == window, "a full window of chunks waits");
 
 			assert!(received <= grant.limit);
 			assert!(received - consumed <= window);

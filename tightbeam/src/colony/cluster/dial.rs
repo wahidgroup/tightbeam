@@ -411,7 +411,18 @@ mod proofs {
 			IpAddr::V6(v6) => v6.octets() != [0; 16] && v6.octets()[0] != 0xff,
 		};
 
+		kani::cover!(socket.is_ipv6() && host.is_ipv4(), "an IPv6 socket maps an IPv4 address");
+
 		let verdict = PeerAddress::from(socket).require_dialable();
+
+		kani::cover!(verdict.is_ok() && host.is_ipv4(), "an IPv4 unicast host passes");
+		kani::cover!(verdict.is_ok() && host.is_ipv6(), "an IPv6 unicast host passes");
+		kani::cover!(verdict == Err(DialRefusal::Unspecified), "an unspecified address is refused");
+		kani::cover!(
+			verdict == Err(DialRefusal::NotUnicast),
+			"an address that names no unicast host is refused"
+		);
+
 		assert!(verdict.is_ok() == unicast);
 	}
 }

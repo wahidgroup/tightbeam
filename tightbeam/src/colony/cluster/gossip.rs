@@ -2354,7 +2354,13 @@ mod proofs {
 	#[kani::proof]
 	fn a_lifetime_reads_as_a_reach_at_zero_and_the_flood_lifetime_alone() {
 		let lifetime: u64 = kani::any();
-		match RumorReach::read(lifetime) {
+		let reach = RumorReach::read(lifetime);
+
+		kani::cover!(reach == Some(RumorReach::Local), "a lifetime reads as the local reach");
+		kani::cover!(reach == Some(RumorReach::Flood), "a lifetime reads as the flood");
+		kani::cover!(reach.is_none(), "a lifetime reads as no reach");
+
+		match reach {
 			Some(RumorReach::Local) => assert!(lifetime == 0),
 			Some(RumorReach::Flood) => assert!(lifetime == FLOOD),
 			None => assert!(lifetime != 0 && lifetime != FLOOD),
@@ -2367,6 +2373,14 @@ mod proofs {
 	fn a_publish_stays_local_at_a_lifetime_of_zero_alone() {
 		let requested: Option<u64> = kani::any();
 		let local = RumorReach::requested(requested) == RumorReach::Local;
+
+		kani::cover!(local, "a publish stays local");
+		kani::cover!(!local && requested.is_none(), "a publish that asks for no lifetime floods");
+		kani::cover!(
+			!local && requested.is_some(),
+			"a publish that asks for a lifetime other than 0 floods"
+		);
+
 		assert!(local == (requested == Some(0)));
 	}
 }

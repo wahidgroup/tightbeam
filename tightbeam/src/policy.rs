@@ -150,7 +150,6 @@ impl FromStr for TransitStatus {
 	/// - [`UnknownName`] -- no variant carries `name`.
 	fn from_str(name: &str) -> Result<Self, Self::Err> {
 		let mut statuses = (0..=u8::MAX).filter_map(|code| Self::try_from(code).ok());
-
 		statuses.find(|status| status.as_str() == name).ok_or(UnknownName)
 	}
 }
@@ -386,9 +385,7 @@ where
 {
 	fn evaluate(&self, message: &T) -> TransitStatus {
 		let status = self.inner.evaluate(message);
-
 		(self.observer)(message, &status);
-
 		status
 	}
 }
@@ -568,7 +565,6 @@ mod tests {
 
 		let frame = TestFrame::with_integrity();
 		let verdict = chain.evaluate(Some(&frame), &SessionContext::default());
-
 		assert_eq!(verdict, TransitStatus::PermissionDenied);
 		assert!(matches!(reached.try_recv(), Err(mpsc::TryRecvError::Empty)));
 	}
@@ -683,8 +679,17 @@ mod proofs {
 			chain.push(FixedGate(*verdict));
 		}
 
+		kani::cover!(len == verdicts.len(), "the longest chain");
+		kani::cover!(len == 0, "an empty chain");
+
 		let answer = chain.evaluate(None, &SessionContext::default());
 		let first_refusal = verdicts[..len].iter().find(|verdict| **verdict != TransitStatus::Ok);
+		let last_refusal = verdicts[..len].iter().rfind(|verdict| **verdict != TransitStatus::Ok);
+
+		kani::cover!(answer == TransitStatus::Ok, "the chain admits");
+		kani::cover!(answer != TransitStatus::Ok, "the chain refuses");
+		kani::cover!(last_refusal != first_refusal, "a later gate refuses with another verdict");
+
 		assert!((answer == TransitStatus::Ok) == first_refusal.is_none());
 		assert!(first_refusal.is_none_or(|refusal| answer == *refusal));
 	}
@@ -705,10 +710,15 @@ mod proofs {
 		let answer = TransitStatus::first_refusal(run);
 		match verdicts.iter().position(|verdict| *verdict != TransitStatus::Ok) {
 			None => {
+				kani::cover!(true, "every gate admits");
+
 				assert!(answer == Ok(()));
 				assert!(ran.get() == verdicts.len());
 			}
 			Some(at) => {
+				kani::cover!(at == 0, "the first gate refuses");
+				kani::cover!(at == verdicts.len() - 1, "the last gate alone refuses");
+
 				assert!(answer == Err(verdicts[at]));
 				assert!(ran.get() == at + 1);
 			}
