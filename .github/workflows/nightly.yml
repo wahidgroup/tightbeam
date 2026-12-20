@@ -1,7 +1,7 @@
 name: Nightly
 
-# This workflow runs the checks that need a schedule. `make ci` (see
-# .github/workflows/ci.yml) gates every pull request. These jobs run here:
+# This workflow runs the checks that need a schedule. The jobs of
+# .github/workflows/ci.yml gate every pull request. These jobs run here:
 #
 # - A new RustSec advisory invalidates a green build with no change.
 # - A fuzz campaign needs more run time than a PR can hold.

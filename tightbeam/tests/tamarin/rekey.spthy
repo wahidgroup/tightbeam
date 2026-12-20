@@ -37,6 +37,8 @@ begin
  *   NO_ROLE_TAG         a receipt signature names no role, so a party whose
  *                       client and server identity share one key can have its
  *                       receipt reflected as its countersignature
+ *   FROZEN_CHAIN        the chain hash stays at its root through each install,
+ *                       so two epochs of one session hold one hash
  *
  * Labels of constants.rs:
  *
@@ -78,6 +80,12 @@ macros: pin(hash, request, sr, share) = h(<request, sr, share>)
 
 #ifdef not UNPINNED_SHARE & not UNCHAINED_PIN
 macros: pin(hash, request, sr, share) = h(<hash, request, sr, share>)
+#endif
+
+#ifdef FROZEN_CHAIN
+macros: next_hash(hash, request, response, ack) = hash
+#else
+macros: next_hash(hash, request, response, ack) = h(<hash, request, response, ack>)
 #endif
 
 #ifdef NO_ROLE_TAG
@@ -152,7 +160,7 @@ rule Client_Install:
   --[ Eq(verify(receipt, receipt_signed('server', pinned), pkS), true),
       ClientExchanged(S, Se^~x),
       ClientInstalled(sid, S, pinned, next) ]->
-    [ St_Client_Epoch(sid, $C, S, next, h(<hash, request, response, ack>)),
+    [ St_Client_Epoch(sid, $C, S, next, next_hash(hash, request, response, ack)),
       !Epoch(sid, next),
       Out(ack) ]
 
@@ -163,7 +171,7 @@ rule Server_Install:
   --[ Eq(verify(counter, receipt_signed('client', pinned), pkC), true),
       ServerExchanged(C, ee),
       ServerInstalled(sid, C, pinned, next) ]->
-    [ St_Server_Epoch(sid, C, S, next, h(<hash, request, response, ack>)),
+    [ St_Server_Epoch(sid, C, S, next, next_hash(hash, request, response, ack)),
       !Epoch(sid, next) ]
 
 // The chain runs two links, with no compromise and no leak. The search of

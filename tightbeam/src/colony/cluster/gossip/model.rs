@@ -8,13 +8,15 @@
 //!   rumor that floods, as [`AdmittedGossip::admit`] admits it.
 //! - A gateway that refloods sends one copy to each neighbor.
 //! - A step delivers one copy in flight, so the search reaches every order of delivery.
+//! - The model counts the copies in flight to each gateway up to two, so a
+//!   second copy to one gateway arrives on a step of its own.
 //!
 //! # Properties
 //!
 //! The ring has four gateways and one chord, and gateway 2 lies two hops from
 //! the origin. These properties hold over every state:
 //!
-//! - Each gateway applies the rumor at most once. A reflood rides only on a
+//! - Each gateway applies the rumor at most once. A reflood follows only a
 //!   rumor that the intake consumes, so each gateway also refloods it at most
 //!   once.
 //! - Every path ends with nothing in flight, and each gateway applied the rumor where a path ends.
@@ -24,7 +26,7 @@
 //! trace that breaks a property.
 
 use core::time::Duration;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use crate::clock::UnixMillis;
@@ -75,6 +77,11 @@ const MAX_STATES: usize = <DefaultRefinementChecker<'static, DefaultCache> as Re
 /// reads two as a break, and two and more lead to the same next states.
 const COUNT_STOP: u8 = 2;
 
+/// The count at which the count of copies in flight to one gateway stops. A
+/// second copy is a state of its own, so its delivery is a step of its own,
+/// and a third copy leaves the count at two.
+const COPIES_STOP: u8 = 2;
+
 /// The rumor of the model, which floods, and its admission.
 ///
 /// Each copy carries the one rumor frame that the origin signed, so the
@@ -108,7 +115,7 @@ fn neighbors(at: usize) -> impl Iterator<Item = usize> {
 /// One step of the model.
 #[derive(Debug, Clone, Copy)]
 enum Step {
-	/// The copy in flight to this gateway arrives.
+	/// One copy in flight to this gateway arrives.
 	Deliver(usize),
 	/// Gateway [`RESTARTING`] restarts with an empty journal.
 	Restart,
@@ -223,16 +230,54 @@ struct GatewayState {
 	applied: u8,
 }
 
-/// What one state holds: each gateway in order, the gateways that a copy in
-/// flight goes to, and whether a gateway restarted.
-///
-/// Two copies in flight to one gateway are one copy. Under the house rules
-/// the journal answers the later of two copies as a duplicate, so its
-/// delivery changes no gateway.
+/// The count of copies in flight to each gateway, in the order of the gateways.
+/// Each count stops at [`COPIES_STOP`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct InFlight([u8; GATEWAYS]);
+
+impl InFlight {
+	/// Sends one copy to each gateway of `to`.
+	fn send(&mut self, to: impl Iterator<Item = usize>) {
+		for at in to {
+			if let Some(copies) = self.0.get_mut(at) {
+				*copies = copies.saturating_add(1).min(COPIES_STOP);
+			}
+		}
+	}
+
+	/// Takes one copy in flight to the gateway at `to`, and answers whether
+	/// one was in flight.
+	fn take(&mut self, to: usize) -> bool {
+		let Some(copies) = self.0.get_mut(to).filter(|copies| **copies > 0) else {
+			return false;
+		};
+
+		*copies -= 1;
+		true
+	}
+
+	/// Whether a copy is in flight to the gateway at `to`.
+	fn holds(&self, to: usize) -> bool {
+		self.0.get(to).is_some_and(|copies| *copies > 0)
+	}
+
+	/// Whether no copy is in flight.
+	fn is_empty(&self) -> bool {
+		self.0.iter().all(|copies| *copies == 0)
+	}
+
+	/// Whether two copies are in flight to one gateway.
+	fn holds_two_to_one(&self) -> bool {
+		self.0.contains(&COPIES_STOP)
+	}
+}
+
+/// What one state holds: each gateway in order, the copies in flight to each
+/// gateway, and whether a gateway restarted.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Snapshot {
 	gateways: Vec<GatewayState>,
-	in_flight: BTreeSet<usize>,
+	in_flight: InFlight,
 	restarted: bool,
 }
 
@@ -264,7 +309,7 @@ struct FloodModel {
 	rumor: &'static Rumor,
 	rules: Rules,
 	gateways: Vec<Gateway>,
-	in_flight: BTreeSet<usize>,
+	in_flight: InFlight,
 	restarted: bool,
 }
 
@@ -275,7 +320,7 @@ impl FloodModel {
 		let gateways = (0..GATEWAYS).map(gateway).collect();
 
 		let rumor = shared_rumor();
-		let mut flood = Self { rumor, rules, gateways, in_flight: BTreeSet::new(), restarted: false };
+		let mut flood = Self { rumor, rules, gateways, in_flight: InFlight::default(), restarted: false };
 		flood.take_in(ORIGIN);
 		flood
 	}
@@ -291,14 +336,14 @@ impl FloodModel {
 		let frame = rumor.verified.frame();
 		let journaled = rumor.admitted.journal(gateway.journal.as_ref(), SIGNER, frame, NOW);
 		let journaled = journaled.expect("the model journal has room for its rumor");
-
 		let Intake::Consume { reflood } = rumor.admitted.intake(journaled, Some(())) else {
 			return;
 		};
 
 		gateway.apply();
+
 		if reflood.is_some() {
-			self.in_flight.extend(neighbors(at));
+			self.in_flight.send(neighbors(at));
 		}
 	}
 
@@ -307,7 +352,7 @@ impl FloodModel {
 	/// in flight.
 	fn restart(&mut self) {
 		let (rumor, rules) = (self.rumor, self.rules);
-		let inbound = self.in_flight.contains(&RESTARTING);
+		let inbound = self.in_flight.holds(RESTARTING);
 		let Some(gateway) = self.gateways.get_mut(RESTARTING) else {
 			return;
 		};
@@ -335,7 +380,7 @@ impl Model for FloodModel {
 	fn take(&mut self, step: Step) {
 		match step {
 			Step::Deliver(to) => {
-				if self.in_flight.remove(&to) {
+				if self.in_flight.take(to) {
 					self.take_in(to);
 				}
 			}
@@ -402,6 +447,14 @@ fn duplicates(graph: &Graph<FloodModel>) -> HashSet<usize> {
 fn the_flood_model_reaches_a_duplicate_at_each_gateway() {
 	let duplicates = duplicates(house());
 	assert_eq!(duplicates.len(), GATEWAYS, "{duplicates:?}");
+}
+
+/// The search reaches two copies in flight to one gateway at once, so the
+/// property of one apply reads the second delivery too.
+#[test]
+fn the_flood_model_reaches_two_copies_in_flight_to_one_gateway() {
+	let two = house().states().iter().any(|state| state.in_flight.holds_two_to_one());
+	assert!(two);
 }
 
 /// Each gateway applies the rumor at most once.

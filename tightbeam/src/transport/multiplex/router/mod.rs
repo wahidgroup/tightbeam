@@ -42,3 +42,6 @@ pub use outbound::Outbound;
 pub use shared::Expiry;
 #[cfg(feature = "testing")]
 pub use shared::{MuxShared, OpenRequest, RekeyPhase, StreamOutcome, StreamReservation};
+
+#[cfg(all(test, feature = "testing-fdr", mux_rekey))]
+pub(crate) use fixtures::{FlagWake, Parked};

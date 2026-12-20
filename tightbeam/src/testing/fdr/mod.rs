@@ -23,6 +23,6 @@ pub use config::*;
 #[cfg(feature = "testing-fdr")]
 pub use explorer::*;
 #[cfg(feature = "testing-fdr")]
-pub use model::{Completion, Graph, Model};
+pub use model::{Completion, Graph, Model, Stranded};
 #[cfg(feature = "testing-fdr")]
 pub use subsys::*;

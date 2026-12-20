@@ -7,7 +7,8 @@
 //! - The peer opens its streams in order, grants credit for each reply, and cancels a stream.
 //! - The handler of each stream admits the debit of its reply, owes its
 //!   records, and sends one chunk per poll.
-//! - The responder aborts the handler of a cancelled stream and drops the ledger of its reply.
+//! - The responder holds the handler of each accepted stream in flight, aborts
+//!   the handler of a cancelled stream, and drops the ledger of its reply.
 //! - The server answers a renewal, which resets its budget.
 //! - The server debits a request of its own, as `MuxHandle::emit_on_stream` does.
 //! - The server sends its GoAway, and its reader or its writer ends.
@@ -27,17 +28,19 @@
 //! # Scope
 //!
 //! - The first three properties hold for the decisions of [`MuxShared`], which each step calls.
-//! - The cancel, the abort, and the reply steps call [`MuxShared`] in the
-//!   order of the reader, the responder, and `MuxLink::send_response`, so
-//!   the fourth holds for that order. The tests of the responder hold its
-//!   own order.
+//! - The abort step calls the set of handlers that the responder holds in
+//!   flight, and the cancel and the reply steps call [`MuxShared`] in the order
+//!   of the reader and `MuxLink::send_response`, so the fourth holds for that
+//!   order. The tests of the responder hold the order of its loop.
 //! - The model leaves out the reassembly, the receive credit, and the rekey
 //!   exchange, which the reader keeps, and the read deadline of each wait of
 //!   a reply.
 
-use core::task::Poll;
+use core::task::{Poll, Waker};
+use std::sync::Arc;
 
 use futures::channel::mpsc;
+use futures::future::AbortHandle;
 
 use crate::testing::fdr::{Completion, Graph, Model};
 use crate::transport::envelopes::{GoAwayReason, MuxDataPackage, TransportEnvelope};
@@ -46,7 +49,9 @@ use crate::transport::multiplex::MuxRole;
 use crate::transport::{TransportError, TransportFailure};
 
 use super::fixtures::{FlagWake, Parked};
+use super::link::Pulse;
 use super::outbound::Outbound;
+use super::responder::{InFlight, InFlightSet};
 use super::shared::{BudgetStanding, MuxShared, PeerStream};
 
 /// The streams that the peer opens.
@@ -85,8 +90,8 @@ enum Step {
 	/// The reader takes the peer's cancel of the stream, which drops its
 	/// ledger and queues the abort of its handler.
 	Cancel(usize),
-	/// The responder aborts the handler of a cancelled stream and drops the
-	/// ledger of its reply.
+	/// The responder takes the queued cancel of the stream, which aborts its
+	/// handler and drops the ledger of its reply.
 	Abort(usize),
 	/// The server answers a renewal, which resets its budget at the
 	/// `RekeyAck`.
@@ -196,6 +201,14 @@ impl Reply {
 		}
 	}
 
+	/// The waker that the handler of this reply parked on at its last poll.
+	fn waker(&self) -> Option<&Waker> {
+		match self {
+			Self::Owing { parked: Some(parked), .. } => Some(parked.waker()),
+			Self::Idle | Self::Admitted | Self::Owing { parked: None, .. } | Self::Done(_) => None,
+		}
+	}
+
 	/// Whether the handler of this reply waits on a waker that has not fired.
 	fn waits(&self) -> bool {
 		match self {
@@ -231,6 +244,9 @@ struct Stream {
 	/// Whether the handler waited on its waker when its ledger ended under it.
 	cut_while_parked: bool,
 	reply: Reply,
+	/// The abort handle of the handler that the responder holds in flight for
+	/// an accepted stream.
+	handler: Option<AbortHandle>,
 }
 
 impl Stream {
@@ -241,6 +257,7 @@ impl Stream {
 			cut_under_reply: false,
 			cut_while_parked: false,
 			reply: Reply::Idle,
+			handler: None,
 		}
 	}
 
@@ -280,15 +297,13 @@ impl Stream {
 		}
 	}
 
-	/// Aborts the handler of a cancelled stream, and answers whether a reply
-	/// under way stopped.
-	fn abort(&mut self) -> bool {
-		if !self.cancelled || self.reply.ended() {
-			return false;
+	/// Ends a reply that has not ended once the responder aborted its handler,
+	/// because an aborted handler never polls again.
+	fn stop_if_aborted(&mut self) {
+		let aborted = self.handler.as_ref().is_some_and(AbortHandle::is_aborted);
+		if aborted && !self.reply.ended() {
+			self.reply = Reply::Done(Ended::Aborted);
 		}
-
-		self.reply = Reply::Done(Ended::Aborted);
-		true
 	}
 
 	/// Whether the stream waits for its reply.
@@ -316,7 +331,11 @@ impl Stream {
 
 /// One server connection that the search drives through a path of steps.
 struct Connection {
-	shared: MuxShared,
+	shared: Arc<MuxShared>,
+	/// The handlers in flight of the responder, by the stream each answers.
+	in_flight: InFlightSet,
+	/// The pace of the link, which dates the start of each handler.
+	pulse: Pulse,
 	outbound: mpsc::Sender<Outbound>,
 	/// The writer queue, which the model leaves unread, and which closes when
 	/// the writer ends.
@@ -348,13 +367,16 @@ impl Connection {
 		let credits = reserve.saturating_add(1);
 		let budget = reserve.saturating_add(credits);
 		let settings = symmetric.with_send_budget(Some(budget));
-		let shared = MuxShared::new(MuxRole::Server, &settings);
+		let shared = Arc::new(MuxShared::new(MuxRole::Server, &settings));
+		let in_flight = InFlightSet::new(Arc::clone(&shared));
 
 		let (outbound, wire) = mpsc::channel(64);
 		let streams = (0..STREAMS).map(|_| Stream::new()).collect();
 
 		Self {
 			shared,
+			in_flight,
+			pulse: Pulse::fixture(),
 			outbound,
 			wire,
 			streams,
@@ -392,11 +414,21 @@ impl Connection {
 			Step::ReaderEnds => self.end_reader(),
 			Step::WriterEnds => self.end_writer(),
 		}
+
+		self.reap();
+	}
+
+	/// The responder forgets the handler of each reply that ended. Its loop
+	/// polls its handlers before its queue, so it forgets a finished handler
+	/// before it takes a later cancel.
+	fn reap(&mut self) {
+		let ended = self.picked(|stream| stream.reply.ended());
+		ended.into_iter().for_each(|index| self.in_flight.finished(Self::id_of(index)));
 	}
 
 	/// The reader registers the peer's open of the stream at `index`, once
 	/// every earlier stream opened, because the peer allocates its IDs in
-	/// order.
+	/// order. The responder holds the handler of an accepted stream in flight.
 	fn open(&mut self, index: usize) {
 		let earlier_opened = self.streams.iter().take(index).all(|stream| stream.opened.is_some());
 		let unopened = self.streams.get(index).is_some_and(|stream| stream.opened.is_none());
@@ -411,9 +443,26 @@ impl Connection {
 			Err(_) => return,
 		};
 
+		let handler = match opened {
+			Opened::Accepted { .. } => Some(self.hold_handler(index)),
+			Opened::Refused => None,
+		};
 		if let Some(stream) = self.streams.get_mut(index) {
 			stream.opened = Some(opened);
+			stream.handler = handler;
 		}
+	}
+
+	/// The responder holds a handler for the stream at `index` in flight, as
+	/// its loop does for each stream that it takes, and returns the handle that
+	/// aborts the handler. Each poll of the handler is a step of the model
+	/// rather than a task, so the model drops the registration of the abort.
+	fn hold_handler(&mut self, index: usize) -> AbortHandle {
+		let (abort, _registration) = AbortHandle::new_pair();
+		let handler = InFlight::new(abort.clone(), &self.pulse);
+		self.in_flight.insert(Self::id_of(index), handler);
+
+		abort
 	}
 
 	/// The handler admits the debit of its reply, as `MuxLink::send_response`
@@ -547,13 +596,21 @@ impl Connection {
 		}
 	}
 
-	/// The responder aborts the handler of a cancelled stream and drops the
-	/// ledger of its reply.
+	/// The responder takes the cancel that the reader queued for the stream at
+	/// `index`, as its loop does: its set of handlers in flight aborts the
+	/// handler and drops the ledger of the reply. The model leaves out the
+	/// cancel budget, which the tests of the responder hold, so it reads the
+	/// abort alone and not whether the cancel spends the budget.
 	fn abort(&mut self, index: usize) {
-		let stopped = self.streams.get_mut(index).is_some_and(Stream::abort);
-		if stopped {
-			self.shared.finish_send_stream(Self::id_of(index));
+		let Some(stream) = self.streams.get_mut(index) else {
+			return;
+		};
+		if !stream.cancelled {
+			return;
 		}
+
+		let _spends_budget = self.in_flight.cancel(Self::id_of(index), &self.pulse);
+		stream.stop_if_aborted();
 	}
 
 	/// The reader answers a renewal, which resets the budget of the server at
@@ -703,7 +760,8 @@ struct Facts {
 	/// Whether the budget refused a request, and whether a request spent the
 	/// reserve.
 	requests: (bool, bool),
-	/// The facts of the shared state, as [`MuxShared::facts`] reads them.
+	/// The facts of the shared state, as [`MuxShared::facts`] reads them, with
+	/// the handler of each stream as its party.
 	shared: String,
 }
 
@@ -723,6 +781,7 @@ impl Model for Connection {
 	fn facts(&self) -> Facts {
 		let streams = self.streams.iter().map(Stream::facts).collect();
 		let ids = (0..STREAMS).map(Connection::id_of);
+		let handlers = self.streams.iter().map(|stream| stream.reply.waker());
 
 		Facts {
 			streams,
@@ -730,7 +789,7 @@ impl Model for Connection {
 			drained: self.drained,
 			renewed_mid_reply: self.renewed_mid_reply,
 			requests: (self.request_refused, self.request_spent_reserve),
-			shared: self.shared.facts(ids),
+			shared: self.shared.facts(ids, handlers),
 		}
 	}
 

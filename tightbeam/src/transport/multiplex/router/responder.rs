@@ -314,12 +314,17 @@ struct CancelAbuse;
 
 /// A handler in flight, beside the instant it started on the clock of the
 /// link.
-struct InFlight {
+pub(super) struct InFlight {
 	abort: AbortHandle,
 	started: MonotonicInstant,
 }
 
 impl InFlight {
+	/// A handler that `abort` aborts, started at the reading of `pulse`.
+	pub(super) fn new(abort: AbortHandle, pulse: &Pulse) -> Self {
+		Self { abort, started: pulse.now() }
+	}
+
 	/// Aborts the handler, and answers whether its cancel spends the cancel
 	/// budget.
 	///
@@ -338,13 +343,13 @@ impl InFlight {
 /// A handler that the set aborts, or that the set still holds when the
 /// responder ends, never polls again, so the set drops the reply ledger of
 /// its stream. A handler that finishes drops its own.
-struct InFlightSet {
+pub(super) struct InFlightSet {
 	shared: Arc<MuxShared>,
 	handlers: HashMap<u32, InFlight>,
 }
 
 impl InFlightSet {
-	fn new(shared: Arc<MuxShared>) -> Self {
+	pub(super) fn new(shared: Arc<MuxShared>) -> Self {
 		Self { shared, handlers: HashMap::new() }
 	}
 
@@ -354,12 +359,12 @@ impl InFlightSet {
 	}
 
 	/// Holds `handler`, which answers the stream `stream_id`.
-	fn insert(&mut self, stream_id: u32, handler: InFlight) {
+	pub(super) fn insert(&mut self, stream_id: u32, handler: InFlight) {
 		self.handlers.insert(stream_id, handler);
 	}
 
 	/// Forgets the handler of `stream_id`, which finished.
-	fn finished(&mut self, stream_id: u32) {
+	pub(super) fn finished(&mut self, stream_id: u32) {
 		self.handlers.remove(&stream_id);
 	}
 
@@ -370,7 +375,7 @@ impl InFlightSet {
 	/// The reader drops the reply ledger before it queues the cancel, and the
 	/// loop polls its handlers before its queue, so a reply can register a
 	/// fresh ledger between the two.
-	fn cancel(&mut self, stream_id: u32, pulse: &Pulse) -> Option<bool> {
+	pub(super) fn cancel(&mut self, stream_id: u32, pulse: &Pulse) -> Option<bool> {
 		let handler = self.handlers.remove(&stream_id)?;
 		let spends = handler.abort(pulse);
 		self.shared.finish_send_stream(stream_id);
@@ -583,7 +588,7 @@ impl MuxResponder {
 					// Each handler runs as its own task, so a slow one leaves
 					// the loop free.
 					let (abort, registration) = AbortHandle::new_pair();
-					in_flight.insert(stream_id, InFlight { abort, started: self.link.pulse().now() });
+					in_flight.insert(stream_id, InFlight::new(abort, self.link.pulse()));
 
 					let work = dispatch(stream_id, work);
 					let task = async move { (stream_id, work.await) };
