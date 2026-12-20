@@ -443,7 +443,7 @@ mod tests {
 	const DISCONNECT: Urn<'static> = crate::urn!("test", "event:cspm/disconnect");
 	const SETTLE: Urn<'static> = crate::urn!("test", "event:cspm/settle");
 
-	// The session of README §12.5.5, which can end while it is idle.
+	// The session of the CSPM export example, which can end while it is idle.
 	crate::tb_process_spec! {
 		pub Session,
 		events { observable { CONNECT, DISCONNECT } hidden { } }

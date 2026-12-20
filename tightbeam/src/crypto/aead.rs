@@ -1962,41 +1962,49 @@ mod proofs {
 	}
 
 	/// Whether `limit` holds the invariant of a send limit: its record count
-	/// lies at or below its volume bound, and the volume bound at or below
+	/// lies at or below its volume bound, and the volume bound lies at or below
 	/// [`DEFAULT_REKEY_RECORD_LIMIT`], the bound below which a receiver admits
 	/// a sequence number.
 	fn holds(limit: SendLimit) -> bool {
 		limit.records <= limit.volume_bound && limit.volume_bound <= DEFAULT_REKEY_RECORD_LIMIT
 	}
 
-	/// The limit after one step of configuration: a record count of `value`
-	/// when `records` is true, and a volume of `value` otherwise.
-	fn configured(limit: SendLimit, records: bool, value: u64) -> SendLimit {
-		if records {
-			limit.with_records(value)
-		} else {
-			limit.with_volume_records(value)
+	/// One step of the configuration of a send limit.
+	#[derive(Clone, Copy, PartialEq, Eq, kani::Arbitrary)]
+	enum Configure {
+		/// A new record count.
+		Records,
+		/// A new volume, in records.
+		Volume,
+	}
+
+	/// The limit after one step of configuration to `value`.
+	fn configured(limit: SendLimit, step: Configure, value: u64) -> SendLimit {
+		match step {
+			Configure::Records => limit.with_records(value),
+			Configure::Volume => limit.with_volume_records(value),
 		}
 	}
 
-	/// The step rule of a send limit, as [`SendLimit`] and its controls decide
-	/// it. From any limit that holds the invariant of [`holds`]:
+	/// The step rule of any send limit that holds the invariant of [`holds`],
+	/// as [`SendLimit`] and its controls decide it:
 	///
 	/// - A new record count or a new volume keeps the invariant, and no step raises the volume bound.
-	/// - A record count at or below the volume bound takes effect as asked, and
-	///   a volume at or above the bound changes nothing.
+	/// - A record count at or below the volume bound takes effect as asked.
+	/// - A volume below the bound lowers the bound to it and clamps the record
+	///   count to it. A volume at or above the bound leaves the limit as it is.
 	/// - A reserve passes a counter below the record count alone, and moves it one on.
 	///
-	/// With the start harness, each limit that a send key reaches holds the
-	/// invariant. So each record takes its own sequence number below the
-	/// receive bound.
+	/// With [`a_new_send_key_starts_below_the_receive_bound`], each limit that
+	/// a send key reaches holds the invariant, so each record takes its own
+	/// sequence number below the receive bound.
 	fn reserves_each_sequence_below_the_receive_bound(
-		configure: impl Fn(SendLimit, bool, u64) -> SendLimit,
+		configure: impl Fn(SendLimit, Configure, u64) -> SendLimit,
 		reserve: impl Fn(SendLimit, u64) -> Option<u64>,
 	) {
 		let limit = SendLimit { records: kani::any(), volume_bound: kani::any() };
 		kani::assume(holds(limit));
-		let (records_step, value, used): (bool, u64, u64) = kani::any();
+		let (step, value, used): (Configure, u64, u64) = kani::any();
 
 		kani::cover!(limit.volume_bound == DEFAULT_REKEY_RECORD_LIMIT, "the default volume bound");
 		kani::cover!(limit.records == 0, "a record count of 0");
@@ -2004,9 +2012,16 @@ mod proofs {
 			limit.records == limit.volume_bound && limit.records > 0,
 			"a record count at the volume bound"
 		);
-		kani::cover!(!records_step && value < limit.records, "a volume below the record count");
 		kani::cover!(
-			records_step && value > limit.volume_bound,
+			step == Configure::Volume && value < limit.records,
+			"a volume below the record count"
+		);
+		kani::cover!(
+			step == Configure::Volume && limit.records < value && value < limit.volume_bound,
+			"a volume between the record count and the bound"
+		);
+		kani::cover!(
+			step == Configure::Records && value > limit.volume_bound,
 			"a record count past the volume bound"
 		);
 		kani::cover!(
@@ -2015,14 +2030,18 @@ mod proofs {
 		);
 		kani::cover!(used == limit.records, "the counter at the record count");
 
-		let next = configure(limit, records_step, value);
+		let next = configure(limit, step, value);
 		let reserved = reserve(limit, used);
 		assert!(holds(next));
 		assert!(next.volume_bound <= limit.volume_bound);
-		if records_step && value <= limit.volume_bound {
+		if step == Configure::Records && value <= limit.volume_bound {
 			assert!(next.records == value);
 		}
-		if !records_step && value >= limit.volume_bound {
+		if step == Configure::Volume && value < limit.volume_bound {
+			assert!(next.volume_bound == value);
+			assert!(next.records == limit.records.min(value));
+		}
+		if step == Configure::Volume && value >= limit.volume_bound {
 			assert!(next == limit);
 		}
 		assert!(reserved.is_some() == (used < limit.records));
@@ -2047,12 +2066,9 @@ mod proofs {
 	#[kani::proof]
 	#[kani::should_panic]
 	fn a_volume_that_keeps_the_record_count_breaks_the_rule() {
-		let keeps_the_count = |limit: SendLimit, records: bool, value: u64| {
-			if records {
-				limit.with_records(value)
-			} else {
-				SendLimit { volume_bound: limit.volume_bound.min(value), ..limit }
-			}
+		let keeps_the_count = |limit: SendLimit, step: Configure, value: u64| match step {
+			Configure::Records => limit.with_records(value),
+			Configure::Volume => SendLimit { volume_bound: limit.volume_bound.min(value), ..limit },
 		};
 
 		reserves_each_sequence_below_the_receive_bound(keeps_the_count, SendLimit::reserve);

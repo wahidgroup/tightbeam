@@ -301,11 +301,11 @@ where
 	async fn control_frame(&self, id: impl AsRef<[u8]>, message: impl Message) -> Result<Frame, TightBeamError> {
 		let id = id.as_ref();
 		// `metadata.order` is the control freshness binding (CWE-294), and the
-		// orders of the hive increase strictly (README §5.7.1).
+		// orders of the hive increase strictly.
 		let order = self.issue_clock.issue();
 		match self.config.hive_tls.as_ref() {
 			Some(hive_tls) => {
-				// Signatures are a V1 field (§5.6), so a signed frame is V1.
+				// Signatures are a V1 field, so a signed frame is V1.
 				let mut signed = Version::V1
 					.compose()
 					.with_id(id)

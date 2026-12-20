@@ -404,6 +404,7 @@ mod tests {
 		cases {
 			a_refused_connect_proves_it => (ClusterError::ConnectFailed, true),
 			an_answer_from_another_identity_proves_it => (ClusterError::PeerMismatch, true),
+			an_address_the_protocol_cannot_dial_proves_it => (ClusterError::InvalidAddress(Vec::new()), true),
 			a_failed_write_proves_it => (ClusterError::Transport(TransportError::SendFailed), true),
 			an_unavailable_reply_proves_it => (
 				ClusterError::Transport(TransportError::OperationFailed(TransportFailure::Unavailable)),
@@ -418,6 +419,10 @@ mod tests {
 				false
 			),
 			a_reply_that_never_came_does_not => (ClusterError::NoResponse, false),
+			a_reply_deadline_does_not => (
+				ClusterError::Transport(TransportError::OperationFailed(TransportFailure::DeadlineExceeded)),
+				false
+			),
 			a_closed_connection_does_not => (ClusterError::Transport(TransportError::ConnectionClosed), false),
 			a_malformed_reply_does_not => (ClusterError::MalformedResponse, false),
 		}

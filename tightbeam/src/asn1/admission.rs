@@ -672,27 +672,27 @@ mod proofs {
 	/// A universal SET that a proof draws, with the order that X.690 § 11.6
 	/// gives its elements.
 	struct DrawnSet<const N: usize, const P: usize> {
-		/// The DER of the SET.
+		/// The DER that encodes the SET.
 		der: [u8; N],
 		/// The order of each element and the one after it, in each SET of
 		/// `der`, read from the drawn values apart from their encodings.
 		pairs: [Ordering; P],
 	}
 
-	/// The DER of a SET of the one-octet OCTET STRING values `first` and
-	/// `second`, in that order. The encodings `04 01 v` of two such values
+	/// The DER of a SET that holds the one-octet OCTET STRING values `first`
+	/// and `second`, in that order. The encodings `04 01 v` of two such values
 	/// differ at `v` alone, so they sort as the values do.
 	fn set_of_two(first: u8, second: u8) -> [u8; 8] {
 		[0x31, 0x06, 0x04, 0x01, first, 0x04, 0x01, second]
 	}
 
-	/// A SET of two one-octet OCTET STRING values.
+	/// A SET that holds two one-octet OCTET STRING values.
 	fn a_set_of_two() -> DrawnSet<8, 1> {
 		let [first, second]: [u8; 2] = kani::any();
 		DrawnSet { der: set_of_two(first, second), pairs: [first.cmp(&second)] }
 	}
 
-	/// A SET of three one-octet OCTET STRING values.
+	/// A SET that holds three one-octet OCTET STRING values.
 	fn a_set_of_three() -> DrawnSet<11, 2> {
 		let [first, second, third]: [u8; 3] = kani::any();
 		let pairs = [first.cmp(&second), second.cmp(&third)];
@@ -705,9 +705,9 @@ mod proofs {
 		DrawnSet { der, pairs }
 	}
 
-	/// A SET of two SETs of two one-octet OCTET STRING values each. The two
-	/// inner SETs share their header octets and differ at their values alone,
-	/// so they sort as their pairs of values do, the first value first.
+	/// A SET that holds two SETs of two one-octet OCTET STRING values each. The
+	/// two inner SETs share their header octets and differ at their values
+	/// alone, so they sort as their pairs of values do, the first value first.
 	fn a_set_of_sets() -> DrawnSet<18, 3> {
 		let [first, second, third, fourth]: [u8; 4] = kani::any();
 		let outer = (first, second).cmp(&(third, fourth));
@@ -725,9 +725,37 @@ mod proofs {
 		DrawnSet { der, pairs }
 	}
 
+	/// A SET that holds a NULL and two one-octet OCTET STRING values, with the
+	/// NULL at place `null_at` of the three. The NULL differs from each
+	/// OCTET STRING in tag and in length, and it sorts after both, because the
+	/// tag 04 of an OCTET STRING lies below the tag 05 of a NULL.
+	fn a_set_with_a_null(null_at: usize) -> DrawnSet<10, 2> {
+		const NULL: (u8, u8) = (0x05, 0);
+
+		let [first, second]: [u8; 2] = kani::any();
+		let (der, keys) = match null_at {
+			0 => (
+				[0x31, 0x08, 0x05, 0x00, 0x04, 0x01, first, 0x04, 0x01, second],
+				[NULL, (0x04, first), (0x04, second)],
+			),
+			1 => (
+				[0x31, 0x08, 0x04, 0x01, first, 0x05, 0x00, 0x04, 0x01, second],
+				[(0x04, first), NULL, (0x04, second)],
+			),
+			_ => (
+				[0x31, 0x08, 0x04, 0x01, first, 0x04, 0x01, second, 0x05, 0x00],
+				[(0x04, first), (0x04, second), NULL],
+			),
+		};
+
+		let pairs = [keys[0].cmp(&keys[1]), keys[1].cmp(&keys[2])];
+		DrawnSet { der, pairs }
+	}
+
 	/// The rule of the walk over a universal SET whose elements are one-octet
-	/// OCTET STRING values or SETs of them, as [`DerAdmission::admit`] and its
-	/// controls decide it under each set of rules:
+	/// OCTET STRING values, a NULL, or SETs of them, as
+	/// [`DerAdmission::admit`] and its controls decide it under each set of
+	/// rules:
 	///
 	/// - The walk admits the DER exactly when each SET in it holds each element
 	///   below the one after it, which is the ascending order of X.690 § 11.6.
@@ -823,6 +851,39 @@ mod proofs {
 		each_set_holds_its_elements_in_ascending_order(a_set_of_sets, |rules: DerAdmission, der: [u8; 18]| {
 			rules.admit_elements(&Element::first(&der)?)
 		});
+	}
+
+	/// The walk holds the rule of
+	/// [`each_set_holds_its_elements_in_ascending_order`] over a SET whose
+	/// elements differ in tag and in length, with the NULL at each place in
+	/// turn. Under a drawn place, the walk needs more than 12 GB.
+	#[kani::proof]
+	#[kani::unwind(8)]
+	fn a_set_with_a_null_is_admitted_in_ascending_order_alone() {
+		for null_at in 0..3 {
+			each_set_holds_its_elements_in_ascending_order(|| a_set_with_a_null(null_at), DerAdmission::admit);
+		}
+	}
+
+	/// The control: a walk that sorts the shorter element first, as a compare
+	/// by length does, breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	#[kani::unwind(8)]
+	fn a_walk_that_sorts_the_shorter_element_first_breaks_the_rule() {
+		for null_at in 0..3 {
+			each_set_holds_its_elements_in_ascending_order(
+				|| a_set_with_a_null(null_at),
+				|rules: DerAdmission, der: [u8; 10]| {
+					let null_first = der[2] == 0x05;
+					if null_first && der[6] < der[9] {
+						Ok(())
+					} else {
+						rules.admit(der)
+					}
+				},
+			);
+		}
 	}
 
 	/// The most octets that the expected encoding and each run hold.

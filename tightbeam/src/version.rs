@@ -7,7 +7,7 @@ use crate::Message;
 
 /// A Frame or Metadata field that only later protocol versions carry.
 ///
-/// This enum is the version-to-field mapping of §5.6 of the specification.
+/// This enum maps each gated field to the version that introduces it.
 /// An encoder MUST NOT emit a gated field below its [`GatedField::since`]
 /// version, and a decoder MUST reject a frame that carries one. A frame in
 /// memory refuses such a field with [`UnsupportedField`].
