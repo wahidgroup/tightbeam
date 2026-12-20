@@ -842,9 +842,15 @@ impl RenewalHooks {
 	}
 }
 
+#[cfg(all(test, feature = "testing-fdr"))]
+mod model;
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::collections::BTreeMap;
+	use std::sync::{Mutex, PoisonError};
+
 	use crate::asn1::{AlgorithmIdentifier, AuthEnvelopedData, DigestInfo};
 	use crate::cms::enveloped_data::RecipientInfo;
 	use crate::crypto::aead::DirectionalCiphers;
@@ -903,6 +909,7 @@ mod tests {
 	const KEY_AGREEMENT_SEED: u8 = 0x32;
 
 	/// One party of a rekey: its signing identity and its static key.
+	#[derive(Clone)]
 	struct Identity {
 		signing: SigningIdentity,
 		public_key: PublicKey<Secp256k1>,
@@ -917,12 +924,20 @@ mod tests {
 		}
 	}
 
-	/// The party whose static key is the fixed key of `seed`.
+	/// The party whose static key is the fixed key of `seed`. Each seed builds
+	/// its party once, because the rekey model builds both parties again on
+	/// each path that it replays.
 	fn test_identity(seed: u8) -> Identity {
-		let signing_key = TestKey::fixed(seed);
-		let verifying_key = *signing_key.verifying_key();
-		let signing = TestIdentity::of(&signing_key);
-		Identity { signing, public_key: PublicKey::from(verifying_key) }
+		static BUILT: Mutex<BTreeMap<u8, Identity>> = Mutex::new(BTreeMap::new());
+		let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+		let identity = built.entry(seed).or_insert_with(|| {
+			let signing_key = TestKey::fixed(seed);
+			let verifying_key = *signing_key.verifying_key();
+			let signing = TestIdentity::of(&signing_key);
+			Identity { signing, public_key: PublicKey::from(verifying_key) }
+		});
+
+		identity.clone()
 	}
 
 	/// The house exchange of the tests.

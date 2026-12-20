@@ -15,6 +15,13 @@
 //! - Each renewal ends, from every state that holds one, over the steps that complete work.
 //! - Each stream resolves, from every state that holds one, before and after a GoAway, over the same steps.
 //! - Each producer whose stream ended finishes on its own wake, over its own polls alone.
+//!
+//! Two properties hold in every state:
+//!
+//! - The owed chunks of the connection are the sum of the owed chunks of each ledger.
+//! - Under a cap below the stream count, each live stream holds one cap slot,
+//!   no more streams live than the cap, and a connection that admits streams
+//!   and holds no live stream admits a reservation.
 
 use core::task::{Context, Poll, Waker};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +50,10 @@ use super::common::chunked_offer;
 
 /// The streams of one model connection.
 const STREAMS: usize = 2;
+
+/// The local cap of the capped graph, below the stream count, so a
+/// reservation waits for the slot of the other stream.
+const CAPPED: u32 = 1;
 
 /// The chunk records of each stream: the Open record and one owed chunk.
 const RECORDS: u64 = 2;
@@ -260,8 +271,9 @@ struct Connection {
 }
 
 impl Connection {
-	fn new(receipt: &StoredReceipt) -> Self {
-		let settings = MuxSettings::symmetric(STREAMS as u32).with_initial_credit(INITIAL_CREDIT);
+	/// A connection whose local cap is `cap`.
+	fn new(receipt: &StoredReceipt, cap: u32) -> Self {
+		let settings = MuxSettings::symmetric(cap).with_initial_credit(INITIAL_CREDIT);
 		let shared = Arc::new(MuxShared::new(MuxRole::Client, &settings));
 		shared.mark_rekey_attached();
 
@@ -584,11 +596,15 @@ impl Connection {
 			.expect("a state with no fault model records the GoAway");
 	}
 
+	/// The indices of the streams that `holds` picks.
+	fn picked(&self, holds: impl Fn(&Stream) -> bool) -> Vec<usize> {
+		let indexed = self.streams.iter().enumerate();
+		indexed.filter(|(_, stream)| holds(stream)).map(|(index, _)| index).collect()
+	}
+
 	/// The streams that wait for their outcome.
 	fn unresolved(&self) -> Vec<usize> {
-		let waiting = |stream: &Stream| matches!(stream, Stream::Reserved(..) | Stream::Open(..));
-		let indexed = self.streams.iter().enumerate();
-		indexed.filter(|(_, stream)| waiting(stream)).map(|(index, _)| index).collect()
+		self.picked(|stream| matches!(stream, Stream::Reserved(..) | Stream::Open(..)))
 	}
 
 	/// Whether a GoAway went out or came in.
@@ -620,12 +636,23 @@ struct Reached {
 	unresolved: Vec<usize>,
 	/// The producers that still wait on a stream that ended.
 	stranded: Vec<usize>,
+	/// The owed chunks of the connection differ from the sum of its ledgers.
+	drifts: bool,
+	/// The cap slots that the shared state counts.
+	load: usize,
+	/// The streams that hold a cap slot.
+	live: usize,
+	/// The streams that no caller asked for.
+	absent: Vec<usize>,
+	/// Whether the pending table admits new streams.
+	admits: bool,
 }
 
 impl Reached {
 	fn of(connection: &Connection) -> Self {
 		let phase = connection.shared.rekey_phase();
 		let unresolved = connection.unresolved();
+		let live = unresolved.len();
 		let owed = unresolved.iter().any(|index| connection.owed(*index) > 0);
 		let floored = connection.shared.hard_floor();
 		let reserved = connection.streams.iter().any(|stream| matches!(stream, Stream::Reserved(..)));
@@ -642,6 +669,11 @@ impl Reached {
 			reserved,
 			unresolved,
 			stranded: connection.stranded(),
+			drifts: connection.shared.owed_count_drifts(),
+			load: connection.shared.open_load(),
+			live,
+			absent: connection.picked(|stream| matches!(stream, Stream::Absent)),
+			admits: connection.shared.admits_streams(),
 		}
 	}
 }
@@ -711,10 +743,22 @@ async fn settled_receipt() -> Result<StoredReceipt, TightBeamError> {
 	receipt.ok_or_else(|| expectation_failure("a budgeted handshake settles a receipt"))
 }
 
-/// The graph of the model connection.
-async fn graph() -> Result<Graph<Connection>, TightBeamError> {
+/// The graph of the model connection under the local cap `cap`.
+async fn graph_under(cap: u32) -> Result<Graph<Connection>, TightBeamError> {
 	let receipt = settled_receipt().await?;
-	Ok(Graph::search(|| Connection::new(&receipt), MAX_STATES))
+	Ok(Graph::search(|| Connection::new(&receipt, cap), MAX_STATES))
+}
+
+/// The graph of the model connection, whose cap admits every stream.
+async fn graph() -> Result<Graph<Connection>, TightBeamError> {
+	graph_under(STREAMS as u32).await
+}
+
+/// Whether the state at `from` holds an absent stream whose reservation is
+/// no edge of `graph`.
+fn refuses_a_reservation(graph: &Graph<Connection>, from: usize, state: &Reached) -> bool {
+	let reserves = |index: usize| graph.edges().any(|edge| edge.0 == from && edge.1 == Step::Reserve(index));
+	state.absent.iter().any(|index| !reserves(*index))
 }
 
 /// The search reaches the floor while the ack waits on an owed chunk, a caller
@@ -777,5 +821,80 @@ async fn the_connection_model_wakes_each_producer_at_the_end_of_its_stream() -> 
 		})
 		.collect();
 	assert_eq!(outcomes, vec![Completion::HOLDS; CLOSER + 1]);
+	Ok(())
+}
+
+/// The owed chunks of the connection are the sum of the owed chunks of each
+/// ledger, in every state.
+#[tokio::test]
+async fn the_connection_model_keeps_the_owed_count_of_its_ledgers() -> TestResult {
+	let graph = graph().await?;
+	let drifted = graph.states().iter().any(|state| state.drifts);
+	assert!(!drifted);
+	Ok(())
+}
+
+/// Under a cap below the stream count, the search reaches a full cap on a
+/// connection that admits streams, where the reservation of an absent stream
+/// finds no slot, so the cap properties hold with their hazard.
+#[tokio::test]
+async fn the_capped_model_reaches_a_full_cap() -> TestResult {
+	let graph = graph_under(CAPPED).await?;
+	let refuses = |(from, state): (usize, &Reached)| {
+		let full = state.live == CAPPED as usize && state.admits;
+		full && refuses_a_reservation(&graph, from, state)
+	};
+
+	let reached = graph.states().iter().enumerate().any(refuses);
+	assert!(reached);
+	Ok(())
+}
+
+/// Under a cap below the stream count, each live stream holds one cap slot,
+/// in every state.
+#[tokio::test]
+async fn the_capped_model_holds_one_slot_for_each_live_stream() -> TestResult {
+	let graph = graph_under(CAPPED).await?;
+	let miscounted: Vec<(usize, usize)> = graph
+		.states()
+		.iter()
+		.filter(|state| state.load != state.live)
+		.map(|state| (state.load, state.live))
+		.collect();
+	assert!(miscounted.is_empty(), "{miscounted:?}");
+	Ok(())
+}
+
+/// Under a cap below the stream count, no more streams live than the cap, in
+/// every state.
+#[tokio::test]
+async fn the_capped_model_lives_within_its_cap() -> TestResult {
+	let graph = graph_under(CAPPED).await?;
+	let crowded: Vec<usize> = graph
+		.states()
+		.iter()
+		.map(|state| state.live)
+		.filter(|live| *live > CAPPED as usize)
+		.collect();
+	assert!(crowded.is_empty(), "{crowded:?}");
+	Ok(())
+}
+
+/// Under a cap below the stream count, a connection that admits streams and
+/// holds no live stream admits the reservation of each absent stream, so no
+/// slot outlives its stream.
+#[tokio::test]
+async fn the_capped_model_frees_each_slot_with_its_stream() -> TestResult {
+	let graph = graph_under(CAPPED).await?;
+
+	let refused: Vec<usize> = graph
+		.states()
+		.iter()
+		.enumerate()
+		.filter(|(_, state)| state.live == 0 && state.admits)
+		.filter(|(from, state)| refuses_a_reservation(&graph, *from, state))
+		.map(|(from, _)| from)
+		.collect();
+	assert!(refused.is_empty(), "{refused:?}");
 	Ok(())
 }

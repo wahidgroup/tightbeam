@@ -1589,6 +1589,14 @@ pub(crate) trait SettledExchange: EncryptedProtocolState + Sized {
 #[cfg(any(feature = "tcp", feature = "async-transport"))]
 impl<E: EncryptedProtocolState> SettledExchange for E {}
 
+#[cfg(all(
+	test,
+	feature = "testing-fdr",
+	any(feature = "tcp", feature = "async-transport"),
+	any(feature = "transport-cms", feature = "transport-hpke")
+))]
+mod model;
+
 /// The session phases and the provisioning that the transport tests place a
 /// session in.
 #[cfg(test)]

@@ -38,7 +38,7 @@ use crate::crypto::aead::RecvCipher;
 use crate::instrumentation::events;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::transport::envelopes::{
-	MuxRekeyAckPackage, MuxRekeyDonePackage, MuxRekeyRequestPackage, MuxRekeyResponsePackage,
+	GoAwayPackage, MuxRekeyAckPackage, MuxRekeyDonePackage, MuxRekeyRequestPackage, MuxRekeyResponsePackage,
 	MUX_APPLICATION_CODE_FLOOR,
 };
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
@@ -501,7 +501,8 @@ impl InboundRouter {
 
 	/// Drains on a settlement or approval refusal, and keeps the connection up
 	/// long enough for owed traffic and the recorded evidence to survive the
-	/// disagreement.
+	/// disagreement. The refusal ends any renewal in flight under the lock
+	/// that begins the shutdown, so no renewal opens between the two.
 	///
 	/// # Backpressure
 	///
@@ -514,11 +515,12 @@ impl InboundRouter {
 		#[cfg(feature = "instrument")]
 		self.link.shared().emit_event(events::MUX_REKEY_REFUSED)?;
 
-		let reason = refusal_reason(code);
-		let Some(package) = self.link.shared().goaway_package(reason) else {
+		let Some(last_peer) = self.link.shared().refuse_renewal() else {
 			return Ok(());
 		};
 
+		let reason = refusal_reason(code);
+		let package = GoAwayPackage::new(last_peer, reason);
 		self.queue_control(package.into())?;
 
 		#[cfg(feature = "instrument")]
@@ -577,13 +579,19 @@ impl InboundRouter {
 	/// 3. Hand the `RekeyAck` and the fresh send cipher to the writer, which
 	///    holds them until owed chunks quiesce.
 	///
-	/// The receive-side install waits for `RekeyDone`.
+	/// The receive-side install waits for `RekeyDone`. The reader skips these
+	/// steps for the response of a renewal that this endpoint abandoned.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	async fn route_rekey_response(&mut self, package: MuxRekeyResponsePackage) -> TransportResult<()> {
 		// The admission of the response parks new c2s admissions before the
 		// driver verifies it, so no admission can debit the old epoch once the
 		// ack is in motion.
-		if !self.link.shared().admit_rekey_response() {
+		let shared = self.link.shared();
+		if !shared.admit_rekey_response() {
+			if shared.pass_abandoned_response() {
+				return Ok(());
+			}
+
 			return Err(self.protocol_violation());
 		}
 		let Some(driver) = self.rekey.as_mut() else {
@@ -607,10 +615,7 @@ impl InboundRouter {
 				let install = Outbound::EnvelopeThenInstall(ack_envelope, Box::new(send_cipher));
 				self.queue_command(install)
 			}
-			Err(HandshakeError::ApprovalRefused { code }) => {
-				self.link.shared().finish_renewal();
-				self.drain_refused(code)
-			}
+			Err(HandshakeError::ApprovalRefused { code }) => self.drain_refused(code),
 			Err(_) => {
 				#[cfg(feature = "instrument")]
 				self.link.shared().emit_event(events::MUX_REKEY_VERIFY_FAILED)?;

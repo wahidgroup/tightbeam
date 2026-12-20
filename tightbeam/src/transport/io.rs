@@ -942,99 +942,53 @@ pub(crate) mod fixtures {
 	}
 }
 
+/// The endpoint and the server orchestrator that the transport tests and the
+/// model of the handshake rounds share.
 #[cfg(test)]
-mod tests {
+pub(crate) mod probes {
 	use super::*;
 	use crate::clock::ManualClock;
 	use crate::crypto::profiles::DefaultCryptoProvider;
-	use crate::der::{ErrorKind, Tag};
-	use crate::testing::{TestFrame, TestKey, TestResult};
-	use crate::transport::envelopes::{RequestPackage, ResponsePackage};
-	use crate::transport::error::TransportFailure;
 	use crate::transport::state::{EncryptionConfig, SessionPhase, SessionState};
-	use crate::transport::{CheckedLimits, TransportLimits};
-	use crate::Version;
 
-	#[cfg(feature = "instrument")]
-	use super::fixtures::records_of;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	use crate::clock::Timer;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	use crate::testing::fixtures::TestClock;
-	#[cfg(feature = "instrument")]
-	use crate::testing::fixtures::TestTrace;
-
+	use crate::crypto::profiles::SecurityProfileDesc;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	mod slot_fixtures {
-		pub use core::sync::atomic::{AtomicUsize, Ordering};
-
-		pub use crate::crypto::profiles::SecurityProfileDesc;
-		pub use crate::marker::MaybeSendFuture;
-		pub(super) use crate::transport::framing::{FrameAssembler, Step};
-		pub use crate::transport::handshake::tests::create_test_signed_data;
-		pub use crate::transport::handshake::{EstablishedSession, HandshakeError, ServerHandshakeProtocol};
-		pub use crate::transport::state::HandshakeSlot;
-	}
-
+	use crate::marker::MaybeSendFuture;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	use slot_fixtures::*;
-
-	#[cfg(all(
-		feature = "instrument",
-		any(feature = "transport-cms", feature = "transport-hpke")
-	))]
-	use super::fixtures::Forgery;
-	#[cfg(all(
-		feature = "instrument",
-		any(feature = "transport-cms", feature = "transport-hpke")
-	))]
-	use crate::crypto::aead::RecordDirection;
-
-	/// A minimal `MessageIO` probe, so ingress goes through `decode_envelope`.
-	///
-	/// The decode under test reads no stream, so the probe holds none.
-	#[derive(Default)]
-	struct DecodeProbe {
-		clock: ManualClock,
-	}
-
-	impl MessageIO for DecodeProbe {
-		fn clock(&self) -> &dyn Clock {
-			&self.clock
-		}
-
-		async fn read_envelope_bytes(&mut self) -> TransportResult<Vec<u8>> {
-			Err(TransportError::ConnectionClosed)
-		}
-
-		async fn write_envelope_bytes(&mut self, _buffer: &[u8]) -> TransportResult<()> {
-			Ok(())
-		}
-	}
+	use crate::transport::handshake::tests::create_test_signed_data;
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use crate::transport::handshake::{EstablishedSession, HandshakeError, ServerHandshakeProtocol};
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use crate::transport::state::HandshakeSlot;
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use core::sync::atomic::{AtomicUsize, Ordering};
 
 	/// A probe whose stream yields at most one envelope and then reads EOF, in
 	/// the session phase that the case under test sets.
 	///
 	/// The cases place a session directly in a phase and hand it envelopes
 	/// that no peer of the house writes, so the probe stands in for a stream.
-	struct StreamProbe {
-		state: SessionState<DefaultCryptoProvider>,
-		limits: CheckedLimits,
-		clock: Arc<ManualClock>,
+	pub(crate) struct StreamProbe {
+		pub(crate) state: SessionState<DefaultCryptoProvider>,
+		pub(crate) limits: CheckedLimits,
+		pub(crate) clock: Arc<ManualClock>,
 		/// Whether the probe offers a timer for a whole server round, as the
 		/// async transport does.
-		bounds_rounds: bool,
-		inbound: Option<Vec<u8>>,
+		pub(crate) bounds_rounds: bool,
+		pub(crate) inbound: Option<Vec<u8>>,
 		/// Every buffer the probe wrote, in order.
-		sent: Vec<Vec<u8>>,
+		pub(crate) sent: Vec<Vec<u8>>,
 		#[cfg(feature = "instrument")]
-		trace: Option<TraceCollector>,
+		pub(crate) trace: Option<TraceCollector>,
 	}
 
 	impl StreamProbe {
 		/// Returns a provisioned endpoint placed directly in `phase`, whose
 		/// stream is closed.
-		fn at(phase: SessionPhase) -> Self {
+		pub(crate) fn at(phase: SessionPhase) -> Self {
 			Self {
 				state: SessionState::at(EncryptionConfig::provisioned(), phase),
 				limits: CheckedLimits::default(),
@@ -1049,7 +1003,7 @@ mod tests {
 
 		/// Returns the endpoint of [`Self::at`], whose stream yields `envelope`
 		/// once before it closes.
-		fn reading(phase: SessionPhase, envelope: WireEnvelope) -> Self {
+		pub(crate) fn reading(phase: SessionPhase, envelope: WireEnvelope) -> Self {
 			let mut probe = Self::at(phase);
 			probe.inbound = Some(envelope.to_der().expect("a wire envelope encodes"));
 			probe
@@ -1057,20 +1011,12 @@ mod tests {
 
 		/// Returns the endpoint of [`Self::at`], whose stream yields `bytes`
 		/// once before it closes.
-		fn reading_bytes(phase: SessionPhase, bytes: &[u8]) -> Self {
+		pub(crate) fn reading_bytes(phase: SessionPhase, bytes: &[u8]) -> Self {
 			let mut probe = Self::at(phase);
 			probe.inbound = Some(bytes.to_vec());
 			probe
 		}
 	}
-
-	/// A wire envelope under the cleartext tag whose contents, a NULL, decode
-	/// to no transport envelope.
-	const UNDECODABLE_CLEARTEXT: [u8; 4] = [0xa0, 0x02, 0x05, 0x00];
-
-	/// A wire envelope under the record tag whose contents, a NULL, open under
-	/// no receive cipher.
-	const UNOPENED_RECORD: [u8; 4] = [0xa1, 0x02, 0x05, 0x00];
 
 	impl MessageIO for StreamProbe {
 		fn clock(&self) -> &dyn Clock {
@@ -1111,9 +1057,9 @@ mod tests {
 	/// The cases read whether a round reaches the orchestrator, which no
 	/// house orchestrator reports, so the double counts the rounds.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	struct CountingServer {
-		rounds: Arc<AtomicUsize>,
-		reply: Option<HandshakeMessage>,
+	pub(crate) struct CountingServer {
+		pub(crate) rounds: Arc<AtomicUsize>,
+		pub(crate) reply: Option<HandshakeMessage>,
 	}
 
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
@@ -1142,9 +1088,116 @@ mod tests {
 
 	/// A signed handshake container of one round.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	fn handshake_round() -> HandshakeMessage {
+	pub(crate) fn handshake_round() -> HandshakeMessage {
 		HandshakeMessage::try_from(create_test_signed_data(b"round")).expect("a signed container encodes")
 	}
+
+	impl crate::transport::state::sealed::Sealed for StreamProbe {}
+
+	impl EncryptedProtocolState for StreamProbe {
+		type CryptoProvider = DefaultCryptoProvider;
+
+		fn limits(&self) -> &CheckedLimits {
+			&self.limits
+		}
+
+		fn session_state(&self) -> &SessionState<DefaultCryptoProvider> {
+			&self.state
+		}
+
+		fn session_state_mut(&mut self) -> &mut SessionState<DefaultCryptoProvider> {
+			&mut self.state
+		}
+
+		#[cfg(feature = "instrument")]
+		fn to_trace_ref(&self) -> Option<&TraceCollector> {
+			self.trace.as_ref()
+		}
+
+		#[cfg(feature = "instrument")]
+		fn with_trace(mut self, trace: TraceCollector) -> Self {
+			self.trace = Some(trace);
+			self
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::clock::ManualClock;
+	use crate::der::{ErrorKind, Tag};
+	use crate::testing::{TestFrame, TestKey, TestResult};
+	use crate::transport::envelopes::{RequestPackage, ResponsePackage};
+	use crate::transport::error::TransportFailure;
+	use crate::transport::state::SessionPhase;
+	use crate::transport::TransportLimits;
+	use crate::Version;
+
+	use super::probes::StreamProbe;
+
+	#[cfg(feature = "instrument")]
+	use super::fixtures::records_of;
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use crate::testing::fixtures::TestClock;
+	#[cfg(feature = "instrument")]
+	use crate::testing::fixtures::TestTrace;
+
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	mod slot_fixtures {
+		pub use core::sync::atomic::{AtomicUsize, Ordering};
+
+		pub use crate::crypto::profiles::SecurityProfileDesc;
+		pub use crate::marker::MaybeSendFuture;
+		pub(super) use crate::transport::framing::{FrameAssembler, Step};
+		pub use crate::transport::handshake::{EstablishedSession, HandshakeError, ServerHandshakeProtocol};
+	}
+
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use super::probes::{handshake_round, CountingServer};
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use slot_fixtures::*;
+
+	#[cfg(all(
+		feature = "instrument",
+		any(feature = "transport-cms", feature = "transport-hpke")
+	))]
+	use super::fixtures::Forgery;
+	#[cfg(all(
+		feature = "instrument",
+		any(feature = "transport-cms", feature = "transport-hpke")
+	))]
+	use crate::crypto::aead::RecordDirection;
+
+	/// A minimal `MessageIO` probe, so ingress goes through `decode_envelope`.
+	///
+	/// The decode under test reads no stream, so the probe holds none.
+	#[derive(Default)]
+	struct DecodeProbe {
+		clock: ManualClock,
+	}
+
+	impl MessageIO for DecodeProbe {
+		fn clock(&self) -> &dyn Clock {
+			&self.clock
+		}
+
+		async fn read_envelope_bytes(&mut self) -> TransportResult<Vec<u8>> {
+			Err(TransportError::ConnectionClosed)
+		}
+
+		async fn write_envelope_bytes(&mut self, _buffer: &[u8]) -> TransportResult<()> {
+			Ok(())
+		}
+	}
+
+	/// A wire envelope under the cleartext tag whose contents, a NULL, decode
+	/// to no transport envelope.
+	const UNDECODABLE_CLEARTEXT: [u8; 4] = [0xa0, 0x02, 0x05, 0x00];
+
+	/// A wire envelope under the record tag whose contents, a NULL, open under
+	/// no receive cipher.
+	const UNOPENED_RECORD: [u8; 4] = [0xa1, 0x02, 0x05, 0x00];
 
 	/// A probe in `phase` whose slot holds a [`CountingServer`] that answers
 	/// each round with a signed container, beside the count of its rounds.
@@ -1213,35 +1266,6 @@ mod tests {
 
 		let round = probe.perform_server_handshake(handshake_round());
 		assert_eq!(TestClock::deadline_of(&clock, deadline, round), (true, true, false));
-	}
-
-	impl crate::transport::state::sealed::Sealed for StreamProbe {}
-
-	impl EncryptedProtocolState for StreamProbe {
-		type CryptoProvider = DefaultCryptoProvider;
-
-		fn limits(&self) -> &CheckedLimits {
-			&self.limits
-		}
-
-		fn session_state(&self) -> &SessionState<DefaultCryptoProvider> {
-			&self.state
-		}
-
-		fn session_state_mut(&mut self) -> &mut SessionState<DefaultCryptoProvider> {
-			&mut self.state
-		}
-
-		#[cfg(feature = "instrument")]
-		fn to_trace_ref(&self) -> Option<&TraceCollector> {
-			self.trace.as_ref()
-		}
-
-		#[cfg(feature = "instrument")]
-		fn with_trace(mut self, trace: TraceCollector) -> Self {
-			self.trace = Some(trace);
-			self
-		}
 	}
 
 	// The session phase decides how an end of stream reads. A session that
