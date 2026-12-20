@@ -16,6 +16,7 @@
 //! - The gateway applies exactly the frames that the rule of the model applies, and holds their routes.
 //! - With no frame in flight, the gateway holds the routes that the hive holds,
 //!   so a drained hive holds no route.
+//! - Each answer to a refusal lands below the order bound of the model.
 //!
 //! [`ColonyMembership`]: super::ColonyMembership
 
@@ -33,10 +34,7 @@ use super::SharedId;
 /// The servlet types of the two routes of the hive.
 const ROUTES: [&str; 2] = ["ping", "echo"];
 
-/// The frames that the hive sends of its own before its drain.
-///
-/// Each answer to a refusal is newer than every frame in flight, so the
-/// answers end, and the graph is finite.
+/// The frames that the hive sends of its own, its updates and its beats.
 const BUDGET: u8 = 3;
 
 /// The most frames in flight at once: each frame of the budget and the drain.
@@ -46,8 +44,16 @@ const MAX_FLIGHT: usize = BUDGET as usize + 1;
 /// The order of the registration that the model starts from.
 const FIRST_ORDER: u8 = 1;
 
-/// The most states that the search finds before it fails.
-const MAX_STATES: usize = 200_000;
+/// The highest order that the hive issues. The hive answers no refusal past
+/// it, so the graph is finite under any rule of the gateway. Under the house
+/// rule each answer is newer than every frame in flight and lands, so the
+/// house model stays below it.
+const MAX_ORDER: u8 = 16;
+
+/// The most states that the search finds before it fails, a small multiple of
+/// the states of the house model, so a rule whose answers never land fails
+/// early.
+const MAX_STATES: usize = 10_000;
 
 /// The routes that one side holds, one flag for each of [`ROUTES`].
 type Routes = [bool; 2];
@@ -336,7 +342,7 @@ impl Network {
 	}
 
 	/// The network delivers the frame in flight at `place`, and the hive
-	/// answers its refusal with its slate.
+	/// answers its refusal with its slate up to [`MAX_ORDER`].
 	///
 	/// A refused update falls back to the slate. A gateway that refuses a slate
 	/// answers `Aborted`, which the hive retries with a fresh slate.
@@ -354,7 +360,7 @@ impl Network {
 			Err(_refused) => true,
 		};
 		let answers = frame.body.is_an_update() || self.rules.resends_a_refused_slate;
-		if refused && answers {
+		if refused && answers && self.next <= MAX_ORDER {
 			self.send(Body::Slate(self.hive));
 		}
 	}
@@ -463,6 +469,14 @@ fn the_order_model_reaches_each_hazard() {
 fn the_order_model_applies_each_frame_by_its_order() {
 	let apart = house().states_where(|state| !state.follows_the_rule());
 	assert!(apart.is_empty(), "{apart:?}");
+}
+
+/// Under the house rule each answer to a refusal lands below the order bound,
+/// so the bound cuts no path of the house model short.
+#[test]
+fn the_order_model_answers_each_refusal_below_its_bound() {
+	let reached = house().states().iter().map(|state| state.next).max();
+	assert!(reached.is_some_and(|next| next <= MAX_ORDER), "{reached:?}");
 }
 
 /// With no frame in flight, the gateway holds the routes that the hive holds,

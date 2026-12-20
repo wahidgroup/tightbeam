@@ -251,9 +251,10 @@ impl LeasePolicy {
 /// CWE-367).
 struct Members {
 	hives: HashMap<SharedId, HiveEntry>,
-	/// The registration of each hive whose lease ended, kept as a tombstone
-	/// while its order lies inside the window of `retired_clock`.
-	retired: HashMap<SharedId, HiveEntry>,
+	/// The registrations whose leases ended, one for each signer that left an
+	/// id, kept as tombstones while their orders lie inside the window of
+	/// `retired_clock`.
+	retired: HashMap<SharedId, Vec<HiveEntry>>,
 	/// The clock that the tombstones prune at, with the window they last.
 	retired_clock: PruneClock,
 }
@@ -284,7 +285,7 @@ impl Members {
 	/// Admits a registration of `hive_id` that `signer` signed at `order`.
 	///
 	/// - A held id admits what [`HiveEntry::admits`] admits.
-	/// - A free id admits a registration unless a tombstone of that hive and signer outdates it.
+	/// - A free id admits a registration unless the tombstone that its signer left at the id outdates it.
 	fn admits_registration(
 		&self,
 		hive_id: impl AsRef<[u8]>,
@@ -296,8 +297,8 @@ impl Members {
 			return held.admits(signer, order);
 		}
 
-		let tombstone = self.retired.get(hive_id);
-		let outdated = tombstone.is_some_and(|left| left.binds(signer) && left.outdates(order));
+		let tombstones = self.retired.get(hive_id).map(Vec::as_slice).unwrap_or_default();
+		let outdated = tombstones.iter().any(|left| left.binds(signer) && left.outdates(order));
 		match outdated {
 			true => Err(ClusterError::StaleHiveControl),
 			false => Ok(()),
@@ -382,12 +383,22 @@ impl Members {
 	/// Keeps `left`, the registration of a hive whose lease ended, as a
 	/// tombstone at `unix_now`, and drops each tombstone whose order left the
 	/// window (CWE-770).
+	///
+	/// `left` replaces the tombstone of its own signer at its id alone, so the
+	/// departure of another signer from the id keeps the order of each hive
+	/// that left it before (CWE-362).
 	fn bury(&mut self, left: HiveEntry, unix_now: UnixMillis) {
 		let at = self.retired_clock.advance(unix_now);
 		let clock = self.retired_clock;
 
-		self.retired.insert(Arc::clone(&left.address), left);
-		self.retired.retain(|_, left| clock.keeps(left.applied, at));
+		let buried = self.retired.entry(Arc::clone(&left.address)).or_default();
+		buried.retain(|earlier| !earlier.binds(&left.signer));
+		buried.push(left);
+
+		self.retired.retain(|_, buried| {
+			buried.retain(|left| clock.keeps(left.applied, at));
+			!buried.is_empty()
+		});
 	}
 
 	fn all(&self) -> Vec<HiveEntry> {
@@ -464,7 +475,7 @@ impl HiveRegistry {
 	///
 	/// `order` is the issue time of the registration frame. The registry
 	/// refuses a registration at or below the order of the newest frame it
-	/// applied for this hive, or that the tombstone of the hive holds, so a
+	/// applied for this hive, or that the tombstone of its signer holds, so a
 	/// slate that the hive sent earlier never replaces one that it sent later
 	/// (CWE-362).
 	///
@@ -1591,6 +1602,44 @@ mod tests {
 			a_later_order_lands => (test_signer(), 1, None),
 			another_signer_lands => (signer_named(b"another-signer"), 0, None),
 		}
+	}
+
+	/// The departure of another signer from the id of a retired hive keeps the
+	/// tombstone of that hive, so a frame that the hive sent before it left
+	/// cannot register it again (CWE-362).
+	#[test]
+	fn a_departure_of_another_signer_keeps_the_tombstone_of_the_first() -> TestResult {
+		let colony = Colony::new();
+		let last = colony.next_order();
+		register_at(&colony, HIVE, &["ping"], last)?;
+		retire(&colony, HIVE)?;
+
+		let occupant = signer_named(b"another-signer");
+		register_as(&colony, HIVE, occupant, &["echo"], colony.next_order())?;
+		retire(&colony, HIVE)?;
+
+		let result = register_at(&colony, HIVE, &["ping"], last);
+		let stale = discriminant(&ClusterError::StaleHiveControl);
+		assert_eq!(ClusterError::variant_of(&result), Some(stale));
+		Ok(())
+	}
+
+	/// A hive that leaves its id twice keeps one tombstone there, at the order
+	/// of its second departure (CWE-770).
+	#[test]
+	fn a_second_departure_of_a_hive_replaces_its_tombstone() -> TestResult {
+		let colony = Colony::new();
+		admit(&colony, HIVE, "ping")?;
+		retire(&colony, HIVE)?;
+
+		let last = colony.next_order();
+		register_at(&colony, HIVE, &["ping"], last)?;
+		retire(&colony, HIVE)?;
+
+		let members = colony.hives.members.read().expect("the fixture never poisons the registry");
+		let kept: Vec<UnixMillis> = members.retired.values().flatten().map(|left| left.applied).collect();
+		assert_eq!(kept, [last]);
+		Ok(())
 	}
 
 	/// A tombstone leaves the registry at the first retirement after its
