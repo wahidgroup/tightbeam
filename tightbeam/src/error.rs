@@ -430,8 +430,9 @@ pub enum TightBeamError {
 	#[source]
 	Requirement(crate::core::RequirementError),
 
-	/// A typed decode reads a Frame body that still needs the named transform:
-	/// a decrypt for an encrypted body, or an inflate for a compressed one.
+	/// A typed decode, or an inflate of a body under an envelope, reads a Frame
+	/// body that still needs the named transform first: a decrypt for an
+	/// encrypted body, or an inflate for a compressed one.
 	///
 	/// # Examples
 	///

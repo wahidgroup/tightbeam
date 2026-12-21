@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use crate::cms::content_info::CmsVersion;
 use crate::core::Inflator;
 use crate::error::Result;
-use crate::frame::{Metadata, Opened};
+use crate::frame::{BodyTransform, Metadata, Opened};
 use crate::{Frame, TightBeamError};
 
 impl Metadata {
@@ -95,10 +95,12 @@ impl Frame {
 	///
 	/// - A successful inflate moves the FI digest and the signature into the [`Opened`] it returns.
 	/// - A frame with no `compactness` stays as it is, and its [`Opened`] holds neither.
-	/// - A refused description or a failed decompression leaves the frame in its state before the call.
+	/// - A refusal or a failed decompression leaves the frame in its state before the call.
 	///
 	/// # Errors
 	///
+	/// - [`TightBeamError::OpaqueBody`] -- `metadata.confidentiality` is set as
+	///   well, so the decrypt opens the body and inflates it after.
 	/// - [`TightBeamError::UnexpectedAlgorithm`] -- the `CompressedData` names
 	///   another algorithm than [`Inflator::algorithm_oid`].
 	/// - [`TightBeamError::InvalidMetadata`] -- the `CompressedData` is not
@@ -128,6 +130,11 @@ impl Frame {
 	pub fn inflate_in_place(&mut self, inflator: &dyn Inflator) -> Result<Opened> {
 		if self.metadata.compactness.is_none() {
 			return Ok(Opened { integrity: None, nonrepudiation: None });
+		}
+		// An encrypted body inflates after its decrypt, so the inflate
+		// refuses it before any work.
+		if self.body_transform() == Some(BodyTransform::Decrypt) {
+			return Err(TightBeamError::OpaqueBody(BodyTransform::Decrypt));
 		}
 
 		// The inflate reads the body in place, so a refused description or a
@@ -303,6 +310,61 @@ mod tests {
 		let _opened = frame.inflate_in_place(&ZstdCompression::default())?;
 		assert_eq!(frame, original);
 		Ok(())
+	}
+
+	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+	mod enveloped {
+		use super::*;
+		use crate::frame::BodyTransform;
+
+		/// The sealed frame of [`TestFrame::sealed`], with the compression
+		/// description of a zstd frame in its metadata, as a frame that
+		/// compresses and then seals carries both.
+		fn sealed_compressed() -> Frame {
+			let mut compressed = compressed_frame(b"inflate me");
+			let mut frame = TestFrame::sealed("inf-004");
+			frame.metadata.compactness = compressed.metadata.compactness.take();
+			frame
+		}
+
+		/// A V1 frame of a cleartext zstd body under the envelope of a sealed
+		/// frame, so no AEAD authenticated the body that the envelope claims.
+		fn cleartext_under_an_envelope() -> Frame {
+			let mut sealed = TestFrame::sealed("inf-006");
+			let mut frame = compressed_frame(b"inflate me");
+			frame.version = Version::V1;
+			frame.metadata.confidentiality = sealed.metadata.confidentiality.take();
+			frame
+		}
+
+		// An encrypted body inflates after its decrypt alone. The inflate
+		// refuses a compressed frame that carries an envelope, whatever its
+		// body holds, and the frame keeps its state.
+		tb_cases! {
+			fn an_inflate_refuses_a_body_under_an_envelope(frame_of: fn() -> Frame) {
+				let mut frame = frame_of();
+				let original = frame.clone();
+
+				let refused = frame.inflate_in_place(&ZstdCompression::default());
+				assert!(matches!(refused, Err(TightBeamError::OpaqueBody(BodyTransform::Decrypt))));
+				assert_eq!(frame, original);
+			}
+			cases {
+				of_a_sealed_compressed_body => sealed_compressed,
+				of_a_cleartext_body => cleartext_under_an_envelope,
+			}
+		}
+
+		/// An inflate leaves a sealed frame that no compression covers as it
+		/// was, as it leaves a cleartext one.
+		#[test]
+		fn an_inflate_leaves_a_sealed_uncompressed_frame_untouched() -> TestResult {
+			let mut frame = TestFrame::sealed("inf-005");
+			let original = frame.clone();
+			let _opened = frame.inflate_in_place(&ZstdCompression::default())?;
+			assert_eq!(frame, original);
+			Ok(())
+		}
 	}
 
 	#[cfg(all(feature = "secp256k1", feature = "signature"))]

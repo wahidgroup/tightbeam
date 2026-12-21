@@ -323,7 +323,7 @@ Before any work on the body, the receiver holds the `CompressedData` to the infl
 | `encapContentInfo` carries no `eContent`                         | `TightBeamError::InvalidMetadata`                     |
 | `admits_parameters` of the inflator admits the parameters        | `TightBeamError::InvalidMetadata`                     |
 
-`Frame::inflate_in_place(&dyn Inflator)` runs those checks, inflates a compressed cleartext body, clears `compactness`, and returns an `Opened`. A failed inflate leaves the frame as it was. `decrypt_in_place` runs the checks before it decrypts, and inflates an encrypted body after it decrypts it. The router refuses a compressed body with `RouterError::CompressedFrame`, and a servlet inflates it with the inflator of its context.
+`Frame::inflate_in_place(&dyn Inflator)` runs those checks, inflates a compressed cleartext body, clears `compactness`, and returns an `Opened`. It refuses a compressed frame that also carries `confidentiality`, with `TightBeamError::OpaqueBody(BodyTransform::Decrypt)`, because the decrypt opens that body and inflates it after. A refused or failed inflate leaves the frame as it was. `decrypt_in_place` runs the checks before it decrypts, and inflates an encrypted body after it decrypts it. The router refuses a compressed body with `RouterError::CompressedFrame`, and a servlet inflates it with the inflator of its context.
 
 ### Message integrity
 
