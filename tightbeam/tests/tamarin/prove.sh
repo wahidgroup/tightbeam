@@ -51,7 +51,7 @@ SERVED='--defines=NO_SETTLEMENT --defines=NO_ANONYMOUS --defines=NO_COMPROMISE'
 # The runs fall into groups, and the workflow runs each group of GROUP_NAMES
 # as one job. The sound runs and the controls of a slow model take separate
 # groups, so each job stays short.
-GROUP_NAMES=(hpke hpke_controls hybrid hybrid_controls cms cms_auth cms_agreement rekey identity)
+GROUP_NAMES=(hpke hpke_controls hybrid hybrid_controls cms cms_auth cms_agreement rekey identity frame colony)
 
 HPKE=(
 	"sound hpke.spthy 1/2"
@@ -136,6 +136,27 @@ IDENTITY=(
 	"equivalence identity.pv identity-unsealed.pvl attack"
 	"equivalence identity.pv identity-accepts-identified.pvl attack"
 	"equivalence identity.pv identity-accepts-settled.pvl attack"
+)
+
+FRAME=(
+	"sound frame.spthy"
+	"control frame.spthy body_secret attack --defines=NO_KEM_SECRET"
+	"control frame.spthy body_secret attack --defines=UNWRAPPED_KEY"
+	"control frame.spthy signer_sealed_for_receiver attack --defines=UNSIGNED_ENVELOPE"
+	"control frame.spthy signer_knew_body attack --defines=UNBOUND_SIGNER"
+)
+
+COLONY=(
+	"sound colony.spthy"
+	"control colony.spthy registration_reaches_its_gateway attack --defines=NO_AUDIENCE"
+	"control colony.spthy registration_applies_once attack --defines=NO_REPLAY_GUARD"
+	"control colony.spthy publish_reaches_its_gateway attack --defines=NO_PUBLISH_AUDIENCE"
+	"control colony.spthy command_reaches_its_hive attack --defines=UNBOUND_DIAL"
+	"control colony.spthy command_reaches_its_hive attack --defines=UNBOUND_SESSION"
+	"control colony.spthy relay_charges_its_relay attack --defines=NO_RELAY_AUDIENCE"
+	"control colony.spthy relay_charges_once attack --defines=NO_RELAY_REPLAY_GUARD"
+	"control colony.spthy rumor_comes_from_its_origin attack --defines=RELAY_SPEAKS_FOR_ORIGIN"
+	"control colony.spthy advertisement_comes_from_its_peer attack --defines=UNSIGNED_AD"
 )
 
 # Builds the image of one target of the Dockerfile, once.

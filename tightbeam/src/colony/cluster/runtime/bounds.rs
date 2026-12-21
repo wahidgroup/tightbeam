@@ -202,6 +202,10 @@ pub(crate) struct ColonyConfig<P> {
 	/// The issue times of the gateway's signed control frames, which every
 	/// clone shares, so the orders of the gateway increase strictly.
 	issue_clock: Arc<IssueClock>,
+	/// The issue times of the gateway's relay frames, apart from
+	/// `issue_clock`, so the relay rate of the flood moves no order of a
+	/// control frame.
+	relay_clock: Arc<IssueClock>,
 	/// The route key of the gossip ingress, minted once under the namespace
 	/// of the gateway.
 	gossip_ingress: Option<Arc<ServletTypeKey>>,
@@ -225,14 +229,26 @@ impl<P> ColonyConfig<P> {
 
 		let gossip_ingress = config.gossip_ingress_key()?.map(Arc::new);
 		let issue_clock = Arc::new(IssueClock::new(Arc::clone(&config.clock)));
+		let relay_clock = Arc::new(IssueClock::new(Arc::clone(&config.clock)));
+		let config = Arc::new(config);
 
-		Ok(Self { config: Arc::new(config), issue_clock, gossip_ingress, protocol: PhantomData })
+		Ok(Self { config, issue_clock, relay_clock, gossip_ingress, protocol: PhantomData })
 	}
 
 	/// The issue time of the next signed control frame of this gateway, which
 	/// [`Self::control_frame`] states in `metadata.order`.
 	pub(crate) fn issue_order(&self) -> IssuedOrder {
 		self.issue_clock.issue()
+	}
+
+	/// The issue time of the next relay of a rumor, which each relay frame of
+	/// that relay states.
+	///
+	/// Each member reads the relay frame that names it alone, so the frames
+	/// of one relay share one order, and the relay clock moves once for each
+	/// relay, whatever the count of members.
+	pub(crate) fn relay_order(&self) -> IssuedOrder {
+		self.relay_clock.issue()
 	}
 
 	/// The route key that the gateway delivers admitted rumors under, or
@@ -246,11 +262,10 @@ impl<P> ColonyConfig<P> {
 // configuration is reference-counted regardless of `P`.
 impl<P> Clone for ColonyConfig<P> {
 	fn clone(&self) -> Self {
-		let issue_clock = Arc::clone(&self.issue_clock);
+		let (issue_clock, relay_clock) = (Arc::clone(&self.issue_clock), Arc::clone(&self.relay_clock));
 		let gossip_ingress = self.gossip_ingress.as_ref().map(Arc::clone);
 		let config = Arc::clone(&self.config);
-
-		Self { config, issue_clock, gossip_ingress, protocol: PhantomData }
+		Self { config, issue_clock, relay_clock, gossip_ingress, protocol: PhantomData }
 	}
 }
 
@@ -430,11 +445,14 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+	use core::time::Duration;
 	use std::sync::Arc;
 
 	use super::ColonyConfig;
 	use crate::clock::BlockingClock;
 	use crate::colony::cluster::{ClusterConfig, ClusterError};
+	use crate::testing::fixtures::TestClock;
+	use crate::testing::TestResult;
 	use crate::transport::TokioListener;
 
 	/// A clock that parks its thread for each sleep runs every bounded wait
@@ -446,5 +464,23 @@ mod tests {
 
 		let refused = ColonyConfig::<TokioListener>::new(config);
 		assert!(matches!(refused, Err(ClusterError::ClockParks)));
+	}
+
+	/// The relay clock is apart from the issue clock, so a relay order leaves
+	/// the next control order where it stood, and the stamps of each clock
+	/// start at the reading of the clock.
+	#[test]
+	fn a_relay_order_moves_no_control_order() -> TestResult {
+		let mut config = ClusterConfig::fixture();
+		config.clock = TestClock::erased(&TestClock::manual());
+
+		let colony = ColonyConfig::<TokioListener>::new(config)?;
+		let first = colony.issue_order().instant();
+		let relayed = colony.relay_order().instant();
+		let next = colony.issue_order().instant();
+		let stamps = (relayed, next);
+
+		assert_eq!(stamps, (first, first.saturating_add(Duration::from_millis(1))));
+		Ok(())
 	}
 }

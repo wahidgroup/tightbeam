@@ -8,7 +8,7 @@
 //!
 //! Wahid Group, LLC holds IANA PEN 64586, so its arc is `1.3.6.1.4.1.64586`.
 //!
-//! - `.1` holds the handshake, session, and record attributes, content types, and profiles.
+//! - `.1` holds the handshake, session, record, and frame attributes, content types, and profiles.
 //! - `.1.100` is reserved, because published releases assign it to another key exchange profile.
 //! - `.2` holds the algorithms, such as zstd and DHKEM over secp256k1.
 //! - `.2.2` is reserved, because published releases assign it to an HPKE suite.
@@ -477,6 +477,13 @@ pub const RECORD_SEQUENCE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.
 /// [rfc9629-3]: https://datatracker.ietf.org/doc/html/rfc9629#section-3
 pub const HANDSHAKE_SERVER_KEM_CIPHERTEXT: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.64586.1.28");
 
+/// The frame attribute that names the signer of a sealed frame, an
+/// authenticated attribute of the frame's `AuthEnvelopedData`. The value is
+/// the `SignerIdentifier` of the frame's `SignerInfo` (RFC 5652 §5.3). The tag
+/// of the body covers it, so a sealed frame of another party that a party
+/// renames to itself and signs fails to open.
+pub const FRAME_SIGNER: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.64586.1.29");
+
 /// The PKCS #9 content-type signed attribute ([RFC 5652 §11.1][rfc5652-11.1]).
 ///
 /// [rfc5652-11.1]: https://datatracker.ietf.org/doc/html/rfc5652#section-11.1
@@ -600,6 +607,7 @@ mod tests {
 			handshake_reply_content => (HANDSHAKE_REPLY_CONTENT, "1.3.6.1.4.1.64586.1.26"),
 			record_sequence => (RECORD_SEQUENCE, "1.3.6.1.4.1.64586.1.27"),
 			handshake_server_kem_ciphertext => (HANDSHAKE_SERVER_KEM_CIPHERTEXT, "1.3.6.1.4.1.64586.1.28"),
+			frame_signer => (FRAME_SIGNER, "1.3.6.1.4.1.64586.1.29"),
 			attr_content_type => (ATTR_CONTENT_TYPE, "1.2.840.113549.1.9.3"),
 			attr_message_digest => (ATTR_MESSAGE_DIGEST, "1.2.840.113549.1.9.4"),
 			attr_cms_algorithm_protection => (ATTR_CMS_ALGORITHM_PROTECTION, "1.2.840.113549.1.9.52"),

@@ -551,7 +551,7 @@ tb_scenario! {
 			let signed = signed_control_frame(
 				&certs,
 				b"edge-reg",
-				registration_request(b"127.0.0.1:65001"),
+				registration_request(&certs, b"127.0.0.1:65001"),
 			)
 			.await?;
 
@@ -589,12 +589,13 @@ async fn cluster_edge_refusal_names_the_session_and_not_the_frame_signer() -> Te
 	let cluster = EdgeClusterGateway::start(Arc::new(trace.share()), conf).await?;
 	let mut client = connect_with_identity(Arc::clone(&certs.trust), &certs, &edge_addr_of(&cluster)).await?;
 
-	let own = signed_control_frame_with(&certs.key, b"edge-own", registration_request(b"127.0.0.1:65001")).await?;
-	let claimed = registration_request(b"127.0.0.1:65002");
+	let own =
+		signed_control_frame_with(&certs.key, b"edge-own", registration_request(&certs, b"127.0.0.1:65001")).await?;
+	let claimed = registration_request(&certs, b"127.0.0.1:65002");
 	let claimed = signed_control_frame_with(&TestKey::insecure_fixed_signing(), b"edge-claimed", claimed).await?;
-
 	emit_frame(&mut client, own).await?;
 	emit_frame(&mut client, claimed).await?;
+
 	cluster.stop();
 
 	let callers = payload_digests(&trace, events::CLUSTER_EDGE_REFUSED);
@@ -705,7 +706,7 @@ async fn gateway_trying_first(
 	let mut client = connect_cluster(certs, cluster.addr()).await?;
 	let hive_addr = b"127.0.0.1:65030";
 	let servlets = [servlet_info(certs, "ping", first), servlet_info(certs, "ping", second)];
-	register_signed_hive_serving(&mut client, &certs.key, b"two", hive_addr, servlets).await?;
+	register_signed_hive_serving(&mut client, certs, &certs.key, b"two", hive_addr, servlets).await?;
 
 	Ok((cluster, client))
 }
@@ -1088,7 +1089,7 @@ tb_scenario! {
 			let mut client = connect_cluster(&certs, cluster.addr()).await?;
 			let hive_addr = b"127.0.0.1:65033";
 			let servlets = [servlet_info(&certs, "ping", impostor.addr().to_string())];
-			register_signed_hive_serving(&mut client, &certs.key, b"impostor", hive_addr, servlets).await?;
+			register_signed_hive_serving(&mut client, &certs, &certs.key, b"impostor", hive_addr, servlets).await?;
 
 			let refused = emit_ping_work(&mut client, &certs.key, b"impostor-work").await;
 			check_work_refusal(refused, TransitStatus::Unavailable)?;

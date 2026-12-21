@@ -14,17 +14,20 @@
 
 use std::sync::Arc;
 
+use crate::builder::TypeBuilder;
 use crate::cms::signed_data::SignerIdentifier;
 use crate::colony::bound_dial::{BoundDial, ExpectedSigner};
 use crate::colony::cluster::peer::FloodMember;
 use crate::colony::cluster::runtime::advertise::Advertiser;
 use crate::colony::cluster::runtime::bounds::{ClusterPool, ColonyConfig, ColonyDialProtocol};
 use crate::colony::cluster::{ClusterError, DialTarget, HiveEntry};
+use crate::colony::protocol::{ClusterRequest, GossipRelay, IssuedOrder};
+use crate::crypto::x509::utils::CertificateExt;
 use crate::crypto::x509::Certificate;
 use crate::trace::TraceCollector;
 use crate::transport::TransportResult;
 use crate::transport::{PooledClient, Protocol};
-use crate::Frame;
+use crate::{Frame, TightBeamError};
 
 /// The plane this gateway dials its own hives and their servlets on.
 ///
@@ -148,12 +151,41 @@ impl<P: Protocol> PeerPlane<P> {
 /// no other gateway (CWE-668).
 pub(crate) struct FloodClient<P: ColonyDialProtocol> {
 	client: PooledClient<P>,
+	/// The `SignerIdentifier` of the certificate that the member presented in
+	/// the handshake, which each relay to it names.
+	member: SignerIdentifier,
 }
 
 impl<P: ColonyDialProtocol> FloodClient<P> {
-	/// Wraps `client`, whose far end `_proof` names as a flood member.
-	fn new(client: PooledClient<P>, _proof: FloodMember) -> Self {
-		Self { client }
+	/// Wraps `client`, whose far end `_proof` names as a flood member, and
+	/// which `member` names.
+	fn new(client: PooledClient<P>, _proof: FloodMember, member: SignerIdentifier) -> Self {
+		Self { client, member }
+	}
+
+	/// The relay frame of `rumor` to this member under `id` at `order`, which
+	/// the gateway of `config` signs.
+	///
+	/// The relay frame states `order` from [`ColonyConfig::relay_order`], and
+	/// it names this member, so the member refuses a replay of it, and every
+	/// other member refuses it (CWE-294).
+	///
+	/// # Errors
+	///
+	/// - [`TightBeamError`] -- the relay frame fails to build or to sign.
+	pub(crate) async fn relay_frame(
+		&self,
+		config: &ColonyConfig<P>,
+		id: impl AsRef<[u8]>,
+		order: IssuedOrder,
+		rumor: Frame,
+	) -> Result<Frame, TightBeamError> {
+		let relay = GossipRelay { rumor: Box::new(rumor), member: self.member.clone() };
+		let request = ClusterRequest::Gossip(relay);
+
+		let mut frame = config.control_frame(id, order, request).build()?;
+		frame.sign_with_provider(config.tls.identity()).await?;
+		Ok(frame)
 	}
 
 	/// Emits `frame` to the member and returns its reply, when it sends one.
@@ -210,13 +242,20 @@ impl<P: ColonyDialProtocol> PeerPlane<P> {
 		let mut client = self.pool.connect(address).await?;
 		client.complete_handshake().await?;
 
-		let member = client.peer_certificate().and_then(|answer| self.config.flood_member(answer));
-		let Some(member) = member else {
+		// A certificate that names no signer cannot be the member that a
+		// relay names, so it stands outside the flood, as an answer that
+		// fails the membership rule does.
+		let member = client.peer_certificate().and_then(|answer| {
+			let proof = self.config.flood_member(answer)?;
+			let named = answer.signer_identifier().ok()?;
+			Some((proof, named))
+		});
+		let Some((proof, named)) = member else {
 			client.discard()?;
 			return Ok(None);
 		};
 
-		Ok(Some(FloodClient::new(client, member)))
+		Ok(Some(FloodClient::new(client, proof, named)))
 	}
 }
 
@@ -286,7 +325,7 @@ mod tests {
 	use crate::crypto::x509::store::CertificateTrust;
 	use crate::policy::TransitStatus;
 	use crate::tb_cases;
-	use crate::testing::fixtures::TestStore;
+	use crate::testing::fixtures::{TestRumor, TestStore};
 	use crate::testing::{TestCertificate, TestKey, TestResult};
 	use crate::transport::handshake::negotiation::TransportOffer;
 	use crate::transport::tcp::r#async::TokioListener;
@@ -416,6 +455,28 @@ mod tests {
 			outside_the_flood => (|dialer| &dialer.stranger, false),
 			member => (|dialer| &dialer.member, true),
 		}
+	}
+
+	/// A relay frame names the member that the handshake of its connection
+	/// authenticated, and not the gateway that signs it, so the member that
+	/// reads the frame is the member that it names.
+	#[tokio::test]
+	async fn a_relay_frame_names_the_member_its_handshake_authenticated() -> TestResult {
+		let dialer = Dialer::start().await;
+		let answered = dialer.peers().connect_member(*dialer.member.addr()).await?;
+		let client = answered.expect("the member answers inside the flood");
+
+		let rumor = TestRumor::application(1, b"rumor".to_vec());
+		let order = dialer.config.relay_order();
+		let relay = client.relay_frame(&dialer.config, b"gossip-relay", order, rumor).await?;
+		let named = match relay.decode_message::<ClusterRequest>()? {
+			ClusterRequest::Gossip(relay) => Some(relay.member),
+			_ => None,
+		};
+
+		let member = dialer.member_certificate.signer_identifier()?;
+		assert_eq!(named, Some(member));
+		Ok(())
 	}
 
 	/// A gateway with no peer plane names the peer it dials by its hive trust,

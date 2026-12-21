@@ -17,6 +17,8 @@ use tightbeam::der::asn1::OctetString;
 use tightbeam::testing::TestCertificate;
 use tightbeam::x509::ext::pkix::SubjectKeyIdentifier;
 
+use crate::common::hive::issue_order;
+
 /// A dial address nothing listens on, so a dead direct trail fails fast.
 const DEAD_GATEWAY_ADDR: &[u8] = b"127.0.0.1:9";
 
@@ -166,8 +168,10 @@ async fn start_beacon_hive(
 ///   the rumor under the receiver's own key.
 /// - Each call creates a fresh rumor, so every call floods anew. The gateway
 ///   deduplicates ads by digest and never repairs them.
+/// - `gateway_certs` are the certificates of `cluster`. The dial reads their
+///   trust store, and the relay names their certificate.
 pub async fn flood_ad_rumor(
-	connect_certs: &ClusterTestCerts,
+	gateway_certs: &ClusterTestCerts,
 	signer: &Secp256k1SigningKey,
 	cluster: &ClusterGateway,
 	gateway_addr: impl AsRef<[u8]>,
@@ -192,15 +196,16 @@ pub async fn flood_ad_rumor(
 		.build()?;
 	rumor.sign_with_provider(&identity).await?;
 
+	let relay = GossipRelay { rumor: Box::new(rumor), member: signer_of(&gateway_certs.cert) };
 	let mut frame = Version::V2
 		.compose()
 		.with_id(id)
-		.with_order(UnixMillis::now().get())
-		.with_message(ClusterRequest::Gossip(Box::new(rumor)))
+		.with_order(issue_order())
+		.with_message(ClusterRequest::Gossip(relay))
 		.build()?;
 	frame.sign_with_provider(&identity).await?;
 
-	let mut client = connect_cluster(connect_certs, cluster.addr()).await?;
+	let mut client = connect_cluster(gateway_certs, cluster.addr()).await?;
 	let response: GossipResponse = emit_frame(&mut client, frame).await?.decode_message()?;
 	Ok(response.status)
 }
@@ -228,7 +233,6 @@ pub async fn wait_for_type_routes(
 ) -> usize {
 	let type_name = type_name.as_ref();
 	poll_until(attempts, interval, || type_route_count(cluster, type_name) >= want).await;
-
 	type_route_count(cluster, type_name)
 }
 
@@ -240,9 +244,10 @@ pub async fn wait_for_type_routes(
 ///
 /// - Each flood discards the relay's answer, because a refused rumor floods again under a fresh id.
 /// - The spec judges the count of [`events::CLUSTER_RELAY_TRAIL_INSTALLED`], so the wait returns no count.
+/// - `relay_certs` are the certificates of `relay`.
 async fn flood_until_relay_trail(
 	trace: &TraceCollector,
-	connect_certs: &ClusterTestCerts,
+	relay_certs: &ClusterTestCerts,
 	signer: &Secp256k1SigningKey,
 	relay: &ClusterGateway,
 	claimed_addr: impl AsRef<[u8]>,
@@ -254,7 +259,7 @@ async fn flood_until_relay_trail(
 	for attempt in 0u32..50 {
 		let id = format!("relay-ad-{type_name}-{attempt}");
 		let _status = flood_ad_rumor(
-			connect_certs,
+			relay_certs,
 			signer,
 			relay,
 			claimed_addr,
@@ -666,7 +671,7 @@ tb_scenario! {
 			let gateway_a = start_cluster(&trace, federation_conf(&ctx.a, Arc::clone(&ctx.peers_of_a), vec![gateway_b.addr().to_string()], 2)).await?;
 
 			// A's two routes are the dead direct trail and the relay through B.
-			flood_until_relay_trail(&trace, &ctx.a, &ctx.c.key, &gateway_b, DEAD_GATEWAY_ADDR, "ping").await?;
+			flood_until_relay_trail(&trace, &ctx.b, &ctx.c.key, &gateway_b, DEAD_GATEWAY_ADDR, "ping").await?;
 
 			// The direct advertisement restores C's true address at B, and
 			// overwrites the dead claim that the rumors installed there.
@@ -747,7 +752,7 @@ tb_scenario! {
 				start_cluster(&trace, mux_federation_conf(&ctx.a, Arc::clone(&ctx.peers_of_a), vec![gateway_b.addr().to_string()], 2)).await?;
 
 			// A's two routes are the dead direct trail and the relay through B.
-			flood_until_relay_trail(&trace, &ctx.a, &ctx.c.key, &gateway_b, DEAD_GATEWAY_ADDR, "stream-echo").await?;
+			flood_until_relay_trail(&trace, &ctx.b, &ctx.c.key, &gateway_b, DEAD_GATEWAY_ADDR, "stream-echo").await?;
 
 			// The direct advertisement restores C's true address at B, and
 			// overwrites the dead claim that the rumors installed there.

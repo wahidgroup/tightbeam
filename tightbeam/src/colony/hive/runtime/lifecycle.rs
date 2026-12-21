@@ -319,7 +319,7 @@ where
 	P::Address: Clone + Copy + Send + Sync + 'static,
 	P::Stream: Send + 'static,
 	P::Error: Send + 'static,
-	P::Transport: MessageEmitter + MuxCapable + EncryptedProtocolState + Send + 'static,
+	P::Transport: MessageEmitter + MuxConnector + EncryptedProtocolState + Send + 'static,
 	R: ServletRegistry + 'static,
 	TightBeamError: From<P::Error>,
 {

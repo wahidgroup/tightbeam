@@ -471,6 +471,13 @@ pub enum TightBeamError {
 	#[error("Missing signature info")]
 	MissingSignatureInfo,
 
+	/// The envelope of a sealed frame names another signer than the one that
+	/// signs the frame. The envelope of a frame that no signer signs names
+	/// none.
+	#[cfg(feature = "signature")]
+	#[error("The envelope of the frame names another signer than its signature")]
+	SealerMismatch,
+
 	/// The encryption info is missing.
 	#[cfg(feature = "aead")]
 	#[error("Missing encryption info")]

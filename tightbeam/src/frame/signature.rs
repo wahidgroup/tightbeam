@@ -110,15 +110,23 @@ impl Frame {
 	/// # Errors
 	///
 	/// - [`TightBeamError::UnsupportedField`] -- the frame version predates signatures.
+	/// - [`TightBeamError::SealerMismatch`] -- the envelope of a sealed frame
+	///   names another signer than `identity`, or names none.
 	/// - [`TightBeamError::KeyError`] -- the provider fails to sign.
 	/// - [`TightBeamError::SignatureError`] -- the provider returns no DER signature.
-	/// - [`TightBeamError::SerializationError`] -- the TBS or a signed attribute fails to encode.
+	/// - [`TightBeamError::SerializationError`] -- the TBS or a signed
+	///   attribute fails to encode, or the envelope carries the signer
+	///   attribute twice or with other than one value.
 	///
 	/// # See also
 	///
 	/// - [`Frame::verify`]: the verification counterpart under the same convention
 	pub async fn sign_with_provider(&mut self, identity: &SigningIdentity) -> Result<()> {
 		self.ensure_allows(GatedField::Nonrepudiation)?;
+
+		// The provider may be an HSM or a KMS, so a frame that the signature
+		// step refuses never reaches it.
+		self.ensure_sealed_by(Some(identity.signer_identifier()))?;
 
 		let tbs = self.to_tbs()?;
 		let content = SignedContent::data(&tbs);
@@ -161,8 +169,14 @@ impl Frame {
 	/// # Errors
 	///
 	/// - [`TightBeamError::UnsupportedField`] -- the frame version predates signatures.
+	/// - [`TightBeamError::SealerMismatch`] -- the envelope of a sealed frame
+	///   names another signer than the `sid` of `signer_info`, or names none.
+	/// - [`TightBeamError::SerializationError`] -- the envelope carries the
+	///   signer attribute twice or with other than one value, or the `sid`
+	///   fails to encode.
 	pub fn attach_signer_info(&mut self, signer_info: Signed<SignerInfo>) -> Result<()> {
 		self.ensure_allows(GatedField::Nonrepudiation)?;
+		self.ensure_sealed_by(Some(&signer_info.sid))?;
 		self.nonrepudiation = Some(signer_info);
 		Ok(())
 	}

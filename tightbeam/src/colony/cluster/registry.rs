@@ -4,6 +4,7 @@
 
 use core::num::NonZeroU32;
 use core::time::Duration;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
@@ -142,11 +143,14 @@ impl HiveEntry {
 /// The lease of one registered hive: when it last renewed, and how many
 /// heartbeats in a row failed since.
 ///
-/// - A registration grants a lease, and a live heartbeat renews it.
+/// - The registration of a hive that the registry does not hold grants a
+///   lease, and a live heartbeat renews it.
+/// - A registration of a held hive keeps its lease.
 /// - A failed heartbeat ends it at the failure bound of its registry, or once
 ///   the hive gave no live answer for longer than the timeout of its registry.
-/// - Only a registration or the end of a heartbeat moves it, so a hive keeps
-///   its lease while it waits for a dial.
+/// - Only the registration of a hive that the registry does not hold, or the
+///   end of a heartbeat, moves it, so a hive keeps its lease while it waits
+///   for a dial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lease {
 	renewed: MonotonicInstant,
@@ -339,6 +343,22 @@ impl Members {
 		self.hives.insert(hive_id, entry)
 	}
 
+	/// Installs `entry`, a registration of `hive_id`, by the lease rule of
+	/// [`HiveRegistry::register`], and returns the entry it displaced.
+	fn register(&mut self, hive_id: SharedId, mut entry: HiveEntry) -> Option<HiveEntry> {
+		match self.hives.entry(hive_id) {
+			Entry::Occupied(mut held) => {
+				let settled = held.get();
+				(entry.lease, entry.utilization) = (settled.lease, settled.utilization);
+				Some(held.insert(entry))
+			}
+			Entry::Vacant(free) => {
+				free.insert(entry);
+				None
+			}
+		}
+	}
+
 	fn remove(&mut self, hive_id: impl AsRef<[u8]>) -> Option<HiveEntry> {
 		let hive_id = hive_id.as_ref();
 		self.hives.remove(hive_id)
@@ -479,6 +499,13 @@ impl HiveRegistry {
 	/// slate that the hive sent earlier never replaces one that it sent later
 	/// (CWE-362).
 	///
+	/// # Lease
+	///
+	/// A registration of a free id grants a lease. A registration of a held id
+	/// keeps the lease and the utilization that the heartbeats of the hive
+	/// settled, so only a live heartbeat renews the lease, and a hive that
+	/// registers again between failed heartbeats still leaves at the bound.
+	///
 	/// # Errors
 	///
 	/// - [`ClusterError::SignerMismatch`] -- a different signer already holds this hive id.
@@ -506,8 +533,7 @@ impl HiveRegistry {
 
 		let mut members = self.members.write()?;
 		members.admits_registration(hive_id.as_ref(), &claimed, order)?;
-
-		Ok(members.insert(hive_id, entry))
+		Ok(members.register(hive_id, entry))
 	}
 
 	/// Puts back the registration that a rolled-back registration displaced.
@@ -1169,10 +1195,11 @@ mod tests {
 		Ok(())
 	}
 
-	/// A registration grants a fresh lease, so a beat dialed before it that
-	/// fails after it reads the silence since the registration, and counts.
+	/// A registration again keeps the lease, so a beat that fails past the
+	/// timeout since the last renewal retires the hive, whatever registration
+	/// comes between.
 	#[test]
-	fn a_failure_after_a_registration_reads_the_silence_since_it() -> TestResult {
+	fn a_failure_after_a_registration_again_reads_the_silence_since_the_renewal() -> TestResult {
 		let colony = Colony::new();
 		admit_hives(&colony, &[b"hive1"]);
 		let dialed = colony.dialed(b"hive1");
@@ -1181,7 +1208,34 @@ mod tests {
 		admit_hives(&colony, &[b"hive1"]);
 
 		let settled = colony.membership().settle_beat(&dialed, Err(REFUSED))?;
-		assert_eq!((settled, colony.hives.len()?), (BeatOutcome::Counted(1), 1));
+		assert_eq!((settled, colony.hives.len()?), (BeatOutcome::Retired { remaining: 0 }, 0));
+		Ok(())
+	}
+
+	/// A registration again keeps the count of failed beats, so a hive that
+	/// registers between its failed beats leaves at the bound.
+	#[test]
+	fn a_registration_again_keeps_the_count_of_failed_beats() -> TestResult {
+		let colony = Colony::failing_at(2);
+		admit(&colony, HIVE, "ping")?;
+
+		let membership = colony.membership();
+		membership.settle_beat(&colony.dialed(HIVE), Err(REFUSED))?;
+		admit(&colony, HIVE, "ping")?;
+
+		let settled = membership.settle_beat(&colony.dialed(HIVE), Err(REFUSED))?;
+		assert_eq!(settled, BeatOutcome::Retired { remaining: 0 });
+		Ok(())
+	}
+
+	/// A registration again keeps the utilization of the last live beat.
+	#[test]
+	fn a_registration_again_keeps_the_utilization() -> TestResult {
+		let colony = Colony::new();
+		admit(&colony, HIVE, "ping")?;
+		colony.membership().settle_beat(&colony.dialed(HIVE), Ok(crate::bps!(5000)))?;
+		admit(&colony, HIVE, "ping")?;
+		assert_eq!(colony.dialed(HIVE).utilization, crate::bps!(5000));
 		Ok(())
 	}
 

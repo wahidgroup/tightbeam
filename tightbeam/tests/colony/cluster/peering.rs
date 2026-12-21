@@ -389,12 +389,12 @@ tb_scenario! {
 			let hive_id = hive_plane_certs(&certs);
 			let mut client = connect_cluster(&certs, cluster.addr()).await?;
 
-			register_signed_hive(&mut client, &hive_id.key, b"reg-conflict", hive_addr).await?;
+			register_signed_hive(&mut client, &certs, &hive_id.key, b"reg-conflict", hive_addr).await?;
 			emit_servlet_update(
 				&mut client,
 				&hive_id.key,
 				b"add-conflict",
-				servlet_address_update(hive_addr, vec![servlet_info(&certs, "ping", PEER_GATEWAY_ADDR)], vec![]),
+				servlet_address_update(&certs, hive_addr, vec![servlet_info(&certs, "ping", PEER_GATEWAY_ADDR)], vec![]),
 			)
 			.await?;
 
@@ -412,7 +412,7 @@ tb_scenario! {
 				&mut client,
 				&hive_id.key,
 				b"del-conflict",
-				servlet_address_update(hive_addr, vec![], vec![held]),
+				servlet_address_update(&certs, hive_addr, vec![], vec![held]),
 			)
 			.await?;
 
@@ -590,7 +590,7 @@ tb_scenario! {
 				&mut client,
 				&hive_id.key,
 				b"collide-local",
-				servlet_address_update(&hive_addr, vec![servlet_info(&certs, "ping", PEER_GATEWAY_ADDR)], vec![]),
+				servlet_address_update(&certs, &hive_addr, vec![servlet_info(&certs, "ping", PEER_GATEWAY_ADDR)], vec![]),
 			)
 			.await?;
 
@@ -972,12 +972,12 @@ tb_scenario! {
 			let advertiser = start_cluster(&trace, config).await?;
 			let hive_addr = b"127.0.0.1:65041".as_slice();
 			let mut client = connect_cluster(&certs, advertiser.addr()).await?;
-			register_signed_hive(&mut client, &certs.key, b"reg-beat-update", hive_addr).await?;
+			register_signed_hive(&mut client, &certs, &certs.key, b"reg-beat-update", hive_addr).await?;
 			emit_servlet_update(
 				&mut client,
 				&certs.key,
 				b"add-beat-echo",
-				servlet_address_update(hive_addr, vec![servlet_info(&certs, "echo", b"127.0.0.1:65042")], vec![]),
+				servlet_address_update(&certs, hive_addr, vec![servlet_info(&certs, "echo", b"127.0.0.1:65042")], vec![]),
 			)
 			.await?;
 
@@ -1032,7 +1032,7 @@ tb_scenario! {
 
 			let hive_addr = b"127.0.0.1:65043".as_slice();
 			let mut client = connect_cluster(&certs, advertiser.addr()).await?;
-			register_signed_hive(&mut client, &certs.key, b"reg-beat-cap", hive_addr).await?;
+			register_signed_hive(&mut client, &certs, &certs.key, b"reg-beat-cap", hive_addr).await?;
 
 			let over_cap: Vec<ServletInfo> = (0..=MAX_ADVERTISED_TYPES)
 				.map(|i| {
@@ -1044,7 +1044,7 @@ tb_scenario! {
 				&mut client,
 				&certs.key,
 				b"add-beat-cap",
-				servlet_address_update(hive_addr, over_cap, vec![]),
+				servlet_address_update(&certs, hive_addr, over_cap, vec![]),
 			)
 			.await?;
 
@@ -1275,7 +1275,7 @@ tb_scenario! {
 			let mut client = connect_cluster(&certs, &loopback_of(&advertiser)).await?;
 			let hive_addr = b"127.0.0.1:65212";
 			let servlets = vec![servlet_info(&certs, "ping", hive_addr)];
-			register_signed_hive_serving(&mut client, &certs.key, b"reg-wildcard", hive_addr, servlets).await?;
+			register_signed_hive_serving(&mut client, &certs, &certs.key, b"reg-wildcard", hive_addr, servlets).await?;
 
 			let learned = wait_for_peer_types(&trace, &receiver, 50, Duration::from_millis(100)).await;
 			let routes = receiver.peer_routes()?;

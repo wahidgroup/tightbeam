@@ -28,8 +28,8 @@ use tightbeam::colony::cluster::{
 };
 use tightbeam::colony::hive::{Hive, HiveConfig, HiveTlsConfig};
 use tightbeam::colony::protocol::{
-	ClusterRequest, GossipResponse, GossipRumor, PeerAdvertisement, PeerAdvertisementResponse, RegisterHiveRequest,
-	RegisterHiveResponse,
+	ClusterRequest, GossipPublish, GossipRelay, GossipResponse, GossipRumor, PeerAdvertisement,
+	PeerAdvertisementResponse, RegisterHiveRequest, RegisterHiveResponse,
 };
 use tightbeam::colony::servlet::ServletConfig;
 use tightbeam::colony::urn::ColonyNamespace;
@@ -135,11 +135,12 @@ impl Party {
 		connected.expect("the client reaches its gateway")
 	}
 
-	/// A publish of one application rumor, which this party signs under the
-	/// outside provider.
-	async fn publish(&self) -> Frame {
+	/// A publish of one application rumor to the gateway of `gateway`, which
+	/// this party signs under the outside provider.
+	async fn publish(&self, gateway: &Party) -> Frame {
 		let rumor = GossipRumor::application(b"rumor under an outside provider".to_vec());
-		let request = ClusterRequest::PublishGossip(rumor);
+		let gateway = gateway.identity().signer_identifier().clone();
+		let request = ClusterRequest::PublishGossip(GossipPublish { rumor, gateway });
 		let order = UnixMillis::now().get();
 		let builder = Version::V2.compose().with_id(b"outside-rumor").with_order(order);
 		let mut frame = builder.with_message(request).build().expect("the publish frame builds");
@@ -161,10 +162,10 @@ impl Party {
 		frame
 	}
 
-	/// A hop of one application rumor of this party: the identity that
-	/// `origin` names signs the rumor, and the identity that `outer` names
-	/// signs the frame that carries it.
-	async fn relay(&self, outer: RelaySigner, origin: RelaySigner) -> Frame {
+	/// A hop of one application rumor of this party to `member`: the identity
+	/// that `origin` names signs the rumor, and the identity that `outer`
+	/// names signs the frame that carries it.
+	async fn relay(&self, member: &Party, outer: RelaySigner, origin: RelaySigner) -> Frame {
 		let body = GossipRumor::application(b"relayed under an outside provider".to_vec());
 		let order = UnixMillis::now().get();
 		let builder = Version::V2
@@ -177,7 +178,8 @@ impl Party {
 		let signed = rumor.sign_with_provider(&origin(self)).await;
 		signed.expect("the origin identity signs the rumor");
 
-		let request = ClusterRequest::Gossip(Box::new(rumor));
+		let member = member.identity().signer_identifier().clone();
+		let request = ClusterRequest::Gossip(GossipRelay { rumor: Box::new(rumor), member });
 		let builder = Version::V2.compose().with_id(b"outside-relay").with_order(order);
 
 		let mut frame = builder.with_message(request).build().expect("the relay frame builds");
@@ -358,10 +360,12 @@ fn sha3_512_of(rumor: &Frame) -> Result<Vec<u8>, TightBeamError> {
 	Ok(digest.to_vec())
 }
 
-/// The request that registers a hive with no servlet at `hive_addr`.
-fn registration_at(hive_addr: impl ToString) -> ClusterRequest {
+/// The request that registers a hive with no servlet at `hive_addr`, to the
+/// gateway that presents the certificate of `gateway`.
+fn registration_at(gateway: &Party, hive_addr: impl ToString) -> ClusterRequest {
 	let hive_addr = hive_addr.to_string().into_bytes();
-	ClusterRequest::RegisterHive(RegisterHiveRequest { hive_addr, servlet_addresses: vec![], metadata: None })
+	let gateway = gateway.identity().signer_identifier().clone();
+	ClusterRequest::RegisterHive(RegisterHiveRequest { hive_addr, servlet_addresses: vec![], metadata: None, gateway })
 }
 
 /// The request that advertises [`echo_urn`] at `gateway_addr`.
@@ -462,7 +466,8 @@ tb_scenario! {
 			let conf = colony.lone_gateway_conf(&colony.advertiser);
 			let gateway = OutsideGateway::start(Arc::new(trace.share()), conf).await?;
 			let hive_addr = hive.addr().copied().ok_or(TightBeamError::NotEstablished)?;
-			let registration = colony.second_hive.control_frame(b"outside-register", registration_at(hive_addr)).await;
+			let request = registration_at(&colony.advertiser, hive_addr);
+			let registration = colony.second_hive.control_frame(b"outside-register", request).await;
 			let mut client = colony.advertiser.client(gateway.addr()).await;
 			let registered: RegisterHiveResponse = answer_of(&mut client, registration).await?;
 
@@ -569,7 +574,7 @@ tb_scenario! {
 			let registered = RegisteredColony::start(&trace, &colony, hive).await;
 			let mut publisher = colony.advertiser.client(registered.advertiser.addr()).await;
 
-			let publish = colony.hive.publish().await;
+			let publish = colony.hive.publish(&colony.advertiser).await;
 			// The receiver's journal is the observation, so the publisher's
 			// reply goes unread.
 			let _reply = publisher.emit(publish, None).await?;
@@ -594,7 +599,7 @@ tightbeam::tb_cases! {
 		let journal = Arc::new(MemoryGossipJournal::default());
 		let conf = colony.receiver_conf(Arc::clone(&journal));
 		let receiver = OutsideGateway::start(Arc::new(TraceCollector::new()), conf).await?;
-		let relay = colony.advertiser.relay(outer, origin).await;
+		let relay = colony.advertiser.relay(&colony.receiver, outer, origin).await;
 		let mut client = colony.receiver.client(receiver.addr()).await;
 
 		let answer: GossipResponse = answer_of(&mut client, relay).await?;

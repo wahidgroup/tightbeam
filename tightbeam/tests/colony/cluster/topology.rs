@@ -111,14 +111,15 @@ async fn drive_topology_routes(
 
 	let mut client = connect_cluster(ctx.certs.as_ref(), cluster.addr()).await?;
 
-	register_signed_hive(&mut client, &ctx.certs.key, b"topo-reg", hive_addr).await?;
+	register_signed_hive(&mut client, &ctx.certs, &ctx.certs.key, b"topo-reg", hive_addr).await?;
 
 	let added = vec![
 		servlet_info(&ctx.certs, "ping", addr_a.as_bytes()),
 		servlet_info(&ctx.certs, "ping", addr_b.as_bytes()),
 	];
+
 	let removed = vec![];
-	let request = servlet_address_update(hive_addr, added, removed);
+	let request = servlet_address_update(&ctx.certs, hive_addr, added, removed);
 	emit_servlet_update(&mut client, &ctx.certs.key, b"topo-add", request).await?;
 
 	for round in 0..routes {

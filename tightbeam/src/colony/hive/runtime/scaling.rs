@@ -20,7 +20,7 @@ use crate::constants::UNKNOWN_SERVLET_UTILIZATION_BPS;
 use crate::instrumentation::events::{HIVE_SCALED, HIVE_SCALE_REFUSED};
 use crate::runtime::{rt, TaskGroup};
 use crate::trace::TraceCollector;
-use crate::transport::multiplex::MuxCapable;
+use crate::transport::multiplex::MuxConnector;
 use crate::transport::state::EncryptedProtocolState;
 use crate::transport::{MessageEmitter, Protocol};
 use crate::urn::Urn;
@@ -92,7 +92,7 @@ where
 	P::Address: Clone + Copy + Send + Sync + 'static,
 	P::Stream: Send + 'static,
 	P::Error: Send + 'static,
-	P::Transport: MessageEmitter + MuxCapable + EncryptedProtocolState + Send + Sync + 'static,
+	P::Transport: MessageEmitter + MuxConnector + EncryptedProtocolState + Send + Sync + 'static,
 	R: ServletRegistry + 'static,
 	TightBeamError: From<P::Error>,
 {
@@ -318,7 +318,7 @@ where
 	P::Address: Clone + Copy + Send + Sync + 'static,
 	P::Stream: Send + 'static,
 	P::Error: Send + 'static,
-	P::Transport: MessageEmitter + MuxCapable + EncryptedProtocolState + Send + Sync + 'static,
+	P::Transport: MessageEmitter + MuxConnector + EncryptedProtocolState + Send + Sync + 'static,
 	R: ServletRegistry + 'static,
 	TightBeamError: From<P::Error>,
 {

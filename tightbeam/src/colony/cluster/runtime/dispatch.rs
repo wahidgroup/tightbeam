@@ -61,8 +61,10 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 			ClusterRequest::ServletAddressUpdate(update) => self.handle_address_update(frame, update, &audit).await,
 			ClusterRequest::Work(request) => self.handle_work_request(frame, session, request, &audit).await,
 			ClusterRequest::AdvertisePeer(advertisement) => self.handle_peer_ad(frame, advertisement, &audit).await,
-			ClusterRequest::Gossip(rumor) => GossipPipelineCtx::from(self).relay(frame, rumor, &audit).await,
-			ClusterRequest::PublishGossip(body) => GossipPipelineCtx::from(self).publish(frame, body, &audit).await,
+			ClusterRequest::Gossip(relay) => GossipPipelineCtx::from(self).relay(frame, relay, &audit).await,
+			ClusterRequest::PublishGossip(publish) => {
+				GossipPipelineCtx::from(self).publish(frame, publish, &audit).await
+			}
 			ClusterRequest::ReconcileGossip(reconciliation) => {
 				self.handle_reconcile(frame, reconciliation, &audit).await
 			}
@@ -148,9 +150,10 @@ mod tests {
 	use super::*;
 	use crate::builder::frame::FrameBuilder;
 	use crate::builder::TypeBuilder;
+	use crate::cms::signed_data::SignerIdentifier;
 	use crate::colony::cluster::runtime::bounds::fixtures::Audited;
 	use crate::colony::cluster::{ClusterConfig, ClusterTlsConfig, StaticExportList};
-	use crate::colony::protocol::{PeerAdvertisement, RegisterHiveRequest};
+	use crate::colony::protocol::{GossipRelay, PeerAdvertisement, RegisterHiveRequest};
 	use crate::colony::urn::ColonyNamespace;
 	use crate::constants::DEFAULT_HOP_BUDGET;
 	use crate::crypto::x509::store::CertificateTrust;
@@ -230,9 +233,18 @@ mod tests {
 		unsigned(ClusterRequest::Work(work))
 	}
 
-	/// A registration of a hive whose address names no hive identity.
+	/// The `SignerIdentifier` of the fixture gateway, as a frame to it names
+	/// its audience.
+	fn fixture_gateway() -> SignerIdentifier {
+		ClusterTlsConfig::fixture().audience().clone()
+	}
+
+	/// A registration to the fixture gateway of a hive whose address names no
+	/// hive identity.
 	fn nameless_registration() -> ClusterRequest {
-		let request = RegisterHiveRequest { hive_addr: vec![0xff], servlet_addresses: Vec::new(), metadata: None };
+		let gateway = fixture_gateway();
+		let hive_addr = vec![0xff];
+		let request = RegisterHiveRequest { hive_addr, servlet_addresses: Vec::new(), metadata: None, gateway };
 		ClusterRequest::RegisterHive(request)
 	}
 
@@ -307,7 +319,10 @@ mod tests {
 			),
 			unsigned_rumor => (
 				ClusterConfig::self_peering(),
-				unsigned(ClusterRequest::Gossip(Box::new(TestFrame::v0(Some("rumor"), None)))),
+				unsigned(ClusterRequest::Gossip(GossipRelay {
+					rumor: Box::new(TestFrame::v0(Some("rumor"), None)),
+					member: fixture_gateway(),
+				})),
 				SessionContext::default(),
 				CLUSTER_GOSSIP_REFUSED,
 				(0, 1),

@@ -25,6 +25,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use std::sync::Arc;
 
 use crate::asn1::{AuthEnvelopedData, ObjectIdentifier, WireDer};
+use crate::cms::cert::x509::attr::Attribute;
 use crate::der::oid::AssociatedOid;
 use crate::error::Result as TbResult;
 use crate::marker::MaybeSendFuture;
@@ -47,8 +48,6 @@ use crate::der::asn1::SetOfVec;
 use crate::der::{Any, Sequence};
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 use crate::oids::{DATA, RECORD_SEQUENCE};
-#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
-use crate::x509::attr::Attribute;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 use crate::ZeroizingBytes;
 
@@ -255,8 +254,13 @@ where
 	/// [`AuthEnvelopedData`] whose encrypted content is `content` encrypted in
 	/// place.
 	///
-	/// `rng` draws the content key, the nonce, and every value the recipient
-	/// draws. `None` draws them from the OS source.
+	/// - `auth_attrs` joins the content type among the authenticated attributes, which the tag covers.
+	/// - `rng` draws the content key, the nonce, and every value the recipient
+	///   draws. `None` draws them from the OS source.
+	///
+	/// A frame builder passes the attribute that names the signer of the
+	/// frame, and a frame that a signer signs refuses an envelope that leaves
+	/// it out.
 	///
 	/// # Errors
 	///
@@ -265,6 +269,7 @@ where
 		&self,
 		content: impl Into<Vec<u8>>,
 		content_type: Option<ObjectIdentifier>,
+		auth_attrs: impl IntoIterator<Item = Attribute>,
 		rng: Option<&mut dyn CryptoRngCore>,
 	) -> TbResult<AuthEnvelopedData>;
 }
@@ -280,9 +285,10 @@ where
 		&self,
 		content: impl Into<Vec<u8>>,
 		content_type: Option<ObjectIdentifier>,
+		auth_attrs: impl IntoIterator<Item = Attribute>,
 		rng: Option<&mut dyn CryptoRngCore>,
 	) -> TbResult<AuthEnvelopedData> {
-		E::encrypt_content(self, content, content_type, rng)
+		E::encrypt_content(self, content, content_type, auth_attrs, rng)
 	}
 }
 

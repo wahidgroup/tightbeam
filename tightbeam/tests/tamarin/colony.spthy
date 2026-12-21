@@ -1,0 +1,341 @@
+theory TightbeamColony
+begin
+
+/*
+ * The control plane of docs/colony.md: the registrations, address updates,
+ * and publishes that a hive signs for a gateway, the heartbeat commands that a
+ * gateway signs for a hive, and the advertisements, rumors, and relays of
+ * federation.
+ *
+ * A gateway receives each frame over an anonymous session, so a registration,
+ * an address update, a publish, and a relay each name their receiver. A
+ * heartbeat command travels in a session that both sides authenticate. A
+ * registration binds no address to its signer, so a leaked key can register
+ * the address of another hive.
+ *
+ * An identity is a name and a key in a registry, so certificate paths, trust
+ * stores, the colony URN, the export boundary, and byte encodings sit outside
+ * the model. So does the order of the frames of one hive, which the order
+ * model of the registry holds. Every registered key is trusted on each plane,
+ * which only adds traces. One restriction stands for the ledger of control
+ * frames, and one for the ledger of relay frames, each with its freshness
+ * window. One rule stands for a registration and an address update.
+ *
+ * Each control removes one protection, and each must give an attack:
+ *
+ *   NO_AUDIENCE             a registration names no gateway
+ *   NO_REPLAY_GUARD         a gateway applies a registration again
+ *   NO_PUBLISH_AUDIENCE     a publish names no gateway
+ *   UNBOUND_DIAL            a heartbeat dials whoever answers at the address
+ *                           of a registration
+ *   UNBOUND_SESSION         a hive runs a command of any signer, whoever the
+ *                           peer of its session is
+ *   NO_RELAY_AUDIENCE       a relay names no member
+ *   NO_RELAY_REPLAY_GUARD   a member reads a relay again
+ *   RELAY_SPEAKS_FOR_ORIGIN the signature of the relay stands for the origin
+ *   UNSIGNED_AD             a member reads an advertisement unverified
+ *
+ * Fields of RegisterHiveRequest in colony/protocol.rs:
+ *
+ *   hive_addr           addr
+ *   servlet_addresses   slate
+ *   metadata            slate
+ *   gateway             audience
+ *
+ * Fields of ServletAddressUpdate in colony/protocol.rs:
+ *
+ *   hive_id   addr
+ *   added     slate
+ *   removed   slate
+ *   gateway   audience
+ *
+ * Fields of PeerAdvertisement in colony/protocol.rs:
+ *
+ *   gateway_addr       paddr
+ *   advertised_types   types
+ *
+ * Fields of GossipPublish in colony/protocol.rs:
+ *
+ *   rumor     p
+ *   gateway   publish_audience
+ *
+ * Fields of GossipRumor in colony/protocol.rs:
+ *
+ *   payload   p
+ *   kind      $kind
+ *
+ * Fields of GossipRelay in colony/protocol.rs:
+ *
+ *   rumor    x
+ *   member   member
+ */
+
+builtins: signing
+
+#ifdef NO_AUDIENCE
+macros: audience(G) = 'any'
+#else
+macros: audience(G) = G
+#endif
+
+#ifdef NO_PUBLISH_AUDIENCE
+macros: publish_audience(G) = 'any'
+#else
+macros: publish_audience(G) = G
+#endif
+
+#ifdef UNBOUND_DIAL
+macros: answering(registered, owner) = owner
+#else
+macros: answering(registered, owner) = registered
+#endif
+
+#ifdef UNBOUND_SESSION
+macros: bound_peer(peer, signer) = signer
+#else
+macros: bound_peer(peer, signer) = peer
+#endif
+
+#ifdef NO_RELAY_AUDIENCE
+macros: member(C) = 'any'
+#else
+macros: member(C) = C
+#endif
+
+#ifdef RELAY_SPEAKS_FOR_ORIGIN
+macros: origin_key(pkO, pkR) = pkR
+#else
+macros: origin_key(pkO, pkR) = pkO
+#endif
+
+#ifdef UNSIGNED_AD
+macros: ad_verified(sig, ad, pk) = true
+#else
+macros: ad_verified(sig, ad, pk) = verify(sig, ad, pk)
+#endif
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction OneKeyPerName:
+  "All A #i #j. Once(A) @ i & Once(A) @ j ==> #i = #j"
+
+restriction ActsOnlyAsALeakedParty:
+  "All X #i. AsParty(X) @ i ==> Ex #j. Compromised(X) @ j & #j < #i"
+
+#ifdef not NO_REPLAY_GUARD
+restriction ControlFrameOnce:
+  "All G x #i #j. ControlSeen(G, x) @ i & ControlSeen(G, x) @ j ==> #i = #j"
+#endif
+
+#ifdef not NO_RELAY_REPLAY_GUARD
+restriction RelayOnce:
+  "All C x #i #j. RelaySeen(C, x) @ i & RelaySeen(C, x) @ j ==> #i = #j"
+#endif
+
+rule Register_Honest:
+    [ Fr(~ltk) ]
+  --[ Once($A) ]->
+    [ !Ltk($A, ~ltk), !Pk($A, pk(~ltk)), !Owner(<'addr', $A>, $A), Out(pk(~ltk)) ]
+
+rule Register_Attacker:
+    [ In(pkE) ]
+  --[ Once($E), Compromised($E) ]->
+    [ !Pk($E, pkE) ]
+
+rule Compromise:
+    [ !Ltk(A, ltk) ]
+  --[ Compromised(A) ]->
+    [ Out(ltk) ]
+
+// The attacker opens a session as a party whose key leaked.
+rule Open_Leaked_Session:
+    [ In(<X, Y, m>) ]
+  --[ AsParty(X) ]->
+    [ Session(X, Y, m) ]
+
+// A party whose key leaked reads what its sessions carry.
+rule Read_Leaked_Session:
+    [ Session(X, Y, m) ]
+  --[ AsParty(Y) ]->
+    [ Out(m) ]
+
+rule Hive_Announce:
+  let addr = <'addr', $H>
+      msg = <'control', $step, addr, ~slate, ~order, audience($G)>
+  in
+    [ !Ltk($H, ltk), Fr(~slate), Fr(~order) ]
+  --[ Announced($H, $G, addr, ~slate) ]->
+    [ Out(<msg, $H, sign(msg, ltk)>) ]
+
+rule Gateway_Apply:
+  let msg = <'control', step, addr, slate, order, aud>
+  in
+    [ In(<msg, H, sig>), !Pk(H, pkH) ]
+  --[ Eq(verify(sig, msg, pkH), true),
+      Eq(aud, audience($G)),
+      ControlSeen($G, sig),
+      Applied($G, H, addr, slate) ]->
+    [ !Registration($G, addr, H) ]
+
+// The heartbeat dials the address of a registration, and the bound dial ends
+// unless the party that answers there is the signer of that registration.
+rule Gateway_Command:
+  let msg = <'command', ~cmd>
+  in
+    [ !Registration($G, addr, H), !Owner(addr, Y), !Ltk($G, ltk), Fr(~cmd) ]
+  --[ Eq(Y, answering(H, Y)), Commanded($G, H, ~cmd) ]->
+    [ Session($G, Y, <msg, $G, sign(msg, ltk)>) ]
+
+rule Hive_Run:
+  let msg = <'command', cmd>
+  in
+    [ Session(X, $H, <msg, S, sig>), !Pk(S, pkS) ]
+  --[ Eq(verify(sig, msg, pkS), true), Eq(S, bound_peer(X, S)), HiveRuns($H, S, cmd) ]->
+    [ ]
+
+// A hive asks a gateway to flood a payload, and names that gateway.
+rule Hive_Publish:
+  let msg = <'publish', $kind, ~p, publish_audience($G)>
+  in
+    [ !Ltk($H, ltk), Fr(~p) ]
+  --[ Published($H, $G, ~p) ]->
+    [ Out(<msg, $H, sign(msg, ltk)>) ]
+
+// A gateway signs a published payload as the origin of its rumor.
+rule Gateway_Flood:
+  let msg = <'publish', kind, p, aud>
+      rumor = <'rumor', kind, p>
+  in
+    [ In(<msg, H, sig>), !Pk(H, pkH), !Ltk($G, ltk) ]
+  --[ Eq(verify(sig, msg, pkH), true),
+      Eq(aud, publish_audience($G)),
+      Flooded($G, H, p),
+      Rumored($G, p) ]->
+    [ Out(<rumor, $G, sign(rumor, ltk)>) ]
+
+rule Origin_Rumor:
+  let rumor = <'rumor', $kind, ~p>
+  in
+    [ !Ltk($O, ltk), Fr(~p) ]
+  --[ Rumored($O, ~p) ]->
+    [ Out(<rumor, $O, sign(rumor, ltk)>) ]
+
+// A member relays a rumor it received to one member, under an order of its
+// own.
+rule Member_Relay:
+  let envelope = <'relay', x, ~ro, member($C)>
+  in
+    [ !Ltk($R, ltk), In(x), Fr(~ro) ]
+  --[ Relayed($R, $C, x, ~ro) ]->
+    [ Out(<envelope, $R, sign(envelope, ltk)>) ]
+
+// A member that cannot verify the origin of a relayed rumor charges the
+// relay.
+rule Member_Charge:
+  let envelope = <'relay', x, ro, aud>
+  in
+    [ In(<envelope, R, sig>), !Pk(R, pkR) ]
+  --[ Eq(verify(sig, envelope, pkR), true),
+      Eq(aud, member($C)),
+      RelaySeen($C, sig),
+      Charged($C, R, x, ro) ]->
+    [ ]
+
+rule Member_Consume:
+  let rumor = <'rumor', kind, p>
+      envelope = <'relay', <rumor, O, rsig>, ro, aud>
+  in
+    [ In(<envelope, R, sig>), !Pk(R, pkR), !Pk(O, pkO) ]
+  --[ Eq(verify(sig, envelope, pkR), true),
+      Eq(aud, member($C)),
+      Eq(verify(rsig, rumor, origin_key(pkO, pkR)), true),
+      RelaySeen($C, sig),
+      Consumed($C, O, p) ]->
+    [ ]
+
+rule Peer_Advertise:
+  let paddr = <'addr', $P>
+      ad = <'ad', paddr, ~types, ~ao>
+  in
+    [ !Ltk($P, ltk), Fr(~types), Fr(~ao) ]
+  --[ Advertised($P, paddr, ~types) ]->
+    [ Out(<ad, $P, sign(ad, ltk)>) ]
+
+rule Member_Install:
+  let ad = <'ad', paddr, types, ao>
+  in
+    [ In(<ad, P, sig>), !Pk(P, pkP) ]
+  --[ Eq(ad_verified(sig, ad, pkP), true), Installed($C, P, paddr, types) ]->
+    [ ]
+
+// A hive registers, its gateway commands it, a gateway floods a publish, a
+// member consumes a relayed rumor and charges a relay, and a member installs
+// an advertisement, with no leak.
+lemma executable: exists-trace
+  "Ex G H a s cmd F Q fp C O pl R x ro P pa t #i1 #i2 #i3 #i4 #i5 #i6.
+     Applied(G, H, a, s) @ i1 & HiveRuns(H, G, cmd) @ i2 & Consumed(C, O, pl) @ i3
+     & Charged(C, R, x, ro) @ i4 & Installed(C, P, pa, t) @ i5 & Flooded(F, Q, fp) @ i6
+     & not (Ex X #r. Compromised(X) @ r)"
+
+// A gateway applies only what a hive announced to that gateway, unless the
+// key of the hive leaked.
+lemma registration_reaches_its_gateway:
+  "All G H a s #i.
+     Applied(G, H, a, s) @ i
+     ==> (Ex #j. Announced(H, G, a, s) @ j & #j < #i)
+       | (Ex #r. Compromised(H) @ r)"
+
+// A gateway applies each announcement once.
+lemma registration_applies_once:
+  "All G H a s #i #j.
+     Applied(G, H, a, s) @ i & Applied(G, H, a, s) @ j
+     ==> #i = #j | (Ex #r. Compromised(H) @ r)"
+
+// A hive runs only a command that its signer issued for the registration of
+// that hive, unless the key of the signer leaked.
+lemma command_reaches_its_hive:
+  "All H G cmd #i.
+     HiveRuns(H, G, cmd) @ i
+     ==> (Ex #j. Commanded(G, H, cmd) @ j & #j < #i)
+       | (Ex #r. Compromised(G) @ r)"
+
+// A gateway floods only a payload that a hive published to that gateway,
+// unless the key of the hive leaked.
+lemma publish_reaches_its_gateway:
+  "All G H p #i.
+     Flooded(G, H, p) @ i
+     ==> (Ex #j. Published(H, G, p) @ j & #j < #i)
+       | (Ex #r. Compromised(H) @ r)"
+
+// A member charges a relay only for a relay that the relay sent to that
+// member, unless the key of the relay leaked.
+lemma relay_charges_its_relay:
+  "All C R x ro #i.
+     Charged(C, R, x, ro) @ i
+     ==> (Ex #j. Relayed(R, C, x, ro) @ j & #j < #i)
+       | (Ex #r. Compromised(R) @ r)"
+
+// A member charges each relay once.
+lemma relay_charges_once:
+  "All C R x ro #i #j.
+     Charged(C, R, x, ro) @ i & Charged(C, R, x, ro) @ j
+     ==> #i = #j | (Ex #r. Compromised(R) @ r)"
+
+// A member consumes a rumor only from its origin, unless the key of the
+// origin leaked.
+lemma rumor_comes_from_its_origin:
+  "All C O p #i.
+     Consumed(C, O, p) @ i
+     ==> (Ex #j. Rumored(O, p) @ j & #j < #i)
+       | (Ex #r. Compromised(O) @ r)"
+
+// A member installs only the advertisement of its peer, unless the key of the
+// peer leaked.
+lemma advertisement_comes_from_its_peer:
+  "All C P pa t #i.
+     Installed(C, P, pa, t) @ i
+     ==> (Ex #j. Advertised(P, pa, t) @ j & #j < #i)
+       | (Ex #r. Compromised(P) @ r)"
+
+end

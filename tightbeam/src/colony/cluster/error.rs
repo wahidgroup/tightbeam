@@ -102,6 +102,11 @@ pub enum ClusterError {
 	#[error("Signer does not match hive binding")]
 	SignerMismatch,
 
+	/// A hive registration, a hive address update, a gossip publish, or a
+	/// gossip relay names another gateway than this one as its audience.
+	#[error("Control frame names another gateway")]
+	AudienceMismatch,
+
 	/// A peer slate's key or dial address collides with a route another owner
 	/// holds.
 	#[error("Peer slate conflicts with local routes")]
@@ -251,6 +256,7 @@ impl ClusterError {
 			| Self::ServletNotOwned
 			| Self::ServletNotFound
 			| Self::SignerMismatch
+			| Self::AudienceMismatch
 			| Self::StaleHiveControl
 			| Self::GossipJournalAtCapacity
 			| Self::GossipJournalUnavailable
@@ -286,6 +292,7 @@ impl ClusterError {
 			| Self::ServletNotOwned
 			| Self::ServletNotFound
 			| Self::SignerMismatch
+			| Self::AudienceMismatch
 			| Self::PeerSlateConflict
 			| Self::PeerCapExceeded
 			| Self::StalePeerAd
@@ -342,6 +349,7 @@ impl ClusterError {
 			Self::ServletNotOwned => "servlet-not-owned",
 			Self::ServletNotFound => "servlet-not-found",
 			Self::SignerMismatch => "signer-mismatch",
+			Self::AudienceMismatch => "audience-mismatch",
 			Self::PeerSlateConflict => "peer-slate-conflict",
 			Self::PeerCapExceeded => "peer-cap-exceeded",
 			Self::StalePeerAd => "stale-peer-ad",
@@ -386,6 +394,7 @@ mod tests {
 		cases {
 			a_poisoned_lock_is_unavailable => (ClusterError::LockPoisoned, TransitStatus::Unavailable),
 			a_signer_mismatch_is_denied => (ClusterError::SignerMismatch, TransitStatus::PermissionDenied),
+			an_audience_mismatch_is_denied => (ClusterError::AudienceMismatch, TransitStatus::PermissionDenied),
 			an_unowned_servlet_is_denied => (ClusterError::ServletNotOwned, TransitStatus::PermissionDenied),
 			a_stale_hive_frame_is_aborted => (ClusterError::StaleHiveControl, TransitStatus::Aborted),
 		}

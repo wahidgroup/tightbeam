@@ -48,15 +48,14 @@ pub enum ClusterRequest {
 	/// [context 3].
 	#[asn1(context_specific = "3", constructed = "true")]
 	AdvertisePeer(PeerAdvertisement),
-	/// A relayed, origin-signed rumor frame from a peer gateway [context 4].
-	///
-	/// Boxed, because a nested [`Frame`] is far larger than the other
-	/// variants. The box leaves the DER encoding as it is.
+	/// A peer gateway's relay of an origin-signed rumor frame to one member
+	/// of its flood [context 4].
 	#[asn1(context_specific = "4", constructed = "true")]
-	Gossip(Box<Frame>),
-	/// An origin gossip rumor from a local publisher [context 5].
+	Gossip(GossipRelay),
+	/// A local publisher's request that the gateway it names flood one rumor
+	/// [context 5].
 	#[asn1(context_specific = "5", constructed = "true")]
-	PublishGossip(GossipRumor),
+	PublishGossip(GossipPublish),
 	/// An anti-entropy digest summary from a peer gateway [context 6].
 	#[asn1(context_specific = "6", constructed = "true")]
 	ReconcileGossip(GossipReconciliation),
@@ -65,7 +64,8 @@ pub enum ClusterRequest {
 /// The request that registers a hive with a cluster.
 ///
 /// A hive sends it to a cluster controller to announce its availability and
-/// its servlets, with the address of each one.
+/// its servlets, with the address of each one. It names the gateway it goes
+/// to, so one signed registration applies at that gateway alone.
 #[derive(Debug, Beamable, Clone, PartialEq)]
 pub struct RegisterHiveRequest {
 	/// The address that the cluster reaches this hive on for heartbeats.
@@ -74,9 +74,17 @@ pub struct RegisterHiveRequest {
 	pub servlet_addresses: Vec<ServletInfo>,
 	/// Opaque metadata about the hive, when the hive sends any.
 	pub metadata: Option<Vec<u8>>,
+	/// The `SignerIdentifier` of the certificate that the gateway presented on
+	/// the dial. A gateway refuses a request that names another gateway.
+	pub gateway: SignerIdentifier,
 }
 
-wire_sequence!(RegisterHiveRequest { hive_addr: octets, servlet_addresses: plain, metadata: octets_opt });
+wire_sequence!(RegisterHiveRequest {
+	hive_addr: octets,
+	servlet_addresses: plain,
+	metadata: octets_opt,
+	gateway: plain,
+});
 
 /// The response to a hive registration.
 #[derive(Debug, Beamable, Sequence, Clone, PartialEq)]
@@ -104,7 +112,8 @@ impl RegisterHiveResponse {
 /// A hive's notice to the cluster that its servlet addresses changed.
 ///
 /// A hive sends it when auto-scaling spawns or stops a servlet instance, so
-/// the cluster registry updates by push.
+/// the cluster registry updates by push. It names the gateway it goes to, as
+/// a [`RegisterHiveRequest`] does.
 #[derive(Debug, Beamable, Sequence, Clone, PartialEq)]
 pub struct ServletAddressUpdate {
 	/// The hive identity URN, which matches the one assigned at registration.
@@ -114,6 +123,9 @@ pub struct ServletAddressUpdate {
 	/// The instance URNs of the removed servlets. An update names instances
 	/// in both directions, as `added` does.
 	pub removed: Vec<Urn<'static>>,
+	/// The `SignerIdentifier` of the certificate that the gateway presented on
+	/// the dial. A gateway refuses an update that names another gateway.
+	pub gateway: SignerIdentifier,
 }
 
 /// One servlet instance that enters or leaves a hive's slate.
@@ -129,11 +141,18 @@ pub(crate) enum ServletChange {
 }
 
 impl ServletChange {
-	/// The address update that announces this change on behalf of `hive_id`.
-	pub(crate) fn into_update(self, hive_id: Urn<'static>) -> ServletAddressUpdate {
+	/// The address update that announces this change on behalf of `hive_id`
+	/// to `gateway`.
+	pub(crate) fn update(&self, hive_id: Urn<'static>, gateway: SignerIdentifier) -> ServletAddressUpdate {
 		match self {
-			Self::Added(servlet) => ServletAddressUpdate { hive_id, added: vec![servlet], removed: vec![] },
-			Self::Removed(servlet_id) => ServletAddressUpdate { hive_id, added: vec![], removed: vec![servlet_id] },
+			Self::Added(servlet) => {
+				let added = vec![servlet.clone()];
+				ServletAddressUpdate { hive_id, added, removed: vec![], gateway }
+			}
+			Self::Removed(servlet_id) => {
+				let removed = vec![servlet_id.clone()];
+				ServletAddressUpdate { hive_id, added: vec![], removed, gateway }
+			}
 		}
 	}
 }
@@ -187,7 +206,7 @@ pub enum GossipRumorKind {
 ///
 /// # Roles
 ///
-/// - A publisher sends it as [`ClusterRequest::PublishGossip`] to ask for a flood.
+/// - A publisher sends it in a [`GossipPublish`] to ask a gateway for a flood.
 /// - The origin gateway embeds the same DER as the `message` of a rumor
 ///   [`Frame`] it signs with its cluster key. That signature covers the
 ///   version, the metadata, and the message, so it binds the payload at every
@@ -239,6 +258,37 @@ impl GossipRumor {
 	pub fn peer_advertisement(ad_frame: impl Into<Vec<u8>>) -> Self {
 		Self { payload: ad_frame.into(), kind: GossipRumorKind::PeerAdvertisement }
 	}
+}
+
+/// A publisher's request that one gateway flood one rumor.
+///
+/// The gateway signs the rumor as its origin, so a publish that applied at a
+/// second gateway would flood the payload again under a second origin. It
+/// names the gateway it goes to, as a [`RegisterHiveRequest`] does.
+#[derive(Debug, Sequence, Clone, PartialEq)]
+pub struct GossipPublish {
+	/// The rumor that the gateway signs and floods.
+	pub rumor: GossipRumor,
+	/// The `SignerIdentifier` of the certificate that the gateway presented on
+	/// the dial. A gateway refuses a publish that names another gateway.
+	pub gateway: SignerIdentifier,
+}
+
+/// The relay of one origin-signed rumor to one member of a flood.
+///
+/// The relay frame that carries it is a control frame of the relaying
+/// gateway: it states an issue order, and the replay guard of the member
+/// admits it once. It names the member it goes to, so no member can replay it
+/// to another member (CWE-294).
+#[derive(Debug, Sequence, Clone, PartialEq)]
+pub struct GossipRelay {
+	/// The rumor frame, under the signature of its origin. It is boxed,
+	/// because a nested [`Frame`] would make this the largest variant of
+	/// [`ClusterRequest`] by far. The box leaves the DER encoding as it is.
+	pub rumor: Box<Frame>,
+	/// The `SignerIdentifier` of the certificate that the member presented on
+	/// the dial. A member refuses a relay that names another member.
+	pub member: SignerIdentifier,
 }
 
 /// The response to a gossip rumor.
@@ -1247,19 +1297,27 @@ mod tests {
 				hive_addr: b"127.0.0.1:9000".to_vec(),
 				servlet_addresses: vec![ServletInfo::fixture("127.0.0.1:9001")],
 				metadata: None,
+				gateway: ServletInfo::fixture_signer(),
 			}),
 			servlet_address_update => ClusterRequest::ServletAddressUpdate(ServletAddressUpdate {
 				hive_id: ColonyNamespace::hive_fixture("127.0.0.1:9000"),
 				added: vec![],
 				removed: vec![ColonyNamespace::instance_fixture("ping", "127.0.0.1:9100")],
+				gateway: ServletInfo::fixture_signer(),
 			}),
 			work => ClusterRequest::Work(work_request()),
 			advertise_peer => ClusterRequest::AdvertisePeer(PeerAdvertisement {
 				gateway_addr: b"127.0.0.1:9000".to_vec(),
 				advertised_types: vec![ColonyNamespace::servlet_fixture("ping")],
 			}),
-			gossip => ClusterRequest::Gossip(Box::new(gossip_frame())),
-			publish_gossip => ClusterRequest::PublishGossip(GossipRumor::application(vec![0x02, 0x01, 0x2A])),
+			gossip => ClusterRequest::Gossip(GossipRelay {
+				rumor: Box::new(gossip_frame()),
+				member: ServletInfo::fixture_signer(),
+			}),
+			publish_gossip => ClusterRequest::PublishGossip(GossipPublish {
+				rumor: GossipRumor::application(vec![0x02, 0x01, 0x2A]),
+				gateway: ServletInfo::fixture_signer(),
+			}),
 			reconcile_gossip => ClusterRequest::ReconcileGossip(GossipReconciliation {
 				held: vec![vec![0xAAu8; 32], vec![0xBBu8; 32]],
 			}),
