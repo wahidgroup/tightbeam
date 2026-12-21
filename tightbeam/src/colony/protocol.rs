@@ -7,7 +7,7 @@
 //!   cluster to a hive, and [`ClusterCommandResponse`] answers it.
 //! - [`ReplyShape`] decides the alternative and the priority of a command's reply.
 
-use core::fmt;
+use core::{fmt, slice};
 use std::sync::Arc;
 
 #[cfg(not(all(test, tightbeam_loom)))]
@@ -19,13 +19,15 @@ use loom::sync::atomic::{AtomicU64, Ordering};
 use super::work::ClusterWorkRequest;
 use crate::asn1::Frame;
 use crate::basis_points::BasisPoints;
-use crate::builder::TypeBuilder;
+use crate::builder::{LentMessage, TypeBuilder};
 use crate::clock::{Clock, UnixMillis};
 use crate::cms::signed_data::SignerIdentifier;
-use crate::der::{Choice, Enumerated, Sequence};
+use crate::crypto::x509::utils::SignerIdentifierRef;
+use crate::der::asn1::OctetStringRef;
+use crate::der::{Choice, Encode, EncodeValue, Enumerated, FixedTag, Length, Sequence, Tag, TagNumber, Tagged, Writer};
 use crate::policy::TransitStatus;
 use crate::urn::Urn;
-use crate::wire::wire_sequence;
+use crate::wire::{octets_ref, wire_sequence, SequenceOfRef};
 use crate::{Beamable, Message, MessagePriority, TightBeamError, Version};
 
 /// The inbound message envelope for the cluster gateway, an ASN.1 CHOICE.
@@ -142,19 +144,139 @@ pub(crate) enum ServletChange {
 
 impl ServletChange {
 	/// The address update that announces this change on behalf of `hive_id`
-	/// to `gateway`.
-	pub(crate) fn update(&self, hive_id: Urn<'static>, gateway: SignerIdentifier) -> ServletAddressUpdate {
+	/// to `gateway`. The update borrows the change, `hive_id`, and `gateway`.
+	pub(crate) fn update<'a>(
+		&'a self,
+		hive_id: &'a Urn<'static>,
+		gateway: SignerIdentifierRef<'a>,
+	) -> LentAddressUpdate<'a> {
+		let (added, removed): (&[ServletInfo], &[Urn<'static>]) = match self {
+			Self::Added(servlet) => (slice::from_ref(servlet), &[]),
+			Self::Removed(servlet_id) => (&[], slice::from_ref(servlet_id)),
+		};
+
+		LentAddressUpdate { hive_id, added, removed, gateway }
+	}
+}
+
+/// A [`ClusterRequest`] whose alternative borrows its parts.
+///
+/// Each alternative encodes the alternative of the owned request that holds
+/// the same parts, under the same context tag.
+/// `a_lent_registration_encodes_the_owned_request` and
+/// `a_lent_update_encodes_the_owned_request` pin the two encodings.
+pub(crate) enum LentRequest<'a> {
+	/// A lent [`RegisterHiveRequest`] [context 0].
+	RegisterHive(LentRegistration<'a>),
+	/// A lent [`ServletAddressUpdate`] [context 1].
+	ServletAddressUpdate(LentAddressUpdate<'a>),
+}
+
+impl LentMessage<ClusterRequest> for LentRequest<'_> {}
+
+/// The tag of an alternative is `EXPLICIT`, so its content is the whole
+/// encoding of the alternative (X.690 § 8.14).
+impl EncodeValue for LentRequest<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
 		match self {
-			Self::Added(servlet) => {
-				let added = vec![servlet.clone()];
-				ServletAddressUpdate { hive_id, added, removed: vec![], gateway }
-			}
-			Self::Removed(servlet_id) => {
-				let removed = vec![servlet_id.clone()];
-				ServletAddressUpdate { hive_id, added: vec![], removed, gateway }
-			}
+			Self::RegisterHive(registration) => registration.encoded_len(),
+			Self::ServletAddressUpdate(update) => update.encoded_len(),
 		}
 	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		match self {
+			Self::RegisterHive(registration) => registration.encode(writer),
+			Self::ServletAddressUpdate(update) => update.encode(writer),
+		}
+	}
+}
+
+impl Tagged for LentRequest<'_> {
+	fn tag(&self) -> Tag {
+		let number = match self {
+			Self::RegisterHive(_) => TagNumber::N0,
+			Self::ServletAddressUpdate(_) => TagNumber::N1,
+		};
+
+		Tag::ContextSpecific { constructed: true, number }
+	}
+}
+
+/// A [`RegisterHiveRequest`] that borrows its parts.
+///
+/// It encodes the layout that `wire_sequence!` gives the owned request.
+pub(crate) struct LentRegistration<'a> {
+	/// The address that the cluster reaches the hive on for heartbeats.
+	pub(crate) hive_addr: &'a [u8],
+	/// The servlet instances of the hive and their addresses.
+	pub(crate) servlet_addresses: &'a [ServletInfo],
+	/// Opaque metadata about the hive, when the hive sends any.
+	pub(crate) metadata: Option<&'a [u8]>,
+	/// The `SignerIdentifier` of the certificate that the gateway presented on
+	/// the dial, read in place.
+	pub(crate) gateway: SignerIdentifierRef<'a>,
+}
+
+impl EncodeValue for LentRegistration<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		let hive_addr = octets_ref(self.hive_addr)?;
+		let servlet_addresses = SequenceOfRef(self.servlet_addresses);
+		let metadata = self.metadata.map(OctetStringRef::new).transpose()?;
+		hive_addr.encoded_len()?
+			+ servlet_addresses.encoded_len()?
+			+ metadata.encoded_len()?
+			+ self.gateway.encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		let hive_addr = octets_ref(self.hive_addr)?;
+		let servlet_addresses = SequenceOfRef(self.servlet_addresses);
+		let metadata = self.metadata.map(OctetStringRef::new).transpose()?;
+
+		hive_addr.encode(writer)?;
+		servlet_addresses.encode(writer)?;
+		metadata.encode(writer)?;
+
+		self.gateway.encode(writer)
+	}
+}
+
+impl FixedTag for LentRegistration<'_> {
+	const TAG: Tag = Tag::Sequence;
+}
+
+/// A [`ServletAddressUpdate`] that borrows its parts, which
+/// [`ServletChange::update`] lends.
+///
+/// It encodes the layout that the `Sequence` derive gives the owned update.
+pub(crate) struct LentAddressUpdate<'a> {
+	hive_id: &'a Urn<'static>,
+	added: &'a [ServletInfo],
+	removed: &'a [Urn<'static>],
+	gateway: SignerIdentifierRef<'a>,
+}
+
+impl EncodeValue for LentAddressUpdate<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		let (added, removed) = (SequenceOfRef(self.added), SequenceOfRef(self.removed));
+		self.hive_id.encoded_len()? + added.encoded_len()? + removed.encoded_len()? + self.gateway.encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		let (added, removed) = (SequenceOfRef(self.added), SequenceOfRef(self.removed));
+
+		self.hive_id.encode(writer)?;
+
+		added.encode(writer)?;
+		removed.encode(writer)?;
+
+		self.gateway.encode(writer)
+	}
+}
+
+impl FixedTag for LentAddressUpdate<'_> {
+	const TAG: Tag = Tag::Sequence;
 }
 
 /// The response to a servlet address update.
@@ -1162,9 +1284,11 @@ mod tests {
 	use crate::clock::ManualClock;
 	use crate::colony::urn::ColonyNamespace;
 	use crate::crypto::hash::Sha3_256;
+	use crate::crypto::x509::Certificate;
 	use crate::der::{DecodeOwned, Encode, ErrorKind, Tag, TagNumber};
 	use crate::tb_cases;
 	use crate::testing::fixtures::{der_round_trip, TestClock};
+	use crate::testing::{TestCertificate, TestResult};
 	use crate::utils::{decode, encode};
 
 	/// An issue clock over a manual clock, beside that clock.
@@ -1323,6 +1447,95 @@ mod tests {
 			}),
 			reconcile_gossip_empty => ClusterRequest::ReconcileGossip(GossipReconciliation { held: vec![] }),
 		}
+	}
+
+	/// A registration of the hive `127.0.0.1:9000` to the fixture gateway.
+	fn registration(servlet_addresses: Vec<ServletInfo>, metadata: Option<&[u8]>) -> RegisterHiveRequest {
+		let hive_addr = b"127.0.0.1:9000".to_vec();
+		let metadata = metadata.map(<[u8]>::to_vec);
+		RegisterHiveRequest { hive_addr, servlet_addresses, metadata, gateway: ServletInfo::fixture_signer() }
+	}
+
+	/// The lent form of `owned`, which borrows each of its parts, and reads
+	/// its gateway in place from `gateway`, the certificate that the owned
+	/// request names.
+	///
+	/// The pattern names each field, so a field that the owned request gains
+	/// fails the build of this test until the lent form carries it.
+	fn lent_registration<'a>(owned: &'a RegisterHiveRequest, gateway: &'a Certificate) -> LentRequest<'a> {
+		let RegisterHiveRequest { hive_addr, servlet_addresses, metadata, gateway: _ } = owned;
+		let gateway = SignerIdentifierRef::try_from(gateway).expect("the fixture certificate names its key");
+		let metadata = metadata.as_deref();
+		LentRequest::RegisterHive(LentRegistration { hive_addr, servlet_addresses, metadata, gateway })
+	}
+
+	/// An address update of the hive `127.0.0.1:9000` to the fixture gateway.
+	fn address_update(added: Vec<ServletInfo>, removed: Vec<Urn<'static>>) -> ServletAddressUpdate {
+		let hive_id = ColonyNamespace::hive_fixture("127.0.0.1:9000");
+		ServletAddressUpdate { hive_id, added, removed, gateway: ServletInfo::fixture_signer() }
+	}
+
+	// A lent registration encodes the request that owns its parts, with or
+	// without servlets and metadata.
+	tb_cases! {
+		fn a_lent_registration_encodes_the_owned_request(owned: RegisterHiveRequest) -> TestResult {
+			let gateway = TestCertificate::insecure_fixed();
+			let lent = encode(&lent_registration(&owned, &gateway))?;
+			assert_eq!(lent, encode(&ClusterRequest::RegisterHive(owned))?);
+			Ok(())
+		}
+		cases {
+			of_two_servlets_and_metadata => registration(
+				vec![ServletInfo::fixture("127.0.0.1:9001"), ServletInfo::fixture("127.0.0.1:9002")],
+				Some(b"hive"),
+			),
+			of_an_empty_slate => registration(vec![], None),
+		}
+	}
+
+	// A lent update encodes the update that owns its parts, and the servlet of
+	// the change takes the side of its direction. The pattern names each
+	// field, so a field that the owned update gains fails the build of this
+	// test until the lent form carries it.
+	tb_cases! {
+		fn a_lent_update_encodes_the_owned_request((change, owned): (ServletChange, ServletAddressUpdate)) -> TestResult {
+			let ServletAddressUpdate { hive_id, added: _, removed: _, gateway: _ } = &owned;
+			let gateway = TestCertificate::insecure_fixed();
+
+			let lent = change.update(hive_id, SignerIdentifierRef::try_from(&gateway)?);
+			let lent = encode(&LentRequest::ServletAddressUpdate(lent))?;
+			assert_eq!(lent, encode(&ClusterRequest::ServletAddressUpdate(owned))?);
+			Ok(())
+		}
+		cases {
+			added => (
+				ServletChange::Added(ServletInfo::fixture("127.0.0.1:9001")),
+				address_update(vec![ServletInfo::fixture("127.0.0.1:9001")], vec![]),
+			),
+			removed => (
+				ServletChange::Removed(ColonyNamespace::instance_fixture("ping", "127.0.0.1:9001")),
+				address_update(vec![], vec![ColonyNamespace::instance_fixture("ping", "127.0.0.1:9001")]),
+			),
+		}
+	}
+
+	/// A frame composed from a lent request is the frame that the owned
+	/// request composes.
+	#[test]
+	fn a_lent_request_builds_the_frame_of_the_owned_request() -> TestResult {
+		let owned = registration(vec![ServletInfo::fixture("127.0.0.1:9001")], Some(b"hive"));
+		let gateway = TestCertificate::insecure_fixed();
+		let composed = || {
+			Version::V1
+				.compose::<ClusterRequest>()
+				.with_id(b"hive-registration")
+				.with_order(1)
+		};
+
+		let lent = composed().with_lent_message(&lent_registration(&owned, &gateway)).build()?;
+		let typed = composed().with_message(ClusterRequest::RegisterHive(owned)).build()?;
+		assert_eq!(lent, typed);
+		Ok(())
 	}
 
 	/// A rumor that states the application kind, its DER default, is refused

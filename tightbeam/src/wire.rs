@@ -42,6 +42,8 @@ use crate::der::{Decode, ErrorKind, FixedTag, Reader, Result, Tag, TagNumber};
 	all(feature = "x509", feature = "std")
 ))]
 use crate::der::DecodeValue;
+#[cfg(feature = "colony")]
+use crate::der::{Encode, EncodeValue, Length, Writer};
 
 /// Decode one field through its own [`Decode`] impl, so a macro expansion
 /// compiles whatever traits its call site imports.
@@ -195,6 +197,32 @@ pub(crate) fn octets_opt_ref(bytes: &Option<Vec<u8>>) -> Result<Option<OctetStri
 pub(crate) fn octets_seq_refs(list: &(impl AsRef<[Vec<u8>]> + ?Sized)) -> Result<Vec<OctetStringRef<'_>>> {
 	let list = list.as_ref();
 	list.iter().map(|bytes| OctetStringRef::new(bytes)).collect()
+}
+
+/// A borrowed slice as an encodable `SEQUENCE OF`, which encodes each element
+/// in place, as `der` encodes a `Vec` of them.
+///
+/// It sits behind the `colony` gate of its only consumers, the lent colony
+/// messages, so a minimal build omits it.
+#[cfg(feature = "colony")]
+pub(crate) struct SequenceOfRef<'a, T>(pub(crate) &'a [T]);
+
+#[cfg(feature = "colony")]
+impl<T: Encode> EncodeValue for SequenceOfRef<'_, T> {
+	fn value_len(&self) -> Result<Length> {
+		self.0
+			.iter()
+			.try_fold(Length::ZERO, |length, element| length + element.encoded_len()?)
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> Result<()> {
+		self.0.iter().try_for_each(|element| element.encode(writer))
+	}
+}
+
+#[cfg(feature = "colony")]
+impl<T> FixedTag for SequenceOfRef<'_, T> {
+	const TAG: Tag = Tag::Sequence;
 }
 
 /// Implements [`der::Sequence`] with `OCTET STRING` wire encoding for byte

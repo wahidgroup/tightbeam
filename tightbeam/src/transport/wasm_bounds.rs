@@ -20,7 +20,7 @@ use crate::transport::{
 };
 
 /// A JavaScript handle, which the raw pointer makes `!Send`, as `JsValue` is.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Handle(PhantomData<*const ()>);
 
 impl Handle {

@@ -18,7 +18,10 @@ use crate::transport::{CheckedLimits, EndpointConfig, TransportEncryptionConfig,
 use crate::transport::framing::{FrameAssembler, Step};
 
 /// Marker trait for a protocol address, in any form the application picks.
-pub trait TightBeamAddress: Into<Vec<u8>> + Clone + MaybeSend {}
+///
+/// Equal addresses name one peer, so a hive holds one row for each gateway
+/// that accepted it.
+pub trait TightBeamAddress: Into<Vec<u8>> + Clone + PartialEq + MaybeSend {}
 
 /// Blocking byte stream that a protocol reads from and writes to.
 pub trait ProtocolStream: Send {

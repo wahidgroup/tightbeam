@@ -11,6 +11,8 @@ pub use frame::CheckAeadOid;
 pub use frame::CheckDigestOid;
 #[cfg(feature = "signature")]
 pub use frame::CheckSignatureOid;
+#[cfg(feature = "colony")]
+pub(crate) use frame::LentMessage;
 
 /// A trait for building types with a builder pattern.
 pub trait TypeBuilder<T> {
