@@ -60,6 +60,7 @@ Beside its tests, the crate checks its own code three ways. [docs/testing.md](do
 - The header of `prove.sh` lists its commands. The header of each protocol model, and the module doc of each state model, names its claims and what it leaves out.
 - A change to the handshake updates the header of each protocol model that maps its labels or message fields, or the `tamarin` suite fails. A reviewer compares the rules of the model with the code.
 - A decider that builds the crate error is too large for Kani, so a proved decider returns a refusal type of its own.
+- A proved decider that reads a certificate or a name reads it through a private trait, which the proof implements with small drawn values.
 - `make setup` installs the pinned `kani-verifier`, whose first run downloads its toolchain from GitHub with no checksum that this repository holds.
 
 ## Pull Requests

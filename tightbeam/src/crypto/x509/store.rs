@@ -594,36 +594,19 @@ pub trait TrustBuilder: Sized {
 	///
 	/// # Errors
 	///
-	/// - The errors of the expiry check, as
-	///   [`validate_expiry_at`](crate::crypto::x509::utils::CertificateExt::validate_expiry_at)
-	///   names them.
+	/// - The errors of the expiry check, as [`validate_expiry_at`] names them.
 	/// - [`CertificateValidationError::EncodingError`] -- `cert` fails to
 	///   DER-encode, or a key identifier extension fails to decode.
 	/// - [`CertificateValidationError::DuplicateExtension`] -- a key identifier extension repeats.
 	/// - [`CertificateValidationError::SkidCollision`] -- another certificate
 	///   holds the same `subjectKeyIdentifier`.
 	/// - [`CertificateValidationError::PublicKeyCollision`] -- another certificate holds the same key.
+	///
+	/// [`validate_expiry_at`]: crate::crypto::x509::utils::CertificateExt::validate_expiry_at
 	fn with_certificate(self, cert: Certificate) -> Result<Self, CertificateValidationError>;
 
 	/// Build the sealed trust store.
 	fn build(self) -> Self::Store;
-}
-
-/// Reject a presented identity certificate that asserts the CA bit.
-///
-/// This check goes beyond RFC 5280. The terminal certificate of a
-/// multi-certificate path is the identity it authenticates, and an identity
-/// with `basicConstraints.cA` (§4.2.1.9) is misissued for that role.
-#[cfg(feature = "std")]
-fn ensure_terminal_is_end_entity(path: &[&Certificate]) -> Result<(), CertificateValidationError> {
-	let [_, .., terminal] = path else {
-		return Ok(());
-	};
-
-	match terminal.extension::<BasicConstraints>()? {
-		Some(basic_constraints) if basic_constraints.ca => Err(CertificateValidationError::EndEntityIsCa),
-		_ => Ok(()),
-	}
 }
 
 /// Enforce that an issuer certificate is permitted to sign certificates.
@@ -637,7 +620,7 @@ fn ensure_terminal_is_end_entity(path: &[&Certificate]) -> Result<(), Certificat
 ///
 /// The RFC makes (k) version-conditional, so v1/v2 CAs may be verified out
 /// of band. This check enforces (k) unconditionally, so it rejects v1/v2 CA
-/// certificates (see [`CertificateTrustStore::validate_path`]).
+/// certificates (see [`PathValidation::validate_path`]).
 #[cfg(feature = "std")]
 fn ensure_issuer_is_ca(issuer: &Certificate) -> Result<(), CertificateValidationError> {
 	match issuer.extension::<BasicConstraints>()? {
@@ -648,36 +631,6 @@ fn ensure_issuer_is_ca(issuer: &Certificate) -> Result<(), CertificateValidation
 	if let Some(key_usage) = issuer.extension::<KeyUsage>()? {
 		if !key_usage.0.contains(KeyUsages::KeyCertSign) {
 			return Err(CertificateValidationError::MissingKeyCertSign);
-		}
-	}
-
-	Ok(())
-}
-
-/// Enforce `pathLenConstraint` over a chain ordered from root to leaf.
-///
-/// RFC 5280 §6.1.4(l),(m): a CA certificate's `pathLenConstraint` bounds the
-/// number of intermediate certificates that may follow it in the path before
-/// the end-entity. `None` imposes no limit. See
-/// <https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.4>.
-///
-/// # Stricter than RFC 5280
-///
-/// Self-issued intermediates count toward the bound, although clause (l)
-/// exempts them (see [`CertificateTrustStore::validate_path`]).
-#[cfg(feature = "std")]
-fn ensure_path_len(chain: &[&Certificate]) -> Result<(), CertificateValidationError> {
-	for (index, cert) in chain.iter().enumerate() {
-		let Some(basic_constraints) = cert.extension::<BasicConstraints>()? else {
-			continue;
-		};
-		let Some(max_intermediates) = basic_constraints.path_len_constraint else {
-			continue;
-		};
-
-		let position = ChainPosition { index, length: chain.len() };
-		if !position.admits(max_intermediates) {
-			return Err(CertificateValidationError::PathLenExceeded);
 		}
 	}
 
@@ -703,6 +656,263 @@ impl ChainPosition {
 		intermediates_below as u64 <= u64::from(max_intermediates)
 	}
 }
+
+/// A check of path validation that runs on each certificate of a path alone.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AloneCheck {
+	/// The certificate is within its validity period (RFC 5280 §6.1.3(a)(2)).
+	Validity,
+	/// The certificate states no `nameConstraints` extension
+	/// (RFC 5280 §6.1.4(g)).
+	NoNameConstraints,
+	/// Path validation processes each critical extension of the certificate
+	/// (RFC 5280 §4.2, §6.1.3(f)).
+	CriticalExtensionsProcessed,
+	/// No extension of the certificate repeats (RFC 5280 §4.2).
+	UniqueExtensions,
+	/// The `signatureAlgorithm` of the certificate is its
+	/// `tbsCertificate.signature` (RFC 5280 §4.1.1.2).
+	SignatureAlgorithmConsistency,
+}
+
+/// A check of path validation that runs on each certificate after the anchor,
+/// with the certificate before it as its issuer.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IssuedCheck {
+	/// The issuer name of the certificate is the subject name of its issuer
+	/// (RFC 5280 §6.1.3(a)(4)).
+	NameChain,
+	/// The issuer is a CA that may sign certificates (RFC 5280 §6.1.4(k),(n)).
+	IssuerIsCa,
+	/// The key of the issuer verifies the signature of the certificate
+	/// (RFC 5280 §6.1.3(a)(1)).
+	Signature,
+}
+
+/// A refusal that path validation decides from the place of a certificate in
+/// its path.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaceRefusal {
+	/// The terminal certificate of a path of two or more certificates asserts
+	/// `cA`.
+	EndEntityIsCa,
+	/// A `pathLenConstraint` admits fewer certificates between its CA and the
+	/// leaf than the path holds.
+	PathLenExceeded,
+}
+
+#[cfg(feature = "std")]
+impl From<PlaceRefusal> for CertificateValidationError {
+	fn from(refusal: PlaceRefusal) -> Self {
+		match refusal {
+			PlaceRefusal::EndEntityIsCa => Self::EndEntityIsCa,
+			PlaceRefusal::PathLenExceeded => Self::PathLenExceeded,
+		}
+	}
+}
+
+/// The checks of path validation (RFC 5280 §6.1), each on one certificate or
+/// on one certificate and its issuer.
+///
+/// [`CertificateTrustStore`] answers each check under its clock, its
+/// verification policy, and its revocation checker. A code proof answers each
+/// check with a value it draws. [`PathValidation`] runs the checks over a path
+/// for both, so the rule that the proof proves is the one that the store runs.
+#[cfg(feature = "std")]
+trait PathChecks {
+	/// A certificate of a path.
+	type Certificate;
+	/// The refusal of a check.
+	type Refusal: From<PlaceRefusal>;
+
+	/// Run `check` on `cert`.
+	fn alone(&self, check: AloneCheck, cert: &Self::Certificate) -> Result<(), Self::Refusal>;
+
+	/// Whether `cert` asserts `basicConstraints.cA` (RFC 5280 §4.2.1.9).
+	fn asserts_ca(&self, cert: &Self::Certificate) -> Result<bool, Self::Refusal>;
+
+	/// Run `check` on `cert`, with `issuer` as its issuer.
+	fn issued(
+		&self,
+		check: IssuedCheck,
+		issuer: &Self::Certificate,
+		cert: &Self::Certificate,
+	) -> Result<(), Self::Refusal>;
+
+	/// Run the revocation checker on `cert`, with `issuer` as its issuer
+	/// (RFC 5280 §6.1.3(a)(3)).
+	fn revocation(&self, issuer: &Self::Certificate, cert: &Self::Certificate) -> Result<(), Self::Refusal>;
+
+	/// The `pathLenConstraint` of `cert`, or `None` when it states none
+	/// (RFC 5280 §4.2.1.9).
+	fn path_len_constraint(&self, cert: &Self::Certificate) -> Result<Option<u8>, Self::Refusal>;
+}
+
+/// The rule that runs the checks of [`PathChecks`] over a path.
+///
+/// Every implementation of [`PathChecks`] takes the rule whole from one blanket
+/// implementation, so it supplies only the answers of the checks.
+#[cfg(feature = "std")]
+trait PathValidation: PathChecks {
+	/// Validates an ordered certification path, issuer first, from anchor to
+	/// leaf.
+	///
+	/// Every public entry point that validates a path reaches these
+	/// [RFC 5280 §6.1][rfc5280-6.1] checks through
+	/// [`CertificateTrustStore::validate_to_anchor`], so all of them apply one
+	/// strength, `pathLenConstraint` included.
+	///
+	/// # Checks
+	///
+	/// Each check covers the whole path:
+	///
+	/// 1. Validity period ([RFC 5280 §6.1.3(a)(2)][rfc5280-6.1.3]).
+	/// 2. Rejection of a `nameConstraints` extension of either criticality
+	///    ([RFC 5280 §6.1.4(g)][rfc5280-6.1.4]).
+	/// 3. Rejection of unprocessed critical extensions and of a repeated
+	///    extension ([RFC 5280 §4.2, §6.1.3(f)][rfc5280-4.2]).
+	/// 4. Algorithm-identifier consistency ([RFC 5280 §4.1.1.2][rfc5280-4.1.1.2]).
+	/// 5. Issuer and subject name chaining ([RFC 5280 §6.1.3(a)(4)][rfc5280-6.1.3]).
+	/// 6. Issuer `basicConstraints.cA` and `keyUsage.keyCertSign` ([RFC 5280 §6.1.4(k),(n)][rfc5280-6.1.4]).
+	/// 7. Cryptographic signature verification ([RFC 5280 §6.1.3(a)(1)][rfc5280-6.1.3]).
+	/// 8. Revocation through the configured [`RevocationChecker`] ([RFC 5280 §6.1.3(a)(3)][rfc5280-6.1.3]).
+	/// 9. `pathLenConstraint` ([RFC 5280 §6.1.4(l),(m)][rfc5280-6.1.4]).
+	///
+	/// The caller checks the trust anchor, and this routine checks only path
+	/// structure and cryptography.
+	///
+	/// # Stricter than RFC 5280
+	///
+	/// TightBeam runs a closed, self-managed PKI, so the interop these RFC
+	/// rules serve (legacy web roots, cross-signing, cross-vendor DN encodings)
+	/// never applies. The routine refuses closed in six more ways, and each
+	/// removes attack surface:
+	///
+	/// - §6.1.4(k) applies to v1 and v2 issuers too, so their CA certificates fail, as the RFC permits.
+	/// - Self-issued intermediates count against `pathLenConstraint`, which
+	///   §6.1.4(l) exempts, because key rollover here re-issues the trust store
+	///   instead of cross-signing.
+	/// - Checks 1 to 4, 8, and 9 apply to the trust anchor, and check 6 when it
+	///   issues the next certificate, where §6.1.1(d) exempts it. An expired,
+	///   revoked, or non-CA issuing root fails.
+	/// - Name chaining is DER byte equality, not the case-insensitive match of
+	///   §7.1. Both encoders are in-house, so a binary comparison leaves no
+	///   canonicalization ambiguity.
+	/// - The terminal certificate of a multi-certificate path must not assert
+	///   `basicConstraints.cA`, so an identity misissued with CA power fails
+	///   ([`Self::ensure_terminal_is_end_entity`]).
+	/// - A certificate with name constraints fails, where §6.1.4(g) would apply them to the names below it.
+	///
+	/// [rfc5280-6.1]: https://datatracker.ietf.org/doc/html/rfc5280#section-6.1
+	/// [rfc5280-6.1.3]: https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.3
+	/// [rfc5280-6.1.4]: https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.4
+	/// [rfc5280-4.2]: https://datatracker.ietf.org/doc/html/rfc5280#section-4.2
+	/// [rfc5280-4.1.1.2]: https://datatracker.ietf.org/doc/html/rfc5280#section-4.1.1.2
+	fn validate_path(&self, path: &[&Self::Certificate]) -> Result<(), Self::Refusal> {
+		let each = |check: AloneCheck| path.iter().try_for_each(|cert| self.alone(check, cert));
+
+		// RFC 5280 §6.1.3(a)(2): each certificate is within its validity
+		// period.
+		each(AloneCheck::Validity)?;
+
+		// RFC 5280 §6.1.4(g): name constraints stay out of scope, so a
+		// certificate that states one fails closed, whatever its criticality.
+		each(AloneCheck::NoNameConstraints)?;
+
+		// RFC 5280 §4.2, §6.1.3(f): an unprocessed critical extension, or a
+		// repeated extension, fails closed.
+		each(AloneCheck::CriticalExtensionsProcessed)?;
+		each(AloneCheck::UniqueExtensions)?;
+
+		// Defense in depth: the terminal identity must not assert the CA bit.
+		self.ensure_terminal_is_end_entity(path)?;
+
+		// RFC 5280 §4.1.1.2: `signatureAlgorithm` must match
+		// `tbsCertificate.signature`.
+		each(AloneCheck::SignatureAlgorithmConsistency)?;
+
+		// A sliding window checks each issuer and subject pair.
+		path.iter().zip(path.iter().skip(1)).try_for_each(|(issuer, cert)| {
+			self.issued(IssuedCheck::NameChain, issuer, cert)?;
+			self.issued(IssuedCheck::IssuerIsCa, issuer, cert)?;
+			self.issued(IssuedCheck::Signature, issuer, cert)
+		})?;
+
+		// RFC 5280 §6.1.3(a)(3): the configured checker runs revocation.
+		self.check_revocation(path)?;
+
+		// RFC 5280 §6.1.4(m): `pathLenConstraint` holds across the path.
+		self.ensure_path_len(path)
+	}
+
+	/// Reject a presented identity certificate that asserts the CA bit.
+	///
+	/// This check goes beyond RFC 5280. The terminal certificate of a
+	/// multi-certificate path is the identity it authenticates, and an identity
+	/// with `basicConstraints.cA` (§4.2.1.9) is misissued for that role.
+	fn ensure_terminal_is_end_entity(&self, path: &[&Self::Certificate]) -> Result<(), Self::Refusal> {
+		let [_, .., terminal] = path else {
+			return Ok(());
+		};
+
+		if self.asserts_ca(terminal)? {
+			return Err(PlaceRefusal::EndEntityIsCa.into());
+		}
+
+		Ok(())
+	}
+
+	/// Run the revocation checker over `path`, anchor first
+	/// (RFC 5280 §6.1.3(a)(3)):
+	///
+	/// - The checker reads the anchor as its own issuer, stricter than
+	///   §6.1.1(d) and like the anchor checks of path validation.
+	/// - The checker reads each certificate after the anchor with the one before it as issuer.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`PathChecks::revocation`].
+	fn check_revocation<C: Borrow<Self::Certificate>>(&self, path: &[C]) -> Result<(), Self::Refusal> {
+		if let Some(anchor) = path.first() {
+			self.revocation(anchor.borrow(), anchor.borrow())?;
+		}
+
+		let mut pairs = path.iter().zip(path.iter().skip(1));
+		pairs.try_for_each(|(issuer, cert)| self.revocation(issuer.borrow(), cert.borrow()))
+	}
+
+	/// Enforce `pathLenConstraint` over a path ordered from root to leaf.
+	///
+	/// RFC 5280 §6.1.4(l),(m): a CA certificate's `pathLenConstraint` bounds
+	/// the number of intermediate certificates that may follow it in the path
+	/// before the end-entity. `None` imposes no limit. See
+	/// <https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.4>.
+	///
+	/// # Stricter than RFC 5280
+	///
+	/// Self-issued intermediates count toward the bound, although clause (l)
+	/// exempts them (see [`Self::validate_path`]).
+	fn ensure_path_len(&self, path: &[&Self::Certificate]) -> Result<(), Self::Refusal> {
+		for (index, cert) in path.iter().enumerate() {
+			let Some(max_intermediates) = self.path_len_constraint(cert)? else {
+				continue;
+			};
+
+			let position = ChainPosition { index, length: path.len() };
+			if !position.admits(max_intermediates) {
+				return Err(PlaceRefusal::PathLenExceeded.into());
+			}
+		}
+
+		Ok(())
+	}
+}
+
+#[cfg(feature = "std")]
+impl<P: PathChecks + ?Sized> PathValidation for P {}
 
 /// A certificate the store holds, beside its key identifiers, which the
 /// builder decodes once.
@@ -1052,135 +1262,6 @@ impl CertificateTrustStore {
 		self.fingerprints.is_empty()
 	}
 
-	/// Validates an ordered certification path, issuer first, from anchor to
-	/// leaf.
-	///
-	/// Every public entry point that validates a path reaches these
-	/// [RFC 5280 §6.1][rfc5280-6.1] checks through
-	/// [`Self::validate_to_anchor`], so all of them apply one strength,
-	/// `pathLenConstraint` included.
-	///
-	/// # Checks
-	///
-	/// Each check covers the whole path:
-	///
-	/// 1. Validity period ([RFC 5280 §6.1.3(a)(2)][rfc5280-6.1.3]).
-	/// 2. Rejection of a `nameConstraints` extension of either criticality
-	///    ([RFC 5280 §6.1.4(g)][rfc5280-6.1.4]).
-	/// 3. Rejection of unprocessed critical extensions and of a repeated
-	///    extension ([RFC 5280 §4.2, §6.1.3(f)][rfc5280-4.2]).
-	/// 4. Algorithm-identifier consistency ([RFC 5280 §4.1.1.2][rfc5280-4.1.1.2]).
-	/// 5. Issuer and subject name chaining ([RFC 5280 §6.1.3(a)(4)][rfc5280-6.1.3]).
-	/// 6. Issuer `basicConstraints.cA` and `keyUsage.keyCertSign` ([RFC 5280 §6.1.4(k),(n)][rfc5280-6.1.4]).
-	/// 7. Cryptographic signature verification ([RFC 5280 §6.1.3(a)(1)][rfc5280-6.1.3]).
-	/// 8. Revocation through the configured [`RevocationChecker`] ([RFC 5280 §6.1.3(a)(3)][rfc5280-6.1.3]).
-	/// 9. `pathLenConstraint` ([RFC 5280 §6.1.4(l),(m)][rfc5280-6.1.4]).
-	///
-	/// The caller checks the trust anchor, and this routine checks only path
-	/// structure and cryptography.
-	///
-	/// # Stricter than RFC 5280
-	///
-	/// TightBeam runs a closed, self-managed PKI, so the interop these RFC
-	/// rules serve (legacy web roots, cross-signing, cross-vendor DN encodings)
-	/// never applies. The routine refuses closed in six more ways, and each
-	/// removes attack surface:
-	///
-	/// - §6.1.4(k) applies to v1 and v2 issuers too, so their CA certificates fail, as the RFC permits.
-	/// - Self-issued intermediates count against `pathLenConstraint`, which
-	///   §6.1.4(l) exempts, because key rollover here re-issues the trust store
-	///   instead of cross-signing.
-	/// - Checks 1 to 4, 8, and 9 apply to the trust anchor, and check 6 when it
-	///   issues the next certificate, where §6.1.1(d) exempts it. An expired,
-	///   revoked, or non-CA issuing root fails.
-	/// - Name chaining is DER byte equality, not the case-insensitive match of
-	///   §7.1. Both encoders are in-house, so a binary comparison leaves no
-	///   canonicalization ambiguity.
-	/// - The terminal certificate of a multi-certificate path must not assert
-	///   `basicConstraints.cA`, so an identity misissued with CA power fails
-	///   ([`ensure_terminal_is_end_entity`]).
-	/// - A certificate with name constraints fails, where §6.1.4(g) would apply them to the names below it.
-	///
-	/// [rfc5280-6.1]: https://datatracker.ietf.org/doc/html/rfc5280#section-6.1
-	/// [rfc5280-6.1.3]: https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.3
-	/// [rfc5280-6.1.4]: https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.4
-	/// [rfc5280-4.2]: https://datatracker.ietf.org/doc/html/rfc5280#section-4.2
-	/// [rfc5280-4.1.1.2]: https://datatracker.ietf.org/doc/html/rfc5280#section-4.1.1.2
-	fn validate_path(&self, path: &[&Certificate]) -> Result<(), CertificateValidationError> {
-		// RFC 5280 §6.1.3(a)(2): each certificate is within its validity
-		// period.
-		path.iter().try_for_each(|cert| self.clock.admits(cert))?;
-
-		// RFC 5280 §6.1.4(g): name constraints stay out of scope, so a
-		// certificate that states one fails closed, whatever its criticality.
-		path.iter().try_for_each(|cert| cert.ensure_no_name_constraints())?;
-
-		// RFC 5280 §4.2, §6.1.3(f): an unprocessed critical extension, or a
-		// repeated extension, fails closed.
-		path.iter().try_for_each(|cert| cert.ensure_critical_extensions_processed())?;
-		path.iter().try_for_each(|cert| cert.ensure_unique_extensions())?;
-
-		// Defense in depth: the terminal identity must not assert the CA bit.
-		ensure_terminal_is_end_entity(path)?;
-
-		// RFC 5280 §4.1.1.2: `signatureAlgorithm` must match
-		// `tbsCertificate.signature`.
-		path.iter().try_for_each(|cert| cert.ensure_signature_algorithm_consistency())?;
-
-		// A sliding window checks each issuer and subject pair.
-		path.iter().zip(path.iter().skip(1)).try_for_each(|(issuer, cert)| {
-			// RFC 5280 §6.1.3(a)(4): the issuer DN must equal the subject DN of
-			// the certificate before it.
-			if cert.tbs_certificate.issuer != issuer.tbs_certificate.subject {
-				return Err(CertificateValidationError::InvalidChain {
-					issuer: cert.tbs_certificate.issuer.to_string(),
-					subject: issuer.tbs_certificate.subject.to_string(),
-				});
-			}
-
-			// RFC 5280 §6.1.4(k),(n): the issuer must be a CA that may sign
-			// certificates.
-			ensure_issuer_is_ca(issuer)?;
-
-			// RFC 5280 §6.1.3(a)(1): the issuer's key verifies the signature.
-			let algorithm_oid = cert.signature_algorithm.oid;
-			let public_key = issuer.tbs_certificate.subject_public_key_info.owned_to_ref();
-			let message = cert.tbs_certificate.to_der()?;
-			let signature_bytes = cert.signature.raw_bytes();
-
-			self.policy
-				.verify_signature(&algorithm_oid, public_key, &message, signature_bytes)
-				// No ledger uses a certificate signature as its key, so its
-				// canonical form drops here.
-				.map(drop)
-		})?;
-
-		// RFC 5280 §6.1.3(a)(3): the configured checker runs revocation.
-		self.check_revocation(path)?;
-
-		// RFC 5280 §6.1.4(m): `pathLenConstraint` holds across the path.
-		ensure_path_len(path)
-	}
-
-	/// Run the revocation checker over `path`, anchor first
-	/// (RFC 5280 §6.1.3(a)(3)):
-	///
-	/// - The checker reads the anchor as its own issuer, stricter than
-	///   §6.1.1(d) and like the anchor checks of path validation.
-	/// - The checker reads each certificate after the anchor with the one before it as issuer.
-	///
-	/// # Errors
-	///
-	/// - The errors of [`RevocationChecker::check`].
-	fn check_revocation<C: Borrow<Certificate>>(&self, path: &[C]) -> Result<(), CertificateValidationError> {
-		if let Some(anchor) = path.first() {
-			self.revocation.check(anchor.borrow(), anchor.borrow())?;
-		}
-
-		let mut pairs = path.iter().zip(path.iter().skip(1));
-		pairs.try_for_each(|(issuer, cert)| self.revocation.check(issuer.borrow(), cert.borrow()))
-	}
-
 	/// Whether this store holds a certificate under `fingerprint` whose path
 	/// passes two checks of path validation. The path is the certificate and
 	/// each issuer above it that the store holds.
@@ -1193,7 +1274,7 @@ impl CertificateTrustStore {
 	fn admits(&self, fingerprint: &Sha3Fingerprint) -> bool {
 		let path = self.paths.get(fingerprint);
 		path.is_some_and(|path| {
-			let in_validity = path.iter().try_for_each(|cert| self.clock.admits(cert));
+			let in_validity = path.iter().try_for_each(|cert| self.alone(AloneCheck::Validity, cert));
 			in_validity.is_ok() && self.check_revocation(path).is_ok()
 		})
 	}
@@ -1203,6 +1284,72 @@ impl CertificateTrustStore {
 	fn admitted(&self, fingerprint: &Sha3Fingerprint) -> Option<&Certificate> {
 		let held = self.certificates.get(fingerprint)?;
 		self.admits(fingerprint).then_some(held.certificate.as_ref())
+	}
+}
+
+#[cfg(feature = "std")]
+impl PathChecks for CertificateTrustStore {
+	type Certificate = Certificate;
+	type Refusal = CertificateValidationError;
+
+	/// Run `check` on `cert`, with the clock of the store for its validity.
+	fn alone(&self, check: AloneCheck, cert: &Certificate) -> Result<(), CertificateValidationError> {
+		match check {
+			AloneCheck::Validity => self.clock.admits(cert),
+			AloneCheck::NoNameConstraints => cert.ensure_no_name_constraints(),
+			AloneCheck::CriticalExtensionsProcessed => cert.ensure_critical_extensions_processed(),
+			AloneCheck::UniqueExtensions => cert.ensure_unique_extensions(),
+			AloneCheck::SignatureAlgorithmConsistency => cert.ensure_signature_algorithm_consistency(),
+		}
+	}
+
+	fn asserts_ca(&self, cert: &Certificate) -> Result<bool, CertificateValidationError> {
+		let basic_constraints = cert.extension::<BasicConstraints>()?;
+		Ok(basic_constraints.is_some_and(|basic_constraints| basic_constraints.ca))
+	}
+
+	/// Run `check` on `cert` and `issuer`, with the verification policy of the
+	/// store for the signature.
+	fn issued(
+		&self,
+		check: IssuedCheck,
+		issuer: &Certificate,
+		cert: &Certificate,
+	) -> Result<(), CertificateValidationError> {
+		match check {
+			IssuedCheck::NameChain => {
+				if cert.tbs_certificate.issuer == issuer.tbs_certificate.subject {
+					return Ok(());
+				}
+
+				Err(CertificateValidationError::InvalidChain {
+					issuer: cert.tbs_certificate.issuer.to_string(),
+					subject: issuer.tbs_certificate.subject.to_string(),
+				})
+			}
+			IssuedCheck::IssuerIsCa => ensure_issuer_is_ca(issuer),
+			IssuedCheck::Signature => {
+				let algorithm_oid = cert.signature_algorithm.oid;
+				let public_key = issuer.tbs_certificate.subject_public_key_info.owned_to_ref();
+				let message = cert.tbs_certificate.to_der()?;
+				let signature_bytes = cert.signature.raw_bytes();
+
+				self.policy
+					.verify_signature(&algorithm_oid, public_key, &message, signature_bytes)
+					// No ledger uses a certificate signature as its key, so its
+					// canonical form drops here.
+					.map(drop)
+			}
+		}
+	}
+
+	fn revocation(&self, issuer: &Certificate, cert: &Certificate) -> Result<(), CertificateValidationError> {
+		self.revocation.check(issuer, cert)
+	}
+
+	fn path_len_constraint(&self, cert: &Certificate) -> Result<Option<u8>, CertificateValidationError> {
+		let basic_constraints = cert.extension::<BasicConstraints>()?;
+		Ok(basic_constraints.and_then(|basic_constraints| basic_constraints.path_len_constraint))
 	}
 }
 
@@ -1269,7 +1416,7 @@ impl CertificateTrustStore {
 	///
 	/// - [`CertificateValidationError::EmptyChain`] -- `presented` holds no certificate.
 	/// - [`CertificateValidationError::CertificateNotTrusted`] -- the walk ends at no anchor of this store.
-	/// - The errors of [`Self::validate_path`].
+	/// - The errors of [`PathValidation::validate_path`].
 	fn validate_to_anchor<'c>(
 		&'c self,
 		mut presented: impl Iterator<Item = &'c Certificate>,
@@ -2475,7 +2622,8 @@ mod tests {
 			let chain = TestCertificate::insecure_fixed_chain()?;
 			let path = path_of(&chain, targets);
 
-			let verdict = ensure_terminal_is_end_entity(&path);
+			let store = build_store(&chain, StoreCerts::Root);
+			let verdict = store.ensure_terminal_is_end_entity(&path);
 			assert!(expected(&verdict));
 			Ok(())
 		}
@@ -2736,6 +2884,53 @@ mod tests {
 		let result = store.verify_chain(&[chain.root]);
 		assert!(matches!(result, Err(CertificateValidationError::CertificateRevoked)));
 		Ok(())
+	}
+
+	/// One case of a broken link: the store of the root beside the chain it is
+	/// presented, and the refusal of `verify_chain`.
+	type BrokenLinkCase = (fn(TestCertificateChain) -> (CertificateTrustStore, [Certificate; 3]), Refusal);
+
+	/// The fixed chain with an [`expiring`] intermediate, beside a store of
+	/// its root past [`END_OF_PERIOD`].
+	fn an_expired_intermediate(chain: TestCertificateChain) -> (CertificateTrustStore, [Certificate; 3]) {
+		let intermediate = expiring(chain.intermediate, &chain.root_key);
+		let store = store_past_expiry([chain.root.clone()]);
+		(store, [chain.root, intermediate, chain.leaf])
+	}
+
+	/// The fixed chain with a leaf that names the root as its issuer under the
+	/// signature of the intermediate, beside a store of its root.
+	fn a_leaf_that_names_the_root(chain: TestCertificateChain) -> (CertificateTrustStore, [Certificate; 3]) {
+		let mut leaf = chain.leaf;
+		leaf.tbs_certificate.issuer = chain.root.tbs_certificate.subject.clone();
+
+		let leaf = TestCertificate::signed_by(leaf, &chain.intermediate_key);
+		let store = TestStore::holding([chain.root.clone()]);
+		(store, [chain.root, chain.intermediate, leaf])
+	}
+
+	// Path validation refuses a presented chain whose intermediate is past its
+	// validity period (RFC 5280 §6.1.3(a)(2)), or whose leaf names another
+	// issuer than the certificate above it (RFC 5280 §6.1.3(a)(4)).
+	crate::tb_cases! {
+		fn verify_chain_refuses_a_broken_link((broken, refusal): BrokenLinkCase) -> TestResult {
+			let chain = TestCertificate::insecure_fixed_chain()?;
+			let (store, presented) = broken(chain);
+
+			let refused = store.verify_chain(&presented);
+			assert!(matches!(refused, Err(ref error) if refusal(error)));
+			Ok(())
+		}
+		cases {
+			an_expired_intermediate => (
+				an_expired_intermediate,
+				|error| matches!(error, CertificateValidationError::Expired),
+			),
+			a_leaf_that_names_the_root => (
+				a_leaf_that_names_the_root,
+				|error| matches!(error, CertificateValidationError::InvalidChain { .. }),
+			),
+		}
 	}
 
 	/// A `SignerInfo` that names a certificate by its `subjectKeyIdentifier`
@@ -3052,12 +3247,272 @@ mod tests {
 	}
 }
 
-/// Code proofs of `pathLenConstraint` (RFC 5280 §6.1.4), which `cargo kani`
-/// runs over every constraint and every place in a chain of up to 8
-/// certificates.
+/// Code proofs of path validation (RFC 5280 §6.1). `cargo kani` runs them
+/// over every `pathLenConstraint` and every place in a chain of up to 8
+/// certificates, over every answer of every check on a path of up to 3
+/// certificates, and over every `pathLenConstraint` on a path of up to 6.
 #[cfg(all(kani, feature = "std"))]
 mod proofs {
 	use super::*;
+
+	/// The most certificates of a drawn path that the rule of validation reads.
+	const CHECKED: usize = 3;
+
+	/// The most certificates of a drawn path that the `pathLenConstraint` rule
+	/// reads.
+	const LONGEST: usize = 6;
+
+	/// The bit of each [`AloneCheck`].
+	const ALONE: u8 = 0b1_1111;
+
+	/// The bit of each [`IssuedCheck`].
+	const ISSUED: u8 = 0b111;
+
+	/// The certificates of a drawn path, each named by its place.
+	static PLACES: [&usize; LONGEST] = [&0, &1, &2, &3, &4, &5];
+
+	/// The number of certificates strictly between the certificate at `at`
+	/// and the leaf of a path of `len` certificates, counted one by one.
+	fn between(at: usize, len: usize) -> usize {
+		(0..len).filter(|place| at < *place && *place + 1 < len).count()
+	}
+
+	/// A path of up to `N` drawn certificates, each named by its place, and
+	/// the drawn answer of each check of each certificate.
+	struct DrawnPath<const N: usize> {
+		/// The number of certificates on the path.
+		len: usize,
+		/// The [`AloneCheck`]s that each certificate passes, one bit for
+		/// each check.
+		alone: [u8; N],
+		/// Whether each certificate asserts `cA`.
+		ca: [bool; N],
+		/// The [`IssuedCheck`]s that each certificate passes with the one
+		/// before it as issuer, one bit for each check.
+		issued: [u8; N],
+		/// Whether the revocation checker refuses each certificate.
+		revoked: [bool; N],
+		/// Whether the `basicConstraints` extension of each certificate fails
+		/// to decode.
+		malformed: [bool; N],
+		/// The `pathLenConstraint` of each certificate.
+		path_len: [Option<u8>; N],
+	}
+
+	/// The refusal of a drawn check, which names the check and the place of
+	/// the certificate that it refuses.
+	#[derive(Clone, Copy, Debug)]
+	enum DrawnRefusal {
+		/// The certificate fails a check of its own.
+		Alone(AloneCheck, usize),
+		/// The certificate fails a check with its issuer.
+		Issued(IssuedCheck, usize),
+		/// The revocation checker refuses the certificate.
+		Revoked(usize),
+		/// The `basicConstraints` extension of the certificate fails to decode.
+		Malformed(usize),
+		/// The place of a certificate on the path refuses it.
+		Place(PlaceRefusal),
+	}
+
+	impl From<PlaceRefusal> for DrawnRefusal {
+		fn from(refusal: PlaceRefusal) -> Self {
+			Self::Place(refusal)
+		}
+	}
+
+	impl<const N: usize> PathChecks for DrawnPath<N> {
+		type Certificate = usize;
+		type Refusal = DrawnRefusal;
+
+		fn alone(&self, check: AloneCheck, cert: &usize) -> Result<(), DrawnRefusal> {
+			let passes = self.alone[*cert] & 1 << check as u8 != 0;
+			passes.then_some(()).ok_or(DrawnRefusal::Alone(check, *cert))
+		}
+
+		fn asserts_ca(&self, cert: &usize) -> Result<bool, DrawnRefusal> {
+			self.well_formed_at(*cert)?;
+			Ok(self.ca[*cert])
+		}
+
+		/// Each certificate after the anchor has the one before it as issuer.
+		fn issued(&self, check: IssuedCheck, issuer: &usize, cert: &usize) -> Result<(), DrawnRefusal> {
+			assert!(*issuer + 1 == *cert);
+			let passes = self.issued[*cert] & 1 << check as u8 != 0;
+			passes.then_some(()).ok_or(DrawnRefusal::Issued(check, *cert))
+		}
+
+		/// The anchor is its own issuer, and each certificate after it has
+		/// the one before it as issuer. The checker reads a certificate after
+		/// the anchor once each check with its issuer holds, so it reads no
+		/// certificate whose signature fails.
+		fn revocation(&self, issuer: &usize, cert: &usize) -> Result<(), DrawnRefusal> {
+			assert!(*issuer + 1 == *cert || *issuer == 0 && *cert == 0);
+			assert!(*cert == 0 || self.issued[*cert] & ISSUED == ISSUED);
+			let refused = self.revoked[*cert];
+			(!refused).then_some(()).ok_or(DrawnRefusal::Revoked(*cert))
+		}
+
+		fn path_len_constraint(&self, cert: &usize) -> Result<Option<u8>, DrawnRefusal> {
+			self.well_formed_at(*cert)?;
+			Ok(self.path_len[*cert])
+		}
+	}
+
+	impl<const N: usize> DrawnPath<N> {
+		/// A path of up to `N` certificates, and any answer of each check.
+		fn any() -> Self {
+			let len = kani::any_where(|len: &usize| *len <= N);
+			Self {
+				len,
+				alone: kani::any(),
+				ca: kani::any(),
+				issued: kani::any(),
+				revoked: kani::any(),
+				malformed: kani::any(),
+				path_len: kani::any(),
+			}
+		}
+
+		/// The certificates of the path.
+		fn path(&self) -> &'static [&'static usize] {
+			&PLACES[..self.len]
+		}
+
+		/// Refuses the certificate at `at` when its `basicConstraints`
+		/// extension fails to decode.
+		fn well_formed_at(&self, at: usize) -> Result<(), DrawnRefusal> {
+			let malformed = self.malformed[at];
+			(!malformed).then_some(()).ok_or(DrawnRefusal::Malformed(at))
+		}
+
+		/// Whether the `basicConstraints` extension of each certificate
+		/// decodes.
+		fn well_formed(&self) -> bool {
+			(0..self.len).all(|at| !self.malformed[at])
+		}
+
+		/// Whether the `pathLenConstraint` of each certificate admits the
+		/// certificates between it and the leaf.
+		fn within_path_len(&self) -> bool {
+			let admits = |at: usize| self.path_len[at].is_none_or(|max| between(at, self.len) <= usize::from(max));
+			(0..self.len).all(admits)
+		}
+
+		/// Whether the path holds fewer than two certificates, or its terminal
+		/// certificate leaves out `cA`.
+		fn ends_at_an_end_entity(&self) -> bool {
+			self.len < 2 || !self.ca[self.len - 1]
+		}
+
+		/// Whether each check holds on the path.
+		fn holds(&self) -> bool {
+			let alone = (0..self.len).all(|at| self.alone[at] & ALONE == ALONE);
+			let issued = (1..self.len).all(|at| self.issued[at] & ISSUED == ISSUED);
+			let unrevoked = (0..self.len).all(|at| !self.revoked[at]);
+			let placed = self.ends_at_an_end_entity() && self.within_path_len();
+			alone && issued && unrevoked && self.well_formed() && placed
+		}
+
+		/// Whether `refusal` names a check that fails on the path.
+		fn fails(&self, refusal: DrawnRefusal) -> bool {
+			match refusal {
+				DrawnRefusal::Alone(check, at) => at < self.len && self.alone[at] & 1 << check as u8 == 0,
+				DrawnRefusal::Issued(check, at) => 0 < at && at < self.len && self.issued[at] & 1 << check as u8 == 0,
+				DrawnRefusal::Revoked(at) => at < self.len && self.revoked[at],
+				DrawnRefusal::Malformed(at) => at < self.len && self.malformed[at],
+				DrawnRefusal::Place(PlaceRefusal::EndEntityIsCa) => !self.ends_at_an_end_entity(),
+				DrawnRefusal::Place(PlaceRefusal::PathLenExceeded) => !self.within_path_len(),
+			}
+		}
+	}
+
+	/// The rule of path validation: a path passes exactly when each check
+	/// holds on it, and a refusal names a check that fails.
+	fn a_path_passes_exactly_when_each_check_holds(validate: impl Fn(&DrawnPath<CHECKED>) -> Result<(), DrawnRefusal>) {
+		let drawn = DrawnPath::<CHECKED>::any();
+		let verdict = validate(&drawn);
+
+		kani::cover!(
+			verdict.is_ok() && drawn.len == CHECKED,
+			"a path of the most certificates passes"
+		);
+		kani::cover!(
+			matches!(verdict, Err(DrawnRefusal::Alone(..))),
+			"a certificate fails a check of its own"
+		);
+		kani::cover!(
+			matches!(verdict, Err(DrawnRefusal::Issued(..))),
+			"a certificate fails a check with its issuer"
+		);
+		kani::cover!(
+			matches!(verdict, Err(DrawnRefusal::Revoked(0))),
+			"the checker refuses the anchor"
+		);
+		kani::cover!(matches!(verdict, Err(DrawnRefusal::Revoked(2))), "the checker refuses the leaf");
+		kani::cover!(
+			matches!(verdict, Err(DrawnRefusal::Malformed(..))),
+			"a constraint fails to decode"
+		);
+		kani::cover!(
+			matches!(verdict, Err(DrawnRefusal::Place(PlaceRefusal::EndEntityIsCa))),
+			"a terminal certificate asserts cA"
+		);
+		kani::cover!(
+			matches!(verdict, Err(DrawnRefusal::Place(PlaceRefusal::PathLenExceeded))),
+			"a constraint admits fewer certificates than the path holds"
+		);
+
+		assert!(verdict.is_ok() == drawn.holds());
+		if let Err(refusal) = verdict {
+			assert!(drawn.fails(refusal));
+		}
+	}
+
+	/// Path validation holds the rule of
+	/// [`a_path_passes_exactly_when_each_check_holds`].
+	#[kani::proof]
+	#[kani::unwind(4)]
+	fn a_path_is_valid_exactly_when_each_check_holds() {
+		a_path_passes_exactly_when_each_check_holds(|drawn| drawn.validate_path(drawn.path()));
+	}
+
+	/// The control: a validation that leaves out the revocation of the anchor
+	/// breaks the rule.
+	#[kani::proof]
+	#[kani::unwind(4)]
+	#[kani::should_panic]
+	fn a_validation_that_trusts_the_anchor_breaks_the_rule() {
+		a_path_passes_exactly_when_each_check_holds(|drawn| {
+			let mut revoked = drawn.revoked;
+			revoked[0] = false;
+			let anchor_trusted = DrawnPath { revoked, ..*drawn };
+			anchor_trusted.validate_path(drawn.path())
+		});
+	}
+
+	/// On a path of up to [`LONGEST`] certificates, the `pathLenConstraint`
+	/// rule passes exactly when the constraint of each certificate decodes and
+	/// admits the certificates between it and the leaf. A refusal names a
+	/// check that fails.
+	#[kani::proof]
+	#[kani::unwind(7)]
+	fn each_constraint_on_a_path_bounds_the_certificates_below_it() {
+		let drawn = DrawnPath::<LONGEST>::any();
+		let verdict = drawn.ensure_path_len(drawn.path());
+
+		let anchor_admits = drawn.path_len[0].is_none_or(|max| between(0, drawn.len) <= usize::from(max));
+		kani::cover!(
+			verdict.is_ok() && drawn.len == LONGEST,
+			"a path of the most certificates passes"
+		);
+		kani::cover!(anchor_admits && verdict.is_err(), "a constraint below the anchor refuses");
+
+		assert!(verdict.is_ok() == (drawn.well_formed() && drawn.within_path_len()));
+		if let Err(refusal) = verdict {
+			assert!(drawn.fails(refusal));
+		}
+	}
 
 	/// A constraint admits a place exactly when the certificates strictly
 	/// between the CA and the leaf, counted one by one, are at most the
@@ -3069,7 +3524,6 @@ mod proofs {
 		let index: usize = kani::any_where(|index| *index < length);
 		let max_intermediates: u8 = kani::any();
 		let leaf = length - 1;
-		let between = (0..length).filter(|at| index < *at && *at < leaf).count();
 
 		kani::cover!(length == 8, "the longest chain");
 		kani::cover!(length == 1, "a chain of one certificate");
@@ -3081,6 +3535,6 @@ mod proofs {
 		kani::cover!(admitted, "a place within the constraint is admitted");
 		kani::cover!(!admitted, "a place past the constraint is refused");
 
-		assert!(admitted == (between <= usize::from(max_intermediates)));
+		assert!(admitted == (between(index, length) <= usize::from(max_intermediates)));
 	}
 }
