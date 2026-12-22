@@ -575,6 +575,7 @@ impl<P: CryptoProvider> SessionState<P> {
 	/// names, a handshake error included, because the stream position is then
 	/// unknown and no later reader or writer can trust it (CWE-672).
 	#[cfg(any(feature = "tcp", feature = "async-transport"))]
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	fn settle_exchange<T>(&mut self, outcome: TransportResult<T>) -> TransportResult<T> {
 		self.exchange_in_flight = false;
 
@@ -851,7 +852,14 @@ impl<P: CryptoProvider> SessionState<P> {
 
 	/// Builds a state that sits directly in `phase`, so a test of the table
 	/// starts from any phase and skips the moves that reach it.
-	#[cfg(test)]
+	#[cfg(any(
+		test,
+		all(
+			feature = "testing-fdr",
+			feature = "transport-cms",
+			any(feature = "tcp", feature = "async-transport")
+		)
+	))]
 	pub(crate) fn at(encryption: EncryptionConfig<P>, phase: SessionPhase) -> Self {
 		let encryption = DialableEncryption::unchecked(encryption);
 		Self {
@@ -1322,6 +1330,7 @@ impl HandshakeSlot {
 	/// # Errors
 	///
 	/// - The error of `build`, which leaves the slot empty.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn occupy(
 		&mut self,
 		build: impl FnOnce() -> TransportResult<BoxedServerHandshake>,
@@ -1589,31 +1598,31 @@ pub(crate) trait SettledExchange: EncryptedProtocolState + Sized {
 #[cfg(any(feature = "tcp", feature = "async-transport"))]
 impl<E: EncryptedProtocolState> SettledExchange for E {}
 
-#[cfg(all(
+/// The provisioning that the transport tests and the server session model
+/// place a session under.
+#[cfg(any(
 	test,
-	feature = "testing-fdr",
-	any(feature = "tcp", feature = "async-transport"),
-	any(feature = "transport-cms", feature = "transport-hpke")
+	all(
+		feature = "testing-fdr",
+		feature = "transport-cms",
+		any(feature = "tcp", feature = "async-transport")
+	)
 ))]
-mod model;
+impl EncryptionConfig<crate::crypto::profiles::DefaultCryptoProvider> {
+	/// Provisioning that authenticates a peer by the expiry of its certificate,
+	/// so a session over it expects a handshake.
+	pub(crate) fn provisioned() -> Self {
+		let peer_authentication = PeerAuthentication::mutual_by_expiry();
+		EncryptionConfig { peer_authentication, ..EncryptionConfig::unconfigured() }
+	}
+}
 
-/// The session phases and the provisioning that the transport tests place a
-/// session in.
+/// The session phases that the transport tests place a session in.
 #[cfg(test)]
 mod fixtures {
 	use super::*;
 	use crate::clock::ManualClock;
 	use crate::crypto::aead::SessionKeys;
-	use crate::crypto::profiles::DefaultCryptoProvider;
-
-	impl EncryptionConfig<DefaultCryptoProvider> {
-		/// Provisioning that authenticates a peer by the expiry of its
-		/// certificate, so a session over it expects a handshake.
-		pub(crate) fn provisioned() -> Self {
-			let peer_authentication = PeerAuthentication::mutual_by_expiry();
-			EncryptionConfig { peer_authentication, ..EncryptionConfig::unconfigured() }
-		}
-	}
 
 	impl SessionPhase {
 		/// A handshake that began at the first reading of a manual clock.

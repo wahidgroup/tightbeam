@@ -241,11 +241,19 @@ impl PeerConfig {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
 impl AdmittedDial {
 	/// A fixture socket admitted by the default plane, so a test holds the
 	/// proof production would hold for that socket.
-	pub(crate) fn fixture(spelling: impl AsRef<str>) -> Self {
+	#[cfg_attr(
+		not(test),
+		expect(
+			clippy::expect_used,
+			reason = "a fixture aborts the test run on a broken fixed input"
+		)
+	)]
+	pub fn fixture(spelling: impl AsRef<str>) -> Self {
 		PeerConfig::default()
 			.admit_dial(PeerAddress::fixture(spelling))
 			.expect("the default plane admits every fixture socket")

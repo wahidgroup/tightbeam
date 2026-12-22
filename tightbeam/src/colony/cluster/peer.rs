@@ -331,11 +331,12 @@ impl AdmittedPeerAd {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
 impl AdmittedPeerAd {
 	/// The advertisement of `peer` at the fixture socket `dial` that carries
 	/// `slate` and was issued at `order`.
-	pub(crate) fn fixture(
+	pub fn fixture(
 		peer: impl AsRef<[u8]>,
 		dial: impl AsRef<str>,
 		slate: impl IntoIterator<Item = ServletEntry>,

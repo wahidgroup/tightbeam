@@ -20,6 +20,9 @@ pub(crate) use handle::TraceHandle;
 pub use assertion::{Assertion, AssertionLabel};
 #[cfg(all(feature = "instrument", any(test, feature = "testing")))]
 pub use collector::EventRecordTruncated;
+#[cfg(all(feature = "instrument", feature = "testing-fdr"))]
+#[doc(hidden)]
+pub use collector::{no_evidence, PendingEvent};
 #[cfg(any(test, feature = "testing"))]
 pub use collector::{ConsumedTrace, Exchange, ExecutionMode};
 

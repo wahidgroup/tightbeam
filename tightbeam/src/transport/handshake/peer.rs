@@ -348,7 +348,8 @@ impl PeerAuthentication {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
 impl PeerAuthentication {
 	/// Mutual authentication against `validator` alone.
 	pub(crate) fn mutual_with(validator: impl CertificateValidation + 'static) -> Self {
@@ -357,7 +358,7 @@ impl PeerAuthentication {
 	}
 
 	/// Mutual authentication under the default expiry check alone.
-	pub(crate) fn mutual_by_expiry() -> Self {
+	pub fn mutual_by_expiry() -> Self {
 		let expiry = crate::crypto::x509::policy::ExpiryValidator::default();
 		PeerAuthentication::mutual_with(expiry)
 	}
@@ -1093,8 +1094,9 @@ mod tests {
 	use crate::crypto::profiles::DefaultCryptoProvider;
 	use crate::crypto::x509::error::CertificateValidationError;
 	use crate::crypto::x509::KeyPurposes;
+	use crate::testing::fixtures::handshake::create_test_certificate;
 	use crate::testing::TestResult;
-	use crate::transport::handshake::tests::{create_test_certificate, pin_of, put_off_curve_key};
+	use crate::transport::handshake::tests::{pin_of, put_off_curve_key};
 
 	/// A server admitted under the house provider.
 	type HouseServer = AdmittedServer<DefaultCryptoProvider>;

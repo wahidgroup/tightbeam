@@ -22,14 +22,12 @@
 //! The control numbers each event as it builds it, apart from its push, and the
 //! check finds the drain whose events come out of order.
 //!
-//! [`BoundedMemorySink`]: crate::instrumentation::BoundedMemorySink
+//! [`BoundedMemorySink`]: tightbeam::instrumentation::BoundedMemorySink
 
-use crate::instrumentation::{events, EventSink, TbEvent, TbInstrumentationConfig};
-use crate::tb_cases;
-use crate::testing::fdr::{Graph, Model};
-use crate::trace::{ConsumedTrace, TraceConfig};
-
-use super::{no_evidence, PendingEvent, TraceCollector};
+use tightbeam::instrumentation::{events, EventSink, TbEvent, TbInstrumentationConfig};
+use tightbeam::tb_cases;
+use tightbeam::testing::fdr::{Graph, Model};
+use tightbeam::trace::{no_evidence, ConsumedTrace, PendingEvent, TraceCollector, TraceConfig};
 
 /// The bound of the sink.
 const MAX_EVENTS: u32 = 2;
@@ -218,7 +216,7 @@ impl TraceModel {
 		let waiting = match (record, numbering) {
 			(None, _) => Waiting::Refused,
 			(Some(pending), Numbering::AtPush) => Waiting::Pending(pending),
-			(Some(pending), Numbering::AtBuild) => Waiting::Numbered(collector.state.sequence.number_apart(pending)),
+			(Some(pending), Numbering::AtBuild) => Waiting::Numbered(collector.state().sequence.number_apart(pending)),
 		};
 
 		let kept = !matches!(waiting, Waiting::Refused);
@@ -237,7 +235,7 @@ impl TraceModel {
 		match waiting {
 			Waiting::Refused => return,
 			Waiting::Pending(pending) => self.collector.emit_record(pending),
-			Waiting::Numbered(event) => self.collector.state.sink.0.emit(event),
+			Waiting::Numbered(event) => self.collector.state().sink.0.emit(event),
 		}
 
 		self.pushes.push(index);

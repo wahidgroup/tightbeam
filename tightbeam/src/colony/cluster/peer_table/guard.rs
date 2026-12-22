@@ -150,6 +150,32 @@ pub struct TableState {
 	generation: u64,
 }
 
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl TableState {
+	/// The entries of the new table, which the peer table model reads.
+	pub fn new_table(&self) -> &HashMap<AdmittedDial, PeerEntry> {
+		&self.new
+	}
+
+	/// The entries of the tried table, which the peer table model reads.
+	pub fn tried_table(&self) -> &HashMap<AdmittedDial, PeerEntry> {
+		&self.tried
+	}
+
+	/// The anchors whose beat dial proved flood membership, which the peer
+	/// table model reads.
+	pub fn anchors_verified(&self) -> &HashMap<AdmittedDial, PeerEntry> {
+		&self.anchors_verified
+	}
+
+	/// The own advertised address of this gateway, which the peer table model
+	/// reads.
+	pub fn local(&self) -> Option<&PeerAddress> {
+		self.local.as_ref()
+	}
+}
+
 impl TableState {
 	/// An empty state held to `bounds` for as long as it lives.
 	fn new(bounds: Bounds) -> Self {
@@ -582,6 +608,3 @@ impl GuardedTable {
 			.collect()
 	}
 }
-
-#[cfg(all(test, feature = "testing-fdr"))]
-mod model;

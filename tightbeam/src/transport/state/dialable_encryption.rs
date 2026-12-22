@@ -89,7 +89,14 @@ impl<P: CryptoProvider> DialableEncryption<P> {
 
 	/// `encryption` as it stands, for the test forge that places a session
 	/// directly in the phase a test names.
-	#[cfg(test)]
+	#[cfg(any(
+		test,
+		all(
+			feature = "testing-fdr",
+			feature = "transport-cms",
+			any(feature = "tcp", feature = "async-transport")
+		)
+	))]
 	pub(super) fn unchecked(encryption: EncryptionConfig<P>) -> Self {
 		Self(encryption)
 	}

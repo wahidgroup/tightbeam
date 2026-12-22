@@ -2,9 +2,8 @@
 //! checker reads as a model.
 //!
 //! The model is the state graph of one client transport and one server
-//! transport, each assembled with its half of [`ClientRekey::fixture_pair`],
-//! over a wire that carries each record beside the epoch of the cipher that
-//! sealed it:
+//! transport, each assembled with its half of the rekey [`contexts`], over a
+//! wire that carries each record beside the epoch of the cipher that sealed it:
 //!
 //! - From each state it reaches, a search calls each step that a party can take.
 //! - A driver step polls the reader or the writer of one endpoint once its
@@ -49,21 +48,17 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use futures::task::noop_waker_ref;
 
-use crate::clock::{Clock, ManualClock};
-use crate::constants::DEFAULT_REKEY_MIN_SPEND_RECORDS;
-use crate::crypto::aead::{RecvCipher, SendCipher};
-use crate::runtime::rt;
-use crate::testing::fdr::{Completion, Graph, Model};
-use crate::testing::TestFrame;
-use crate::transport::envelopes::{MuxEnvelope, TransportEnvelope};
-use crate::transport::handshake::negotiation::MuxSettings;
-use crate::transport::handshake::receipt::StoredReceipt;
-use crate::transport::multiplex::{
-	FlagWake, MuxHandle, MuxRekeyContext, MuxResponder, MuxRole, MuxTransport, Parked, RekeyPhase,
-};
-use crate::transport::{CheckedLimits, EnvelopeSink, EnvelopeSource, TransportError, TransportResult};
-
-use super::{ClientRekey, RekeyDriver};
+use tightbeam::clock::{Clock, ManualClock};
+use tightbeam::constants::DEFAULT_REKEY_MIN_SPEND_RECORDS;
+use tightbeam::crypto::aead::{RecvCipher, SendCipher};
+use tightbeam::testing::fdr::{Completion, Graph, Model};
+use tightbeam::testing::fixtures::rekey::contexts;
+use tightbeam::testing::fixtures::wake::{FlagWake, Parked};
+use tightbeam::testing::TestFrame;
+use tightbeam::transport::envelopes::{MuxEnvelope, TransportEnvelope};
+use tightbeam::transport::handshake::negotiation::MuxSettings;
+use tightbeam::transport::multiplex::{MuxHandle, MuxRekeyContext, MuxResponder, MuxRole, MuxTransport, RekeyPhase};
+use tightbeam::transport::{CheckedLimits, EnvelopeSink, EnvelopeSource, TransportError, TransportResult};
 
 /// The most states that the search finds before it fails.
 const MAX_STATES: usize = 20_000;
@@ -528,10 +523,9 @@ struct Endpoint {
 }
 
 impl Endpoint {
-	/// The endpoint of `driver` that writes into `sealer` and reads from
+	/// The endpoint of `context` that writes into `sealer` and reads from
 	/// `opener`.
-	fn over(sealer: Sealer, opener: Opener, driver: RekeyDriver) -> Self {
-		let context = MuxRekeyContext { driver, receipt: receipt() };
+	fn over(sealer: Sealer, opener: Opener, context: MuxRekeyContext) -> Self {
 		let settings = MuxSettings::symmetric(CAP);
 		let transport = MuxTransport::with_rekey(opener, sealer, context, settings).with_renewal_deadline(DEADLINE);
 
@@ -550,19 +544,6 @@ impl Endpoint {
 		let drivers = [self.reader.waker(), self.writer.waker()];
 		self.handle.shared().facts([SERVER_STREAM], drivers)
 	}
-}
-
-/// The receipt that each endpoint starts from, which one renewal of the
-/// fixture pair settles once for every model.
-fn receipt() -> Arc<StoredReceipt> {
-	static RECEIPT: OnceLock<Arc<StoredReceipt>> = OnceLock::new();
-	let receipt = RECEIPT.get_or_init(|| {
-		let (mut client, mut server) = ClientRekey::fixture_pair();
-		let (install, _) = rt::block_on(client.exchange_with(&mut server));
-		Arc::new(install.receipt)
-	});
-
-	Arc::clone(receipt)
 }
 
 /// What the properties read of the shared state of the client.
@@ -708,15 +689,15 @@ impl Session {
 		let clock = Arc::new(ManualClock::default());
 		let upstream = Lane::shared(case.limit());
 		let downstream = Lane::shared(SERVER_RECORDS);
-		let (client_rekey, server_rekey) = ClientRekey::fixture_pair();
+		let (client_context, server_context) = contexts();
 
 		let client_sealer = Sealer { lane: Arc::clone(&upstream), clock: Arc::clone(&clock) };
 		let client_opener = Opener { lane: Arc::clone(&downstream) };
-		let client = Endpoint::over(client_sealer, client_opener, RekeyDriver::client(client_rekey));
+		let client = Endpoint::over(client_sealer, client_opener, client_context);
 
 		let server_sealer = Sealer { lane: Arc::clone(&downstream), clock: Arc::clone(&clock) };
 		let server_opener = Opener { lane: Arc::clone(&upstream) };
-		let server = Endpoint::over(server_sealer, server_opener, RekeyDriver::server(server_rekey));
+		let server = Endpoint::over(server_sealer, server_opener, server_context);
 
 		Self {
 			case,
@@ -901,7 +882,7 @@ fn the_rekey_model_reaches_each_hazard() {
 // Each record opens under the epoch of the cipher that sealed it, so each
 // endpoint installs each cipher at the record boundary its peer switched
 // at.
-crate::tb_cases! {
+tightbeam::tb_cases! {
 	fn the_rekey_model_opens_each_record_under_its_epoch(case: Case) {
 		let desynced = case.graph().states().iter().any(Reached::desync);
 		assert!(!desynced);
@@ -917,7 +898,7 @@ crate::tb_cases! {
 // request after its `RekeyAck` falls in the next send epoch, and the
 // server refuses it below its spend floor, which
 // `the_rekey_model_ends_no_reader_on_a_violation` holds.
-crate::tb_cases! {
+tightbeam::tb_cases! {
 	fn the_rekey_model_writes_one_request_in_each_epoch(case: Case) {
 		let states = case.graph().states();
 		let requests = states.iter().map(|state| state.facts.upstream.most_in_one_epoch(Kind::Request));
@@ -933,7 +914,7 @@ crate::tb_cases! {
 
 // The server writes each `RekeyDone` after it reads the `RekeyAck` of its
 // exchange.
-crate::tb_cases! {
+tightbeam::tb_cases! {
 	fn the_rekey_model_writes_each_done_after_its_ack(case: Case) {
 		let early = |state: &Reached| {
 			let Facts { upstream, downstream, .. } = &state.facts;
@@ -951,7 +932,7 @@ crate::tb_cases! {
 
 // No reader ends on a broken protocol, so neither end sends a leg that the
 // other refuses.
-crate::tb_cases! {
+tightbeam::tb_cases! {
 	fn the_rekey_model_ends_no_reader_on_a_violation(case: Case) {
 		let violated = case.graph().states().iter().any(Reached::violation);
 		assert!(!violated);
@@ -964,7 +945,7 @@ crate::tb_cases! {
 }
 
 // The hard floor holds only while a renewal is in flight.
-crate::tb_cases! {
+tightbeam::tb_cases! {
 	fn the_rekey_model_parks_the_hard_floor_only_in_a_renewal(case: Case) {
 		let stray = |state: &Reached| state.hard_floor() && !state.in_flight();
 		let strayed = case.graph().states().iter().any(stray);
@@ -981,7 +962,7 @@ crate::tb_cases! {
 // complete work, and over the steps of the drivers alone, so the response to
 // the renewal lifts it with no deadline. `Case::Renewable` is the one graph
 // that parks a floor.
-crate::tb_cases! {
+tightbeam::tb_cases! {
 	fn the_rekey_model_lifts_each_hard_floor(takes: fn(Step) -> bool) {
 		let graph = Case::Renewable.graph();
 		let lifted = graph.completion(Reached::hard_floor, |state| !state.hard_floor(), takes);
@@ -995,7 +976,7 @@ crate::tb_cases! {
 
 // A client at its drain floor with no renewal in flight has begun its
 // shutdown, so it writes its GoAway while the drain reserve holds.
-crate::tb_cases! {
+tightbeam::tb_cases! {
 	fn the_rekey_model_drains_at_the_drain_floor(case: Case) {
 		let drain_floor = drain_floor();
 		let skipped = case.graph().states().iter().any(|state| state.skips_the_drain(drain_floor));

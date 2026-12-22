@@ -591,9 +591,23 @@ pub struct TraceCollector {
 	state: Arc<TraceState>,
 }
 
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl TraceCollector {
+	/// The state that each handle records into, which the trace collector model
+	/// reads.
+	pub fn state(&self) -> &TraceState {
+		&self.state
+	}
+}
+
 /// A Debug-opaque handle around the configured event sink.
 #[cfg(feature = "instrument")]
-struct SinkHandle(Arc<dyn EventSink>);
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
+struct SinkHandle(
+	/// The sink that each event goes to.
+	pub Arc<dyn EventSink>,
+);
 
 #[cfg(feature = "instrument")]
 impl fmt::Debug for SinkHandle {
@@ -758,6 +772,7 @@ impl TraceClock {
 /// An event that the collector built and has not numbered.
 #[cfg(feature = "instrument")]
 #[derive(Debug)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 struct PendingEvent {
 	urn: Urn<'static>,
 	label: Option<Cow<'static, str>>,
@@ -784,6 +799,7 @@ impl PendingEvent {
 /// refused event takes its number at once.
 #[cfg(feature = "instrument")]
 #[derive(Debug, Default)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 struct TraceSequence {
 	next: Mutex<u64>,
 }
@@ -815,8 +831,8 @@ impl TraceSequence {
 
 	/// Numbers `event` apart from its hand-off to a sink, as the control of
 	/// the trace model numbers it.
-	#[cfg(all(test, feature = "testing-fdr"))]
-	fn number_apart(&self, event: PendingEvent) -> TbEvent {
+	#[cfg(feature = "testing-fdr")]
+	pub fn number_apart(&self, event: PendingEvent) -> TbEvent {
 		event.numbered(Self::take(&mut self.lock()))
 	}
 
@@ -879,6 +895,7 @@ impl Default for RuntimeFaults {
 }
 
 #[derive(Debug, Default)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 struct TraceState {
 	/// The assertions of the run. A connection trace shares the log, so a
 	/// scenario spec reads each record of its run.
@@ -892,12 +909,12 @@ struct TraceState {
 	/// buffer ([`BoundedMemorySink`]), and consumers may inject their own
 	/// through [`TraceConfig::with_sink`].
 	#[cfg(feature = "instrument")]
-	sink: SinkHandle,
+	pub sink: SinkHandle,
 	#[cfg(feature = "instrument")]
 	config: TbInstrumentationConfig,
 	/// The sequence of the events of this trace.
 	#[cfg(feature = "instrument")]
-	sequence: TraceSequence,
+	pub sequence: TraceSequence,
 	#[cfg(feature = "instrument")]
 	clock: TraceClock,
 	#[cfg(feature = "testing-fuzz")]
@@ -1425,6 +1442,7 @@ impl TraceCollector {
 	/// - The record asks the sink before it builds the event, so an event that
 	///   the sink refuses costs no allocation.
 	#[cfg(feature = "instrument")]
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	fn event_record<E: AsRef<[u8]>>(
 		&self,
 		urn: Urn<'static>,
@@ -1464,6 +1482,7 @@ impl TraceCollector {
 
 	/// Hands `record` to the sink through [`TraceSequence::push`].
 	#[cfg(feature = "instrument")]
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	fn emit_record(&self, record: PendingEvent) {
 		self.state.sequence.push(record, self.state.sink.0.as_ref());
 	}
@@ -1923,6 +1942,7 @@ impl TraceCollector {
 	/// [`ConsumedTrace::populate_from_collector`] compares it with the events
 	/// that it drains.
 	#[cfg(all(feature = "instrument", any(test, feature = "testing")))]
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	fn sequenced(&self) -> u64 {
 		self.state.sequence.taken()
 	}
@@ -1959,6 +1979,7 @@ impl From<TraceConfig> for TraceCollector {
 
 /// The render of an event that carries no evidence.
 #[cfg(feature = "instrument")]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 fn no_evidence() -> Option<&'static [u8]> {
 	None
 }
@@ -2600,9 +2621,6 @@ impl ExecutionMode {
 		}
 	}
 }
-
-#[cfg(all(test, feature = "testing-fdr", feature = "instrument"))]
-mod model;
 
 #[cfg(test)]
 mod tests {

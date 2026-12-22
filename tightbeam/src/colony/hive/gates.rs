@@ -77,12 +77,26 @@ pub struct ClusterCircuitBreaker {
 	clock: Arc<dyn Clock>,
 }
 
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl ClusterCircuitBreaker {
+	/// Runs `view` over the circuit of each signer under the breaker lock, as
+	/// the circuit breaker model reads them. A poisoned lock answers [`None`].
+	pub fn read_signers<T>(&self, view: impl FnOnce(&HashMap<CanonicalKey, SignerCircuit>) -> T) -> Option<T> {
+		let signers = self.signers.lock().ok()?;
+		Some(view(&signers))
+	}
+}
+
 /// Where one signer's circuit stands.
 ///
 /// An open circuit carries the instant it opened, the start of its cooldown.
 #[derive(Clone, Copy)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 enum Position {
+	/// The circuit admits its signer.
 	Closed,
+	/// The circuit refuses its signer from the instant it opened.
 	Open(MonotonicInstant),
 }
 
@@ -97,9 +111,12 @@ impl Position {
 
 /// One signer's breaker position and its count of consecutive failures.
 #[derive(Clone, Copy)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 struct SignerCircuit {
-	position: Position,
-	failures: u8,
+	/// Where the circuit stands.
+	pub position: Position,
+	/// The count of consecutive failures.
+	pub failures: u8,
 }
 
 impl SignerCircuit {
@@ -263,13 +280,14 @@ type SignerPartitions = HashMap<Arc<[u8]>, HashMap<VerifiedSignature, UnixMillis
 /// in one lookup, so admission costs the same for one trusted signer or a
 /// thousand. Each key is a [`VerifiedSignature`], so a signature and its
 /// `(r, n - s)` twin are one key.
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 struct SeenSignatures {
 	partitions: SignerPartitions,
 	owner: HashMap<VerifiedSignature, Arc<[u8]>>,
 	/// The clock that the records expire on, by the rules of [`PruneClock`].
 	/// One lock holds the records and the clock, so each prune and each
 	/// verdict reads one clock.
-	clock: PruneClock,
+	pub clock: PruneClock,
 	/// The most live records that one partition holds.
 	capacity: usize,
 }
@@ -437,6 +455,26 @@ impl SeenSignatures {
 pub struct ReplayGuard {
 	seen: Mutex<SeenSignatures>,
 	window: FreshnessWindow,
+}
+
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl ReplayGuard {
+	/// The admitted signatures and their clock, which the replay guard model
+	/// reads.
+	pub fn seen(&self) -> &Mutex<SeenSignatures> {
+		&self.seen
+	}
+}
+
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl SeenSignatures {
+	/// The admitted signatures of `signer` and the order of each, which the
+	/// replay guard model reads.
+	pub fn partition(&self, signer: impl AsRef<[u8]>) -> Option<&HashMap<VerifiedSignature, UnixMillis>> {
+		self.partitions.get(signer.as_ref())
+	}
 }
 
 impl ReplayGuard {
@@ -696,6 +734,15 @@ pub struct ClusterSecurityGate {
 	clock: Arc<dyn Clock>,
 }
 
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl ClusterSecurityGate {
+	/// The breaker of the gate, which the circuit breaker model reads.
+	pub fn circuit_breaker(&self) -> &ClusterCircuitBreaker {
+		&self.circuit_breaker
+	}
+}
+
 /// The thresholds one [`ClusterSecurityGate`] enforces.
 ///
 /// The named fields keep a call site from swapping the two durations.
@@ -715,6 +762,7 @@ pub struct GateLimits {
 /// The body is the command the admission decoded, so a dispatcher matches
 /// its alternative on that one decode. `signature` is the one the trust store
 /// verified, and `replay_guard` holds the slot it spent.
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct AdmittedCommand {
 	body: ClusterCommand,
 	frame: Frame,
@@ -895,6 +943,7 @@ impl From<RemoveRefusal> for CommandRefusal {
 
 /// A frame this gate refused, with the reply shape of its command body.
 #[derive(Debug)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct AdmitRefusal {
 	frame: Frame,
 	status: TransitStatus,
@@ -1129,6 +1178,7 @@ impl ClusterSecurityGate {
 	/// It records an auth failure, or closes the circuit of the peer, and
 	/// spends the signature's replay slot. The control plane calls it exactly
 	/// once per frame.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn admit(&self, frame: Frame, session: &SessionContext) -> Result<AdmittedCommand, Box<AdmitRefusal>> {
 		// The body decodes once. A CHOICE names exactly one alternative, so a
 		// body that names none or more than one decodes to `None`, which the
@@ -1377,12 +1427,6 @@ impl GatePolicy for PeerListGate {
 	}
 }
 
-#[cfg(all(test, feature = "testing-fdr"))]
-mod model;
-
-#[cfg(all(test, feature = "testing-fdr"))]
-mod breaker_model;
-
 #[cfg(test)]
 mod tests {
 	use std::sync::LazyLock;
@@ -1390,10 +1434,6 @@ mod tests {
 	use super::*;
 	use crate::builder::TypeBuilder;
 	use crate::clock::ManualClock;
-	use crate::colony::protocol::{ClusterStatus, HeartbeatParams};
-	use crate::crypto::hash::Sha3_256;
-	use crate::crypto::sign::ecdsa::Secp256k1Signature;
-	use crate::crypto::sign::PrehashSigner;
 	use crate::crypto::x509::store::CertificateTrustStore;
 	use crate::crypto::x509::Certificate;
 	use crate::der::asn1::ObjectIdentifier;
@@ -1401,9 +1441,11 @@ mod tests {
 	use crate::der::oid::db::rfc8410::ID_ED_25519;
 	use crate::oids::CURVE_NIST_P256;
 	use crate::tb_cases;
-	use crate::testing::fixtures::{
-		flip_last, TestCertificate, TestClock, TestIdentity, TestKey, TestP256Points, TestStore,
+	use crate::testing::fixtures::gates::{
+		accepted, forged, heartbeat_at, heartbeat_named, member, session_of, unlisted_peer, verified_gate_with,
+		VerifiedGate,
 	};
+	use crate::testing::fixtures::{TestCertificate, TestClock, TestIdentity, TestKey, TestP256Points, TestStore};
 	use crate::testing::{TestFrame, TestMessage, TestResult};
 	use crate::{MessagePriority, Version};
 
@@ -1490,17 +1532,6 @@ mod tests {
 		TestCertificate::with_curve_point(listed_peer(), CURVE_NIST_P256, point)
 	}
 
-	/// Builds the certificate of the negation of the fixed test key, another
-	/// key.
-	pub(super) fn unlisted_peer() -> Certificate {
-		TestCertificate::insecure_fixed_negation()
-	}
-
-	/// A session whose handshake proved the holder of `certificate`.
-	pub(super) fn session_of(certificate: Certificate) -> SessionContext {
-		SessionContext::for_peer(Arc::new(certificate))
-	}
-
 	/// `sect233k1`, a SEC 2 curve over a binary field.
 	const SECT233K1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.26");
 
@@ -1539,27 +1570,6 @@ mod tests {
 	/// Returns the signer identifier `frame`'s signature names.
 	fn signer_id(frame: &Frame) -> Vec<u8> {
 		frame.signer_id().expect("the signed frame carries a signer id")
-	}
-
-	/// The verified signatures of the fixed test key over the prehashes `1`
-	/// to one past the replay capacity, each distinct from the rest.
-	static SIGNATURES: LazyLock<Vec<VerifiedSignature>> = LazyLock::new(|| {
-		let key = TestKey::insecure_fixed_signing();
-		let sign = |index: u64| {
-			let mut prehash = [0u8; 32];
-			prehash[24..].copy_from_slice(&index.to_be_bytes());
-
-			let signed: Secp256k1Signature = key.sign_prehash(&prehash).expect("the fixed key signs a prehash");
-			let verified = VerifiedSignature::verify::<Secp256k1Signature, _>(key.verifying_key(), prehash, signed);
-			verified.expect("a signature of the fixed key verifies under its key")
-		};
-
-		(1..=REPLAY_GUARD_CAPACITY as u64 + 2).map(sign).collect()
-	});
-
-	/// Returns the verified signature `index` of [`SIGNATURES`].
-	pub(super) fn accepted(index: usize) -> VerifiedSignature {
-		SIGNATURES[index].clone()
 	}
 
 	/// Fills `signer`'s replay partition of `guard` to capacity with frames
@@ -1675,8 +1685,8 @@ mod tests {
 		}
 	}
 
-	/// One spend of a replay slot: the signer, the index of the signature in
-	/// [`SIGNATURES`], the order the frame states, and the clock reading.
+	/// One spend of a replay slot: the signer, the index of the signature that
+	/// [`accepted`] returns, the order the frame states, and the clock reading.
 	type Spend = (&'static [u8], usize, u64, u64);
 
 	/// Spends `spend` on `guard`.
@@ -1982,34 +1992,6 @@ mod tests {
 		assert!(breaker.is_open(proven(&compressed_session())));
 	}
 
-	/// A heartbeat of message id `id` that states `order` as its issue time,
-	/// signed by the fixed test identity. Two ids give two signatures at one
-	/// order.
-	pub(super) fn heartbeat_named(id: &[u8], order: UnixMillis) -> Frame {
-		let probe = ClusterCommand::Heartbeat(HeartbeatParams { cluster_status: ClusterStatus::Healthy });
-		let built = Version::V2
-			.compose()
-			.with_id(id)
-			.with_order(order.get())
-			.with_message(probe)
-			.with_witness_hasher::<Sha3_256>()
-			.build();
-
-		TestFrame::signed_by(built.expect("a witnessed heartbeat builds"), &TestIdentity::insecure_fixed())
-	}
-
-	/// A heartbeat that states `order` as its issue time, signed by the fixed
-	/// test identity.
-	fn heartbeat_at(order: UnixMillis) -> Frame {
-		heartbeat_named(b"command", order)
-	}
-
-	/// A session whose handshake proved the fixed test identity, the signer of
-	/// each fixture command.
-	fn member() -> SessionContext {
-		session_of(TestCertificate::insecure_fixed())
-	}
-
 	/// The admission of `frame` from `sender`, which the gate takes.
 	fn admit_ok(gate: &ClusterSecurityGate, frame: Frame, sender: &SessionContext) -> AdmittedCommand {
 		gate.admit(frame, sender).expect("the gate admits a fresh signed command")
@@ -2019,28 +2001,6 @@ mod tests {
 	/// admission.
 	fn refusal_status(gate: &ClusterSecurityGate, frame: Frame, sender: &SessionContext) -> Option<TransitStatus> {
 		gate.admit(frame, sender).err().map(|refusal| refusal.status())
-	}
-
-	/// A gate that verifies a frame and a session that proves its peer, the
-	/// setup of every admission test.
-	///
-	/// The gate and the frame's issue time read one clock, so the frame is
-	/// fresh until the test moves that clock.
-	pub(super) struct VerifiedGate {
-		pub(super) gate: ClusterSecurityGate,
-		pub(super) sender: SessionContext,
-		pub(super) clock: Arc<ManualClock>,
-		signed: Frame,
-	}
-
-	/// Builds a [`VerifiedGate`] under `limits`, whose house store enrolls
-	/// the certificate of the fixed test identity.
-	pub(super) fn verified_gate_with(limits: GateLimits) -> VerifiedGate {
-		let clock = TestClock::manual();
-		let trust: Arc<dyn CertificateTrust> = Arc::new(TestStore::holding([TestCertificate::insecure_fixed()]));
-		let gate = ClusterSecurityGate::new(trust, limits, TestClock::erased(&clock));
-
-		VerifiedGate { gate, sender: member(), signed: heartbeat_at(clock.unix()), clock }
 	}
 
 	/// Builds a [`VerifiedGate`] under [`limits`].
@@ -2251,15 +2211,6 @@ mod tests {
 
 		let after = gate.circuit_breaker.would_allow(proven(&sender));
 		assert_eq!((before, after), (false, true));
-	}
-
-	/// `frame` with the last octet of its signature flipped, so its signer
-	/// identifier still names its signer, and its signature verifies under
-	/// no key.
-	pub(super) fn forged(frame: &Frame) -> Frame {
-		let signer = frame.nonrepudiation().expect("the frame carries a signature");
-		let signature = signer.signature.as_bytes();
-		TestFrame::tamper(frame, signature, flip_last(signature))
 	}
 
 	/// The gate counts a caller who copies a trusted `SignerIdentifier` and

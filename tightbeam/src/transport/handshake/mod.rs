@@ -221,6 +221,8 @@ pub use peer::PeerAuthentication;
 pub use schedule::EpochMaterials;
 pub(crate) use session_peer::SessionPeer;
 
+#[cfg(all(feature = "transport-cms", any(test, feature = "testing-fdr")))]
+pub(crate) use self::{ephemeral::ExchangeSecret, schedule::BaseSecret};
 #[cfg(mux_rekey)]
 pub(crate) use self::{
 	ephemeral::{Distinct, PeerStatics},
@@ -613,8 +615,15 @@ impl EstablishedSession {
 
 	/// Builds a session of `keys`, `receipt`, and `peer`, for a test that holds
 	/// the parts a handshake agrees.
-	#[cfg(test)]
-	pub(crate) fn forged(keys: SessionKeys, receipt: Option<Arc<StoredReceipt>>, peer: Option<SessionPeer>) -> Self {
+	#[cfg(any(
+		test,
+		all(
+			feature = "testing-fdr",
+			any(feature = "transport-cms", feature = "transport-hpke")
+		)
+	))]
+	#[doc(hidden)]
+	pub fn forged(keys: SessionKeys, receipt: Option<Arc<StoredReceipt>>, peer: Option<SessionPeer>) -> Self {
 		Self::new(keys, None, receipt, peer)
 	}
 
@@ -670,6 +679,7 @@ impl EstablishedSession {
 
 	/// The role-mapped directional keys of this session, lent exclusively to
 	/// the reader that opens records under the receive key.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn keys_mut(&mut self) -> &mut SessionKeys {
 		&mut self.keys
 	}

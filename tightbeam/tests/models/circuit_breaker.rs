@@ -31,20 +31,21 @@
 //! The control asks each verdict through the admission, and the check finds
 //! the verdict that counts a failure.
 //!
-//! [`ClusterSecurityGate`]: super::ClusterSecurityGate
+//! [`ClusterSecurityGate`]: tightbeam::colony::hive::gates::ClusterSecurityGate
 
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use crate::clock::{Clock, ManualClock};
-use crate::policy::{GatePolicy, SessionContext};
-use crate::testing::fdr::{Graph, Model};
-use crate::testing::fixtures::TestClock;
-use crate::Frame;
-
-use super::tests::{forged, heartbeat_named, session_of, unlisted_peer, verified_gate_with, VerifiedGate};
-use super::{ClusterSecurityGate, GateLimits, Position};
+use tightbeam::clock::{Clock, ManualClock};
+use tightbeam::colony::hive::gates::{ClusterSecurityGate, GateLimits, Position};
+use tightbeam::policy::{GatePolicy, SessionContext};
+use tightbeam::testing::fdr::{Graph, Model};
+use tightbeam::testing::fixtures::gates::{
+	forged, heartbeat_named, session_of, unlisted_peer, verified_gate_with, VerifiedGate,
+};
+use tightbeam::testing::fixtures::TestClock;
+use tightbeam::Frame;
 
 /// The span of one tick of the clock.
 const TICK: Duration = Duration::from_secs(1);
@@ -329,12 +330,12 @@ impl Hive {
 
 	/// What this state holds of the circuit of `peer`.
 	fn circuit(&self, peer: usize) -> Circuit {
-		let breaker = &self.gate.circuit_breaker;
+		let breaker = self.gate.circuit_breaker();
 		let key = self.sessions[peer].proven_peer().expect("each session proves its peer");
 		let allows = breaker.would_allow(key);
 
-		let signers = breaker.signers.lock().expect("the model never poisons the breaker");
-		let row = signers.get(key.as_key()).copied();
+		let row = breaker.read_signers(|signers| signers.get(key.as_key()).copied());
+		let row = row.expect("the model never poisons the breaker");
 		let now = self.clock.monotonic();
 		let ticks_since = |since| {
 			let ticks = now.saturating_duration_since(since).as_secs() / TICK.as_secs();
@@ -372,7 +373,7 @@ impl Model for Hive {
 		match step {
 			Step::Send(peer, command) => self.send(peer, command),
 			Step::Verdict(peer, command) => self.verdict(peer, command),
-			Step::Prune => self.gate.circuit_breaker.prune(),
+			Step::Prune => self.gate.circuit_breaker().prune(),
 			Step::Tick if self.tick < LAST_TICK => {
 				self.clock.advance(TICK);
 				self.tick += 1;

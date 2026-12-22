@@ -135,6 +135,7 @@ use crate::ZeroizingBytes;
 /// the CMS opening. The type fixes the length, so a parse into it refuses
 /// every other length.
 #[cfg(feature = "transport-cms")]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct BaseSecret(ZeroizingArray<BASE_SECRET_SIZE>);
 
 /// The length of the base secret, in bytes.
@@ -254,7 +255,11 @@ impl HandshakeSecret {
 	/// # Errors
 	///
 	/// - [`HandshakeError::KdfError`] -- the provider KDF refused the derivation.
-	#[cfg(any(test, feature = "transport-hpke"))]
+	#[cfg(any(
+		test,
+		feature = "transport-hpke",
+		all(feature = "testing-fdr", feature = "transport-cms")
+	))]
 	pub(crate) fn ephemeral<P>(ee: &ExchangeSecret, salt: KdfSalt<'_>) -> Result<Self, HandshakeError>
 	where
 		P: CryptoProvider,
@@ -1461,12 +1466,12 @@ mod tests {
 	use crate::der::asn1::{OctetString, SetOfVec};
 	use crate::der::{Decode, Encode, ErrorKind};
 	use crate::oids::DATA;
-	use crate::testing::{unhex, Aes256Sha3_512Provider, EnvelopeRecipient, TestCertificate, TestKey, TestResult};
-	use crate::transport::handshake::tests::{
+	use crate::testing::fixtures::handshake::{
 		create_test_signed_data, derive_handshake_secret, fixture_agreement, fixture_base_secret,
-		fixture_handshake_secret, fixture_salt, fixture_transcript, fixture_transcript_hash, wide_transcript_hash,
-		FIXTURE_SALT,
+		fixture_handshake_secret, fixture_salt, fixture_transcript, FIXTURE_SALT,
 	};
+	use crate::testing::{unhex, Aes256Sha3_512Provider, EnvelopeRecipient, TestCertificate, TestKey, TestResult};
+	use crate::transport::handshake::tests::{fixture_transcript_hash, wide_transcript_hash};
 
 	#[cfg(mux_rekey)]
 	use crate::crypto::aead::{Aes256Gcm, Aes256GcmOid};

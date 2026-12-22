@@ -42,17 +42,14 @@ use std::sync::Arc;
 use futures::channel::mpsc;
 use futures::future::AbortHandle;
 
-use crate::testing::fdr::{Completion, Graph, Model};
-use crate::transport::envelopes::{GoAwayReason, MuxDataPackage, TransportEnvelope};
-use crate::transport::handshake::negotiation::MuxSettings;
-use crate::transport::multiplex::MuxRole;
-use crate::transport::{TransportError, TransportFailure};
-
-use super::fixtures::{FlagWake, Parked};
-use super::link::Pulse;
-use super::outbound::Outbound;
-use super::responder::{InFlight, InFlightSet};
-use super::shared::{BudgetStanding, MuxShared, PeerStream};
+use tightbeam::testing::fdr::{Completion, Graph, Model};
+use tightbeam::testing::fixtures::wake::{FlagWake, Parked};
+use tightbeam::transport::envelopes::{GoAwayReason, MuxDataPackage, TransportEnvelope};
+use tightbeam::transport::handshake::negotiation::MuxSettings;
+use tightbeam::transport::multiplex::{
+	BudgetStanding, InFlight, InFlightSet, MuxRole, MuxShared, Outbound, PeerStream, Pulse,
+};
+use tightbeam::transport::{TransportError, TransportFailure};
 
 /// The streams that the peer opens.
 const STREAMS: usize = 2;

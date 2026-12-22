@@ -488,8 +488,8 @@ mod tests {
 	use crate::der::asn1::Any;
 	use crate::der::asn1::{OctetString as DerOctetString, SetOfVec, UintRef};
 	use crate::oids::HANDSHAKE_SECURITY_ACCEPT;
+	use crate::testing::fixtures::handshake::create_test_signed_data;
 	use crate::testing::TestResult;
-	use crate::transport::handshake::tests::create_test_signed_data;
 
 	/// The INTEGER whose unsigned big-endian octets are `bytes`.
 	fn integer_of(bytes: impl AsRef<[u8]>) -> Any {

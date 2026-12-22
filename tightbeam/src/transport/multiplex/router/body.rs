@@ -492,10 +492,11 @@ impl ForwardedStream {
 mod tests {
 	use core::task::Poll;
 
-	use super::super::fixtures::{noop_cx, poll_now, FlagWake};
+	use super::super::fixtures::{noop_cx, poll_now};
 	use super::*;
 	use crate::constants::MAX_MUX_REASSEMBLY_BYTES;
 	use crate::der::Encode;
+	use crate::testing::fixtures::wake::FlagWake;
 	use crate::testing::{TestFrame, TestResult};
 	use crate::transport::TransportFailure;
 

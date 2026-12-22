@@ -61,8 +61,10 @@ pub use peer_table::{
 	AddressGroup, MemoryPeerStore, NotASocket, PeerAddress, PeerHint, PeerRecord, PeerStore, PeerTable,
 };
 pub use registry::{HiveEntry, HiveRegistry, Lease, SharedId};
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
+pub(crate) use runtime::PruneClock;
 pub use runtime::{ClusterGateway, FreshnessWindow};
-pub(crate) use runtime::{ColonyConfig, ColonyDialProtocol, PruneClock};
+pub(crate) use runtime::{ColonyConfig, ColonyDialProtocol};
 pub(crate) use servlet_registry::HiveSlate;
 pub use servlet_registry::{
 	DialTarget, PeerCaps, PeerRoute, PeerRouteInfo, PheromoneConfig, RelayRoute, RouteKind, ServletEntry,
@@ -70,6 +72,12 @@ pub use servlet_registry::{
 	DEFAULT_EVAPORATION_RATE_BPS, DEFAULT_INITIAL_PHEROMONE, DEFAULT_REINFORCEMENT_BOOST, DEFAULT_WEAKENING_PENALTY,
 };
 
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+pub use gossip::Intake;
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+pub use peer_table::{Bounds, GuardedTable, TableState};
 #[cfg(test)]
 pub(crate) use runtime::ColonyDigest;
 
@@ -444,7 +452,7 @@ impl core::fmt::Debug for ClusterTlsConfig {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
 impl ClusterTlsConfig {
 	/// The TLS material of a gateway that presents the self-signed certificate
 	/// of the fixed test key.
@@ -454,6 +462,13 @@ impl ClusterTlsConfig {
 	}
 
 	/// The TLS material of a gateway that presents `certificate` on `key`.
+	#[cfg_attr(
+		not(test),
+		expect(
+			clippy::expect_used,
+			reason = "a fixture aborts the test run on a broken fixed input"
+		)
+	)]
 	pub(crate) fn fixture_of(
 		certificate: crate::x509::Certificate,
 		key: crate::crypto::sign::ecdsa::Secp256k1SigningKey,
@@ -944,13 +959,16 @@ impl core::fmt::Debug for ClusterConfig {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
 impl ClusterConfig {
 	/// A config with every default, on [`ClusterTlsConfig::fixture`].
 	pub(crate) fn fixture() -> Self {
 		ClusterConfig::new(ClusterTlsConfig::fixture())
 	}
+}
 
+#[cfg(test)]
+impl ClusterConfig {
 	/// A colony member whose peer trust enrolls its own certificate, so it
 	/// admits a peer advertisement that it signs itself.
 	pub(crate) fn self_peering() -> Self {

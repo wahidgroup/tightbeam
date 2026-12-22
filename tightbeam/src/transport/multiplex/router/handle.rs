@@ -487,8 +487,9 @@ impl MuxHandle {
 
 	/// The state that this handle shares with the drivers of its connection,
 	/// which the rekey model reads.
-	#[cfg(all(test, feature = "testing-fdr", mux_rekey))]
-	pub(crate) fn shared(&self) -> &Arc<MuxShared> {
+	#[cfg(all(feature = "testing-fdr", mux_rekey))]
+	#[doc(hidden)]
+	pub fn shared(&self) -> &Arc<MuxShared> {
 		self.link.shared()
 	}
 

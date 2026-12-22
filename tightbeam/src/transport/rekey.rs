@@ -164,6 +164,7 @@ where
 ///
 /// - The client installs send at `RekeyAck` and receive at `RekeyDone`.
 /// - The server installs receive after a verified `RekeyAck` and send at `RekeyDone`.
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct EpochInstall {
 	/// The send-direction cipher for the next epoch, with a fresh counter.
 	pub(crate) send_cipher: SendCipher,
@@ -214,6 +215,7 @@ where
 ///
 /// It opens renewals, verifies and countersigns epoch receipts, and rotates
 /// the chain.
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct ClientRekey<P>
 where
 	P: HandshakeProvider,
@@ -366,6 +368,7 @@ struct PendingSettlement {
 ///
 /// It issues epoch receipts, settles countersignatures, records outcomes, and
 /// rotates the chain.
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct ServerRekey<P>
 where
 	P: HandshakeProvider,
@@ -563,6 +566,7 @@ pub(crate) enum RequestAnswer {
 /// It holds the fresh epoch state and, when the authorizer refused, the
 /// settlement refusal code. A verified countersignature always installs,
 /// because the chain already advanced on both endpoints.
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct ServerAckOutcome {
 	/// The fresh per-direction state for the next epoch.
 	pub(crate) install: EpochInstall,
@@ -842,16 +846,11 @@ impl RenewalHooks {
 	}
 }
 
-#[cfg(all(test, feature = "testing-fdr"))]
-mod model;
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::collections::BTreeMap;
-	use std::sync::{Mutex, PoisonError};
 
-	use crate::asn1::{AlgorithmIdentifier, AuthEnvelopedData, DigestInfo};
+	use crate::asn1::AuthEnvelopedData;
 	use crate::cms::enveloped_data::RecipientInfo;
 	use crate::crypto::aead::DirectionalCiphers;
 	use crate::crypto::cms::EnvelopeError;
@@ -864,15 +863,16 @@ mod tests {
 	use crate::crypto::sign::elliptic_curve::{PublicKey, SecretKey};
 	use crate::crypto::x509::KeyPurposes;
 	use crate::der::Encode;
-	use crate::oids::HASH_SHA3_256;
 	use crate::runtime::rt;
+	use crate::testing::fixtures::rekey::{
+		issued, rekey_parties, rekey_parties_with, sample_chain_root, sample_epoch, sample_epoch_from,
+		sample_reference, sha3_digest_info, test_identity, Parties, CLIENT_SEED, SAMPLE_BASE, SAMPLE_BUDGETS,
+		SAMPLE_CHAIN_ROOT, SAMPLE_CREDIT_UNIT, SERVER_SEED,
+	};
 	use crate::testing::{TestCertificate, TestIdentity, TestKey, TestResult};
 	use crate::transport::envelopes::MUX_APPLICATION_CODE_FLOOR;
-	use crate::transport::handshake::negotiation::{
-		AuthorizationGrant, AuthorizationRefusal, MuxBudgets, TransportOffer,
-	};
-	use crate::transport::handshake::primitives::TranscriptHash;
-	use crate::transport::handshake::tests::{fixture_handshake_secret, fixture_transcript, off_curve_point};
+	use crate::transport::handshake::negotiation::{AuthorizationGrant, AuthorizationRefusal, TransportOffer};
+	use crate::transport::handshake::tests::off_curve_point;
 	use crate::transport::handshake::{Distinct, EstablishedSession};
 	use crate::x509::Certificate;
 	use crate::TightBeamError;
@@ -891,54 +891,12 @@ mod tests {
 	/// The provider every rekey test runs under.
 	type Provider = DefaultCryptoProvider;
 
-	/// The base-secret fill of the handshake every sample epoch derives from.
-	const SAMPLE_BASE: u8 = 0x42;
-	const SAMPLE_SALT: [u8; 32] = [0x99u8; 32];
-	const SAMPLE_CHAIN_ROOT: [u8; 32] = [0x07u8; 32];
 	const SAMPLE_CLIENT_RANDOM: [u8; 32] = [0x01u8; 32];
 	const SAMPLE_SERVER_RANDOM: [u8; 32] = [0x02u8; 32];
-	const SAMPLE_BUDGETS: MuxBudgets = MuxBudgets { client_to_server: 64, server_to_client: 1024 };
-	const SAMPLE_CREDIT_UNIT: u32 = 1024;
 	const PLAINTEXT: &[u8] = b"epoch traffic";
-	/// The seed of the static key of the client of [`rekey_parties_with`].
-	const CLIENT_SEED: u8 = 0x21;
-	/// The seed of the static key of the server of [`rekey_parties_with`].
-	const SERVER_SEED: u8 = 0x22;
 	/// The seed of the key of the key-agreement certificate of
 	/// [`key_agreement_parties`].
 	const KEY_AGREEMENT_SEED: u8 = 0x32;
-
-	/// One party of a rekey: its signing identity and its static key.
-	#[derive(Clone)]
-	struct Identity {
-		signing: SigningIdentity,
-		public_key: PublicKey<Secp256k1>,
-	}
-
-	impl Identity {
-		/// The party as its peer's session records it, by the certificate it
-		/// presents.
-		fn peer(&self) -> SessionPeer {
-			let peer = SessionPeer::try_from(self.signing.certificate_arc());
-			peer.expect("a test certificate records its peer")
-		}
-	}
-
-	/// The party whose static key is the fixed key of `seed`. Each seed builds
-	/// its party once, because the rekey model builds both parties again on
-	/// each path that it replays.
-	fn test_identity(seed: u8) -> Identity {
-		static BUILT: Mutex<BTreeMap<u8, Identity>> = Mutex::new(BTreeMap::new());
-		let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
-		let identity = built.entry(seed).or_insert_with(|| {
-			let signing_key = TestKey::fixed(seed);
-			let verifying_key = *signing_key.verifying_key();
-			let signing = TestIdentity::of(&signing_key);
-			Identity { signing, public_key: PublicKey::from(verifying_key) }
-		});
-
-		identity.clone()
-	}
 
 	/// The house exchange of the tests.
 	type House = Ecdhe<Secp256k1>;
@@ -1017,11 +975,6 @@ mod tests {
 		(epoch, next, salt)
 	}
 
-	/// [`SAMPLE_CHAIN_ROOT`] as the chain hash an epoch holds.
-	fn sample_chain_root() -> TranscriptHash {
-		fixture_transcript::<Sha3_256>(SAMPLE_CHAIN_ROOT)
-	}
-
 	/// The salt of the sample randoms.
 	fn sample_salt() -> RandomsSalt {
 		RandomsSalt::new(&SAMPLE_CLIENT_RANDOM, &SAMPLE_SERVER_RANDOM)
@@ -1037,129 +990,12 @@ mod tests {
 		recv
 	}
 
-	/// Epoch 0 of a handshake whose base secret is `fill` bytes, rooted at the
-	/// sample chain root.
-	fn sample_epoch_from(fill: u8) -> EpochMaterials {
-		let secret = fixture_handshake_secret(fill);
-		let salt = KdfSalt::try_from(SAMPLE_SALT.as_slice()).expect("the sample salt meets the salt floor");
-		let epoch = EpochMaterials::derive::<DefaultCryptoProvider>(&secret, salt, sample_chain_root());
-		epoch.expect("the sample secret derives an epoch")
-	}
-
-	/// Epoch 0 of the handshake of the sample base secret.
-	fn sample_epoch() -> EpochMaterials {
-		sample_epoch_from(SAMPLE_BASE)
-	}
-
-	/// The SHA3-256 `DigestInfo` a receipt carries for `hash`.
-	fn sha3_digest_info(hash: [u8; 32]) -> DigestInfo {
-		let algorithm = AlgorithmIdentifier { oid: HASH_SHA3_256, parameters: None };
-		let digest = OctetString::new(hash).expect("32 octets fit an OCTET STRING");
-		DigestInfo { algorithm, digest }
-	}
-
-	/// The receipt of the sample handshake under `credit_unit`.
-	fn sample_reference(credit_unit: u32) -> SessionReceipt {
-		SessionReceipt {
-			transcript_hash: sha3_digest_info(SAMPLE_CHAIN_ROOT),
-			budgets: SAMPLE_BUDGETS,
-			credit_unit,
-			ancillary: None,
-		}
-	}
-
-	/// A client and a server that hold matched epoch materials, with the
-	/// identity each one signs under.
-	struct Parties {
-		client: ClientRekey<DefaultCryptoProvider>,
-		server: ServerRekey<DefaultCryptoProvider>,
-		client_identity: Identity,
-		server_identity: Identity,
-	}
-
-	/// The parties of [`rekey_parties_with`] whose client renews with the
-	/// server's signing certificate.
-	fn rekey_parties() -> Parties {
-		rekey_parties_with(SessionPeer::try_from, None)
-	}
-
-	/// The parties of [`rekey_parties`], whose client renews with the peer
-	/// `server` makes of the server's signing certificate, as a CMS client
-	/// renews with the server's key-agreement certificate beside it, and
-	/// whose server reports each outcome to `observer`.
-	fn rekey_parties_with(
-		server: impl FnOnce(Arc<Certificate>) -> Result<SessionPeer, HandshakeError>,
-		observer: Option<Arc<dyn SessionObserver>>,
-	) -> Parties {
-		let client_identity = test_identity(CLIENT_SEED);
-		let server_identity = test_identity(SERVER_SEED);
-		let reference = sample_reference(SAMPLE_CREDIT_UNIT);
-
-		let server_peer =
-			server(server_identity.signing.certificate_arc()).expect("the server certificate records its peer");
-		let server_peer = RekeyPeer::admit(&server_peer, KeyPurposes::HOUSE.server).expect("the server may renew");
-		let client_peer =
-			RekeyPeer::admit(&client_identity.peer(), KeyPurposes::HOUSE.client).expect("the client may renew");
-		let client_materials = RekeyMaterials::new(
-			sample_epoch(),
-			reference.to_owned(),
-			client_identity.signing.clone(),
-			server_peer,
-		);
-		let server_materials =
-			RekeyMaterials::new(sample_epoch(), reference, server_identity.signing.clone(), client_peer);
-
-		let client = ClientRekey::new(client_materials, None);
-		let server = ServerRekey::new(server_materials, None, observer);
-		Parties { client, server, client_identity, server_identity }
-	}
-
 	/// The parties of [`rekey_parties_with`] whose client renews as a CMS
 	/// client: with the server's signing certificate beside the key-agreement
 	/// certificate of the fixed key of [`KEY_AGREEMENT_SEED`].
 	fn key_agreement_parties() -> Parties {
 		let key_agreement = Arc::new(TestCertificate::self_signed(&TestKey::fixed(KEY_AGREEMENT_SEED)));
 		rekey_parties_with(|signing| SessionPeer::paired(signing, key_agreement), None)
-	}
-
-	impl ClientRekey<DefaultCryptoProvider> {
-		/// A client and a server that hold matched epoch materials, ready to
-		/// renew.
-		pub(crate) fn fixture_pair() -> (Self, ServerRekey<DefaultCryptoProvider>) {
-			let Parties { client, server, .. } = rekey_parties();
-			(client, server)
-		}
-
-		/// Run one renewal with `server` to completion, and return the install
-		/// of this client beside what the server made of its ack.
-		pub(crate) async fn exchange_with(
-			&mut self,
-			server: &mut ServerRekey<DefaultCryptoProvider>,
-		) -> (EpochInstall, ServerAckOutcome) {
-			let request = self.start_renewal().expect("a client with no exchange in flight starts one");
-			let response = issued(server, &request).await;
-			let answered = self.process_response(response).await;
-			let (ack, client_install) = answered.expect("the client admits the response its server signed");
-
-			let outcome = server.process_ack(ack).await;
-			(client_install, outcome.expect("the server admits the ack of its own response"))
-		}
-	}
-
-	/// The epoch receipt `server` issues for `request`, with no exchange of
-	/// `server` in flight.
-	async fn issued(
-		server: &mut ServerRekey<DefaultCryptoProvider>,
-		request: &MuxRekeyRequestPackage,
-	) -> MuxRekeyResponsePackage {
-		let answer = server
-			.process_request(request)
-			.await
-			.expect("a server admits a request of its own client");
-		match answer {
-			RequestAnswer::Issued(response) => response,
-			RequestAnswer::InFlight => panic!("a server with no exchange in flight answers a request"),
-		}
 	}
 
 	/// The parties of [`ClientRekey::fixture_pair`] in the middle of one

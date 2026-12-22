@@ -547,6 +547,7 @@ impl MuxShared {
 	/// Returns `None` when shutdown already began. The caller records
 	/// `MUX_GOAWAY_SENT` once it queued or wrote the package, so a fault the
 	/// trace injects at the record leaves the GoAway on its way.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn goaway_package(&self, reason: GoAwayReason) -> Option<GoAwayPackage> {
 		let last_peer = self.begin_shutdown()?;
 

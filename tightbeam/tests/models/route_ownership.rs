@@ -33,20 +33,19 @@
 //! wildcard, so two routes dial one endpoint exactly when their dial targets
 //! render as the same bytes.
 //!
-//! [`ServletRegistry`]: super::ServletRegistry
+//! [`ServletRegistry`]: tightbeam::colony::cluster::ServletRegistry
 
 use core::mem::{discriminant, Discriminant};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use crate::clock::UnixMillis;
-use crate::colony::cluster::peer::{AdmittedPeerAd, RelayTrail};
-use crate::colony::cluster::AdmittedDial;
-use crate::testing::fdr::{Graph, Model};
-
-use super::{
-	ClusterError, HiveSlate, PeerCaps, PheromoneConfig, RouteKind, Routes, ServletEntry, ServletRegistry, SharedId,
+use tightbeam::clock::UnixMillis;
+use tightbeam::colony::cluster::servlet_registry::{HiveSlate, Routes};
+use tightbeam::colony::cluster::{
+	AdmittedDial, AdmittedPeerAd, ClusterError, PeerCaps, PheromoneConfig, RelayTrail, RouteKind, ServletEntry,
+	ServletRegistry, SharedId,
 };
+use tightbeam::testing::fdr::{Graph, Model};
 
 /// The hives of the model. A route of the first spells the key of the first
 /// route of the first peer, and another names the socket that the first peer
@@ -293,11 +292,11 @@ impl Held {
 			rows
 		};
 
-		let orders = routes.ad_orders.iter().map(|(bucket, order)| (Arc::clone(bucket), *order));
+		let orders = routes.ad_orders().iter().map(|(bucket, order)| (Arc::clone(bucket), *order));
 		Self {
 			routes: held,
-			by_type: rows(&routes.by_type),
-			by_bucket: rows(&routes.by_bucket),
+			by_type: rows(routes.by_type()),
+			by_bucket: rows(routes.by_bucket()),
 			orders: orders.collect(),
 		}
 	}
@@ -395,8 +394,8 @@ impl Gateway {
 
 	/// The routes, the index rows, and the order ledger of the registry.
 	fn held(&self) -> Held {
-		let routes = self.registry.routes.read().expect("the model never poisons the routes");
-		Held::of(&routes)
+		let held = self.registry.read_routes(Held::of);
+		held.expect("the model never poisons the routes")
 	}
 
 	/// Takes `step` as its party does, and returns how the registry answered.

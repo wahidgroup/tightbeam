@@ -244,7 +244,14 @@ impl SessionContext {
 	}
 
 	/// A session bound to `certificate` as its authenticated peer.
-	#[cfg(all(test, feature = "colony"))]
+	#[cfg(all(any(test, feature = "testing-fdr"), feature = "colony"))]
+	#[cfg_attr(
+		not(test),
+		expect(
+			clippy::expect_used,
+			reason = "a fixture aborts the test run on a broken fixed input"
+		)
+	)]
 	pub(crate) fn for_peer(certificate: Arc<Certificate>) -> Self {
 		let peer = SessionPeer::try_from(certificate).expect("a test certificate records its peer");
 		Self { peer: Some(Arc::new(peer)), session_receipt: None }

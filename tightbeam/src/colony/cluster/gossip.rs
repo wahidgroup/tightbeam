@@ -415,6 +415,7 @@ pub struct AdmittedGossip {
 /// What a gateway does with one admitted rumor, once its journal answered for
 /// the rumor's digest.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) enum Intake<F> {
 	/// The journal already held the digest, so the gateway drops this copy.
 	Drop,
@@ -524,6 +525,7 @@ impl AdmittedGossip {
 	///
 	/// - A duplicate drops.
 	/// - A new rumor is consumed, and it refloods through `flood` by the rule of [`RumorReach::reflood`].
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn intake<F>(&self, journaled: Admission, flood: Option<F>) -> Intake<F> {
 		match journaled {
 			Admission::Duplicate => Intake::Drop,
@@ -551,6 +553,7 @@ impl AdmittedGossip {
 	/// # Errors
 	///
 	/// - [`ClusterError`] -- the errors of [`GossipJournal::record`] and [`GossipJournal::witness`].
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn journal(
 		&self,
 		journal: &dyn GossipJournal,
@@ -1586,9 +1589,6 @@ impl GossipJournal for MemoryGossipJournal {
 		Ok(())
 	}
 }
-
-#[cfg(all(test, feature = "testing-fdr"))]
-mod model;
 
 #[cfg(test)]
 mod tests {

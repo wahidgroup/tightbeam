@@ -2,6 +2,38 @@
 //!
 //! Each owner type names the material it makes, so a reader who looks for a
 //! certificate, a frame, or a key finds one place for it.
+//!
+//! The hidden submodules hold the fixtures that the unit tests of the crate
+//! share with the state models of the suite.
+
+#[cfg(all(feature = "colony", any(test, feature = "testing-fdr")))]
+#[doc(hidden)]
+pub mod gates;
+#[cfg(all(feature = "transport-cms", any(test, feature = "testing-fdr")))]
+#[doc(hidden)]
+pub mod handshake;
+#[cfg(all(
+	feature = "transport",
+	any(
+		test,
+		all(
+			feature = "testing-fdr",
+			feature = "transport-cms",
+			any(feature = "tcp", feature = "async-transport")
+		)
+	)
+))]
+#[doc(hidden)]
+pub mod io;
+#[cfg(all(feature = "colony", any(test, feature = "testing-fdr")))]
+#[doc(hidden)]
+pub mod registry;
+#[cfg(all(mux_rekey, feature = "transport-cms", any(test, feature = "testing-fdr")))]
+#[doc(hidden)]
+pub mod rekey;
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
+pub mod wake;
 
 use std::sync::Arc;
 
@@ -12,7 +44,7 @@ use crate::trace::{IntoEventLabel, TraceCollector};
 use crate::Beamable;
 use crate::{Message, TightBeamError, Version};
 
-#[cfg(all(test, host_clock))]
+#[cfg(all(any(test, feature = "testing-fdr"), host_clock))]
 use crate::clock::Clock;
 #[cfg(host_clock)]
 use crate::clock::{ManualClock, UnixMillis};
@@ -33,7 +65,7 @@ mod aead {
 	pub use crate::crypto::profiles::DefaultCryptoProvider;
 	pub use crate::runtime::rt;
 
-	#[cfg(all(test, feature = "transport"))]
+	#[cfg(all(any(test, feature = "testing-fdr"), feature = "transport"))]
 	pub use crate::crypto::aead::SessionKeys;
 }
 
@@ -103,7 +135,11 @@ mod agreement {
 use agreement::*;
 
 #[cfg(all(
-	any(test, feature = "transport-cms"),
+	any(
+		test,
+		feature = "transport-cms",
+		all(feature = "testing-fdr", feature = "colony")
+	),
 	feature = "aead",
 	feature = "signature",
 	feature = "kdf",
@@ -118,7 +154,11 @@ mod store {
 }
 
 #[cfg(all(
-	any(test, feature = "transport-cms"),
+	any(
+		test,
+		feature = "transport-cms",
+		all(feature = "testing-fdr", feature = "colony")
+	),
 	feature = "aead",
 	feature = "signature",
 	feature = "kdf",
@@ -905,7 +945,12 @@ impl TestFrame {
 	///
 	/// `rt::block_on` drives the signature, so a synchronous test reads it on
 	/// any thread.
-	#[cfg(all(test, feature = "secp256k1", feature = "signature", feature = "x509"))]
+	#[cfg(all(
+		any(test, all(feature = "testing-fdr", feature = "colony")),
+		feature = "secp256k1",
+		feature = "signature",
+		feature = "x509"
+	))]
 	pub(crate) fn signed_by(mut frame: Frame, identity: &SigningIdentity) -> Frame {
 		let signing = frame.sign_with_provider(identity);
 		crate::runtime::rt::block_on(signing).expect("the frame version carries a signature");
@@ -1149,8 +1194,9 @@ impl TestKey {
 	}
 
 	/// The keys of a client session over [`Self::insecure_directional_keys`].
-	#[cfg(all(test, feature = "transport"))]
-	pub(crate) fn insecure_client_keys() -> SessionKeys {
+	#[cfg(all(any(test, feature = "testing-fdr"), feature = "transport"))]
+	#[doc(hidden)]
+	pub fn insecure_client_keys() -> SessionKeys {
 		SessionKeys::for_client(Self::insecure_directional_keys())
 	}
 
@@ -1223,7 +1269,12 @@ impl TestCertificate {
 	/// # Security
 	///
 	/// The key is public, so every signature it makes is forgeable.
-	#[cfg(all(test, feature = "secp256k1", feature = "signature", feature = "x509"))]
+	#[cfg(all(
+		any(test, all(feature = "testing-fdr", feature = "colony")),
+		feature = "secp256k1",
+		feature = "signature",
+		feature = "x509"
+	))]
 	pub(crate) fn insecure_fixed() -> Certificate {
 		TestCertificate::self_signed(&TestKey::insecure_fixed_signing())
 	}
@@ -1235,7 +1286,12 @@ impl TestCertificate {
 	/// # Security
 	///
 	/// The key is public, so every signature it makes is forgeable.
-	#[cfg(all(test, feature = "secp256k1", feature = "signature", feature = "x509"))]
+	#[cfg(all(
+		any(test, all(feature = "testing-fdr", feature = "colony")),
+		feature = "secp256k1",
+		feature = "signature",
+		feature = "x509"
+	))]
 	pub(crate) fn insecure_fixed_negation() -> Certificate {
 		let negation = TestKey::negation_of(&TestKey::insecure_fixed_signing());
 		TestCertificate::self_signed(&negation)
@@ -1738,32 +1794,33 @@ impl TestCertificate {
 /// The manual clocks of the tests, each of which moves only when its test
 /// advances it.
 #[cfg(host_clock)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct TestClock;
 
 #[cfg(host_clock)]
 impl TestClock {
 	/// The Unix time that [`Self::manual`] starts at (2023-11-14), inside the
 	/// fixed test validity window.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "testing-fdr"))]
 	pub(crate) const START: UnixMillis = UnixMillis::new(1_700_000_000_000);
 
 	/// A manual clock at [`Self::START`].
-	#[cfg(test)]
-	pub(crate) fn manual() -> Arc<ManualClock> {
+	#[cfg(any(test, feature = "testing-fdr"))]
+	pub fn manual() -> Arc<ManualClock> {
 		Arc::new(ManualClock::at(Self::START))
 	}
 
 	/// A manual clock at the Unix epoch, for a fixture that states its
 	/// instants as small counts of milliseconds.
-	#[cfg(all(test, feature = "colony"))]
+	#[cfg(all(any(test, feature = "testing-fdr"), feature = "colony"))]
 	pub(crate) fn epoch() -> Arc<ManualClock> {
 		Arc::new(ManualClock::at(UnixMillis::new(0)))
 	}
 
 	/// `clock` as the erased handle that a store, a gate, or a trace builds
 	/// on.
-	#[cfg(test)]
-	pub(crate) fn erased<C: Clock + 'static>(clock: &Arc<C>) -> Arc<dyn Clock> {
+	#[cfg(any(test, feature = "testing-fdr"))]
+	pub fn erased<C: Clock + 'static>(clock: &Arc<C>) -> Arc<dyn Clock> {
 		Arc::clone(clock) as Arc<dyn Clock>
 	}
 
@@ -1877,7 +1934,11 @@ impl TestAttributes {
 /// The house trust stores of the tests, each under the default secp256k1
 /// policy and the house curves.
 #[cfg(all(
-	any(test, feature = "transport-cms"),
+	any(
+		test,
+		feature = "transport-cms",
+		all(feature = "testing-fdr", feature = "colony")
+	),
 	feature = "aead",
 	feature = "signature",
 	feature = "kdf",
@@ -1886,7 +1947,11 @@ impl TestAttributes {
 pub(crate) struct TestStore;
 
 #[cfg(all(
-	any(test, feature = "transport-cms"),
+	any(
+		test,
+		feature = "transport-cms",
+		all(feature = "testing-fdr", feature = "colony")
+	),
 	feature = "aead",
 	feature = "signature",
 	feature = "kdf",
@@ -1902,7 +1967,7 @@ impl TestStore {
 
 	/// A house store that holds `certificates` and consults no revocation
 	/// list.
-	#[cfg(test)]
+	#[cfg(any(test, all(feature = "testing-fdr", feature = "colony")))]
 	pub(crate) fn holding(certificates: impl IntoIterator<Item = Certificate>) -> CertificateTrustStore {
 		TestStore::revoking(certificates, NoRevocation)
 	}
@@ -2301,8 +2366,9 @@ impl TestRumor {
 
 	/// The [`Self::application`] rumor of the payload `[1, 2, 3]`, issued at
 	/// order 1,000.
-	#[cfg(test)]
-	pub(crate) fn fixed() -> Frame {
+	#[cfg(any(test, feature = "testing-fdr"))]
+	#[doc(hidden)]
+	pub fn fixed() -> Frame {
 		TestRumor::application(1_000, [1, 2, 3])
 	}
 
@@ -2976,7 +3042,7 @@ pub(crate) fn poison_write<T: ?Sized>(lock: &std::sync::RwLock<T>) {
 }
 
 /// `bytes` with the lowest bit of its last octet flipped.
-#[cfg(test)]
+#[cfg(any(test, all(feature = "testing-fdr", feature = "colony")))]
 pub(crate) fn flip_last(bytes: impl AsRef<[u8]>) -> Vec<u8> {
 	let mut flipped = bytes.as_ref().to_vec();
 	let last = flipped.last_mut().expect("the bytes hold an octet");
