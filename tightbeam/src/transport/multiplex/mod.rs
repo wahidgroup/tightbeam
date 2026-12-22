@@ -58,13 +58,14 @@ use futures::future::ready;
 pub use router::Expiry;
 #[cfg(feature = "colony")]
 pub(crate) use router::RelayFailure;
+#[cfg(all(feature = "testing-fdr", any(feature = "tokio", feature = "async-transport")))]
+#[doc(hidden)]
+pub use router::{BudgetStanding, InFlight, InFlightSet, PeerStream, Pulse};
 #[cfg(any(feature = "tokio", feature = "async-transport"))]
 pub use router::{
 	BufferedGrantor, MuxHandle, MuxReaderDriver, MuxResponder, MuxTransport, MuxWriterDriver, ReplySink, RequestSink,
 	StreamBody,
 };
-#[cfg(all(test, feature = "testing-fdr", mux_rekey))]
-pub(crate) use router::{FlagWake, Parked};
 #[cfg(feature = "tokio")]
 pub use router::{MuxDrivers, SpawnedMux};
 #[cfg(all(feature = "testing", any(feature = "tokio", feature = "async-transport")))]
@@ -297,6 +298,7 @@ pub enum MuxRole {
 #[cfg(any(feature = "tokio", feature = "async-transport"))]
 impl MuxRole {
 	/// The first stream ID that a connection of this role allocates.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) const fn first_local_stream_id(self) -> u32 {
 		match self {
 			MuxRole::Client => 1,

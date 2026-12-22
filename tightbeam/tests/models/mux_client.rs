@@ -23,15 +23,14 @@
 //!   no more streams live than the cap, and a connection that admits streams
 //!   and holds no live stream admits a reservation.
 
-use core::task::{Context, Poll, Waker};
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Poll, Waker};
 use std::sync::Arc;
-use std::task::Wake;
 
 use futures::channel::{mpsc, oneshot};
 use tightbeam::constants::DEFAULT_HOP_BUDGET;
 use tightbeam::policy::TransitStatus;
 use tightbeam::testing::fdr::{Completion, Graph, Model};
+use tightbeam::testing::fixtures::wake::{FlagWake, Parked};
 use tightbeam::transport::envelopes::{
 	GoAwayReason, MuxDataPackage, MuxStreamKind, ResponsePackage, TransportEnvelope,
 };
@@ -45,8 +44,7 @@ use tightbeam::TightBeamError;
 use crate::common::result::TestResult;
 use crate::common::security::expectation_failure;
 use crate::common::transport::{establish_mutual_transports, MutualSessionHooks};
-
-use super::common::chunked_offer;
+use crate::transport::multiplex::common::chunked_offer;
 
 /// The streams of one model connection.
 const STREAMS: usize = 2;
@@ -173,40 +171,6 @@ impl Step {
 	}
 }
 
-/// The flag of one parked party, which its waker sets.
-#[derive(Default)]
-struct WakeFlag(AtomicBool);
-
-impl Wake for WakeFlag {
-	fn wake(self: Arc<Self>) {
-		self.0.store(true, Ordering::SeqCst);
-	}
-}
-
-/// A party parked on a poll, with the waker that it parked under.
-struct Parked {
-	flag: Arc<WakeFlag>,
-	waker: Waker,
-}
-
-impl Parked {
-	fn new() -> Self {
-		let flag = Arc::new(WakeFlag::default());
-		let waker = Waker::from(Arc::clone(&flag));
-		Self { flag, waker }
-	}
-
-	/// A poll context over the waker of this party.
-	fn cx(&self) -> Context<'_> {
-		Context::from_waker(&self.waker)
-	}
-
-	/// Whether the waker of this party fired.
-	fn woken(&self) -> bool {
-		self.flag.0.load(Ordering::SeqCst)
-	}
-}
-
 /// Where one stream of the model stands.
 enum Stream {
 	/// No caller asked for it.
@@ -247,7 +211,7 @@ impl Closer {
 	/// The waker that the trailer parked on at its last poll.
 	fn waker(&self) -> Option<&Waker> {
 		match self {
-			Self::Waiting(parked) => Some(&parked.waker),
+			Self::Waiting(parked) => Some(parked.waker()),
 			Self::Idle | Self::Owed | Self::Ended => None,
 		}
 	}
@@ -260,7 +224,7 @@ fn waits(parked: &Option<Parked>) -> bool {
 
 /// The waker of the party that `parked` holds.
 fn waker_of(parked: &Option<Parked>) -> Option<&Waker> {
-	parked.as_ref().map(|parked| &parked.waker)
+	parked.as_ref().map(Parked::waker)
 }
 
 /// One connection that the search drives through a path of steps.
@@ -410,7 +374,7 @@ impl Connection {
 			hops_remaining: DEFAULT_HOP_BUDGET,
 		};
 
-		let parked = Parked::new();
+		let parked = FlagWake::parked();
 		// The session is unmetered, so the admission parks across a renewal and
 		// debits nothing.
 		let admitted = self.shared.poll_admit_debit(0, false, &mut parked.cx());
@@ -475,7 +439,7 @@ impl Connection {
 
 		let package = MuxDataPackage::new(id, true, vec![0u8]).expect("a one octet chunk encodes");
 		let mut envelope = Some(TransportEnvelope::from(package));
-		let parked = Parked::new();
+		let parked = FlagWake::parked();
 		let sent = self
 			.shared
 			.poll_send_enqueue(id, &mut self.outbound, &mut envelope, &mut parked.cx());
@@ -509,7 +473,7 @@ impl Connection {
 			return;
 		};
 
-		let parked = Parked::new();
+		let parked = FlagWake::parked();
 		self.closer = match self.shared.poll_add_send_records(id, 1, &mut parked.cx()) {
 			Poll::Ready(Ok(())) => Closer::Owed,
 			Poll::Ready(Err(_)) => Closer::Ended,
@@ -584,7 +548,7 @@ impl Connection {
 			return;
 		}
 
-		let parked = Parked::new();
+		let parked = FlagWake::parked();
 		if self.shared.poll_ack_due(&parked.cx()) {
 			self.shared.mark_ack_written();
 			self.holds_ack = false;

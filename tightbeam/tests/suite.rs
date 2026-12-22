@@ -43,6 +43,10 @@ mod scenario_verdict;
 #[cfg(feature = "testing-fdr")]
 mod fdr;
 
+// The state models, which the house checker reads.
+#[cfg(feature = "testing-fdr")]
+mod models;
+
 // The integration tests of timing verification.
 #[cfg(all(feature = "testing-timing", feature = "testing-fdr"))]
 mod timing;

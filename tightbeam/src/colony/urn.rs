@@ -479,8 +479,9 @@ impl ServletTypeKey {
 	/// [`ColonyNamespace::servlet_type_key`], which proves that the URN is a
 	/// bare servlet type in this colony. Registry fixtures test the map and
 	/// skip the parse, so they name their rows directly.
-	#[cfg(test)]
-	pub(crate) fn from_route_bytes(bytes: impl Into<Vec<u8>>) -> Self {
+	#[cfg(any(test, feature = "testing-fdr"))]
+	#[doc(hidden)]
+	pub fn from_route_bytes(bytes: impl Into<Vec<u8>>) -> Self {
 		Self(bytes.into())
 	}
 }
@@ -515,21 +516,39 @@ impl ColonyNamespace {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
 impl ColonyNamespace {
 	/// The servlet type `name` in the default namespace.
-	pub(crate) fn servlet_fixture(name: impl AsRef<str>) -> Urn<'static> {
+	#[cfg_attr(
+		not(test),
+		expect(
+			clippy::expect_used,
+			reason = "a fixture aborts the test run on a broken fixed input"
+		)
+	)]
+	pub fn servlet_fixture(name: impl AsRef<str>) -> Urn<'static> {
 		let minted = ColonyNamespace::default().servlet(name);
 		minted.expect("a fixture name satisfies the mint grammar")
 	}
 
 	/// The instance of the servlet type `name` at `locator`, in the default
 	/// namespace.
+	#[cfg_attr(
+		not(test),
+		expect(
+			clippy::expect_used,
+			reason = "a fixture aborts the test run on a broken fixed input"
+		)
+	)]
 	pub(crate) fn instance_fixture(name: impl AsRef<str>, locator: impl AsRef<str>) -> Urn<'static> {
 		let minted = ColonyNamespace::servlet_fixture(name).servlet_instance(locator);
 		minted.expect("a fixture locator satisfies the mint grammar")
 	}
+}
 
+#[cfg(test)]
+impl ColonyNamespace {
 	/// The hive at `locator` in the default namespace.
 	pub(crate) fn hive_fixture(locator: impl AsRef<str>) -> Urn<'static> {
 		let minted = ColonyNamespace::default().hive(locator);

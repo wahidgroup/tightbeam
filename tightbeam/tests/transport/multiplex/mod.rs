@@ -15,7 +15,7 @@ const MUX_OPEN_WIRE_DER: [u8; 17] = [
 ];
 
 #[cfg(feature = "transport-multiplex")]
-mod common;
+pub(crate) mod common;
 
 #[cfg(feature = "transport-multiplex")]
 mod streams;
@@ -37,8 +37,5 @@ mod rekey;
 
 #[cfg(feature = "transport-multiplex")]
 mod streaming;
-
-#[cfg(all(feature = "transport-multiplex", feature = "testing-fdr", mux_rekey))]
-mod model;
 
 mod wire;

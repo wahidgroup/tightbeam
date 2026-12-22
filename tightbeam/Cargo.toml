@@ -72,6 +72,9 @@ zstd-safe = { workspace = true, optional = true }
 afl = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
 
+## Model dependencies
+visibility = { workspace = true, optional = true }
+
 [dev-dependencies]
 # The dev feature set leaves `rayon` off, so `cargo test` runs the suite with
 # the sequential FDR walk and `--all-features` runs it with the parallel one.
@@ -94,6 +97,7 @@ p384 = { workspace = true }
 p521 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 trybuild = { workspace = true }
+visibility = { workspace = true }
 x25519-dalek = { workspace = true }
 
 # `make loom` builds the library tests under `--cfg tightbeam_loom`, where the
@@ -178,7 +182,7 @@ colony = [
 ]
 testing = ["std", "transport"]
 testing-csp = ["testing"]
-testing-fdr = ["testing", "testing-csp"]
+testing-fdr = ["testing", "testing-csp", "dep:visibility"]
 testing-timing = ["testing", "testing-csp", "time", "instrument"]
 testing-schedulability = ["testing", "testing-timing"]
 testing-fault = ["testing", "testing-fdr"]

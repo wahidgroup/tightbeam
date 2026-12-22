@@ -401,6 +401,7 @@ mod tests {
 	use crate::der::asn1::ObjectIdentifier;
 	use crate::der::{ErrorKind, Tag};
 	use crate::oids::{AUTH_ENVELOPED_DATA, HANDSHAKE_TRANSCRIPT_HASH, SIGNED_DATA};
+	use crate::testing::fixtures::handshake::*;
 	use crate::testing::fixtures::{der_round_trip, write_interop_samples, KekOpening, TestEnvelope};
 	use crate::testing::{unhex, SeededStream, TestResult};
 	use crate::transport::envelopes::TransportEnvelope;

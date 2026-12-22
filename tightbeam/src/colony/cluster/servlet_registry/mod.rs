@@ -9,9 +9,6 @@ mod entry;
 mod index;
 mod select;
 
-#[cfg(all(test, feature = "testing-fdr"))]
-mod model;
-
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +26,7 @@ pub(crate) use entry::RoutePlane;
 
 pub(super) use super::error::ClusterError;
 pub(super) use super::SharedId;
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) use config::HiveSlate;
 pub use config::{
 	PeerCaps, PheromoneConfig, DEFAULT_ABANDONMENT_LIMIT, DEFAULT_EVAPORATION_INTERVAL_SECS,
@@ -79,6 +77,7 @@ struct Bucket<'a> {
 /// A route key appears in `entries` and in exactly the index rows its entry
 /// declares. One lock covers them all, so a slate swap is atomic and a reader
 /// sees index rows that name only entries the map holds (CWE-362).
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(super) struct Routes {
 	entries: HashMap<SharedId, Installed>,
 	by_type: HashMap<SharedId, Vec<SharedId>>,
@@ -87,6 +86,27 @@ pub(super) struct Routes {
 	/// The clock that the order ledger prunes at, by the rules of
 	/// [`PruneClock`], with the window that it keeps a tombstone for.
 	ad_clock: PruneClock,
+}
+
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl Routes {
+	/// The route keys of each servlet type, which the route ownership model
+	/// reads.
+	pub fn by_type(&self) -> &HashMap<SharedId, Vec<SharedId>> {
+		&self.by_type
+	}
+
+	/// The route keys of each bucket, which the route ownership model reads.
+	pub fn by_bucket(&self) -> &HashMap<SharedId, Vec<SharedId>> {
+		&self.by_bucket
+	}
+
+	/// The last admitted advertisement order of each bucket, which the route
+	/// ownership model reads.
+	pub fn ad_orders(&self) -> &HashMap<SharedId, UnixMillis> {
+		&self.ad_orders
+	}
 }
 
 impl Routes {
@@ -313,6 +333,8 @@ impl Routes {
 		self.entries.get(address).map(|installed| &installed.entry)
 	}
 
+	/// Each route that the registry holds.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(super) fn values(&self) -> impl Iterator<Item = &Arc<ServletEntry>> {
 		self.entries.values().map(|installed| &installed.entry)
 	}
@@ -547,6 +569,7 @@ struct KindCaps {
 /// A refresh of a route the bucket held is neither an install nor a
 /// withdrawal, so each count names a change of routes alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct SlateChange {
 	/// The count of routes the bucket held before the swap.
 	held: usize,
@@ -591,6 +614,21 @@ pub struct ServletRegistry {
 	pub(super) config: PheromoneConfig,
 }
 
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl ServletRegistry {
+	/// Runs `view` over the routes of the registry under their lock, as the
+	/// route ownership model reads them.
+	///
+	/// # Errors
+	///
+	/// - [`ClusterError::LockPoisoned`] -- a panic poisoned the lock.
+	pub fn read_routes<T>(&self, view: impl FnOnce(&Routes) -> T) -> Result<T, ClusterError> {
+		let routes = self.routes.read()?;
+		Ok(view(&routes))
+	}
+}
+
 impl ServletRegistry {
 	/// Creates a registry that scores on `config` and measures tombstones,
 	/// route installs, and relay-trail age on `clock`.
@@ -613,19 +651,23 @@ impl ServletRegistry {
 	}
 }
 
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
+impl ServletRegistry {
+	/// A registry on the default pheromone settings and a manual clock at the
+	/// Unix epoch, which holds no route. The fixture advertisements state
+	/// small orders, which that clock holds fresh.
+	pub fn fixture() -> Self {
+		let clock = crate::testing::fixtures::TestClock::epoch();
+		ServletRegistry::new(PheromoneConfig::default(), clock)
+	}
+}
+
 #[cfg(test)]
 impl ServletRegistry {
 	/// Poisons the route lock, as a thread that panicked under the guard
 	/// leaves it.
 	pub(crate) fn poison_routes(&self) {
 		crate::testing::fixtures::poison_write(&self.routes);
-	}
-
-	/// A registry on the default pheromone settings and a manual clock at the
-	/// Unix epoch, which holds no route. The fixture advertisements state
-	/// small orders, which that clock holds fresh.
-	pub(crate) fn fixture() -> Self {
-		let clock = crate::testing::fixtures::TestClock::epoch();
-		ServletRegistry::new(PheromoneConfig::default(), clock)
 	}
 }

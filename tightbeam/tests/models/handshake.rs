@@ -1,8 +1,7 @@
 //! The step order of a handshake, which the house checker reads as a model.
 //!
-//! The model is the state graph of one client and one server
-//! [`Handshake`](super::Handshake) of one flow, over the fixture identities of
-//! the handshake tests:
+//! The model is the state graph of one client and one server [`Handshake`] of
+//! one flow, over the fixture identities of the handshake tests:
 //!
 //! - From each state it reaches, a search calls each step of each role.
 //! - A step of a leg reads one message: the opening, the reply, or the
@@ -22,18 +21,22 @@
 //! - A role that completed or failed takes no later step, so one handshake
 //!   derives at most one session for each role.
 //! - The sessions of the two roles hold one pair of keys: a record that one role seals, the other role opens.
+//!
+//! [`Handshake`]: tightbeam::transport::handshake::Handshake
 
 use core::hash::{Hash, Hasher};
 use core::mem;
 
-use crate::der::Encode;
-use crate::runtime::rt;
-use crate::testing::fdr::{Graph, Model};
-use crate::testing::TestResult;
-use crate::transport::handshake::tests::{over_each_flow, pair, TestClient, TestFlow, TestServer};
-use crate::transport::handshake::{
+use tightbeam::der::Encode;
+use tightbeam::over_each_flow;
+use tightbeam::runtime::rt;
+use tightbeam::testing::fdr::{Graph, Model};
+use tightbeam::testing::fixtures::handshake::{pair, FlowEndpoints, TestClient, TestServer};
+use tightbeam::transport::handshake::{
 	EstablishedSession, HandshakeError, HandshakeMessage, HandshakePhase, PeerAuthentication,
 };
+
+use crate::common::result::TestResult;
 
 /// The most states that the search finds before it fails.
 const MAX_STATES: usize = 2_000;
@@ -207,7 +210,7 @@ impl Facts {
 
 /// One client and one server of flow `F`, the messages they sent, and the
 /// sessions they completed.
-struct Exchange<F: TestFlow> {
+struct Exchange<F: FlowEndpoints> {
 	client: TestClient<F>,
 	server: TestServer<F>,
 	opening: Option<HandshakeMessage>,
@@ -221,7 +224,7 @@ struct Exchange<F: TestFlow> {
 	keys_agree: Option<bool>,
 }
 
-impl<F: TestFlow> Exchange<F> {
+impl<F: FlowEndpoints> Exchange<F> {
 	/// A fresh client and a fresh server under mutual authentication, beside
 	/// the stray reply `stray`.
 	fn fresh(stray: &HandshakeMessage) -> Self {
@@ -309,7 +312,7 @@ impl<F: TestFlow> Exchange<F> {
 	}
 }
 
-impl<F: TestFlow> Model for Exchange<F> {
+impl<F: FlowEndpoints> Model for Exchange<F> {
 	type Step = Step;
 	type Reached = Facts;
 	type Facts = Facts;
@@ -349,14 +352,14 @@ impl<F: TestFlow> Model for Exchange<F> {
 
 /// The reply that a fresh handshake of flow `F` sends, which the handshake
 /// of the model never asked for.
-fn stray_reply<F: TestFlow>() -> HandshakeMessage {
+fn stray_reply<F: FlowEndpoints>() -> HandshakeMessage {
 	let (mut client, mut server) = pair::<F>(PeerAuthentication::mutual_by_expiry());
 	let opening = client.start().expect("a fresh client builds its opening");
 	rt::block_on(server.reply(opening)).expect("a fresh server answers an opening")
 }
 
 /// The graph of the handshake of flow `F`.
-fn graph<F: TestFlow>() -> Graph<Exchange<F>> {
+fn graph<F: FlowEndpoints>() -> Graph<Exchange<F>> {
 	let stray = stray_reply::<F>();
 	Graph::search(|| Exchange::<F>::fresh(&stray), MAX_STATES)
 }
@@ -364,7 +367,7 @@ fn graph<F: TestFlow>() -> Graph<Exchange<F>> {
 /// The search reaches two completed roles, a spent role of each side, and a
 /// step on which the stray reply spends each role from its exchanging phase,
 /// so no property holds for want of its hazard.
-async fn the_handshake_model_reaches_each_hazard<F: TestFlow>() -> TestResult {
+async fn the_handshake_model_reaches_each_hazard<F: FlowEndpoints>() -> TestResult {
 	let graph = graph::<F>();
 	let states = graph.states();
 	let completed = states.iter().any(|state| state.keys_agree.is_some());
@@ -388,7 +391,7 @@ async fn the_handshake_model_reaches_each_hazard<F: TestFlow>() -> TestResult {
 /// A step that the phase does not refuse begins only from the phase that
 /// admits it. The ledger reads each step, so a step that keeps every other
 /// fact counts too.
-async fn the_handshake_model_begins_each_step_from_the_phase_that_admits_it<F: TestFlow>() -> TestResult {
+async fn the_handshake_model_begins_each_step_from_the_phase_that_admits_it<F: FlowEndpoints>() -> TestResult {
 	let graph = graph::<F>();
 	let out_of_order = |state: &Facts| state.ledgers.0.out_of_order || state.ledgers.1.out_of_order;
 
@@ -398,7 +401,7 @@ async fn the_handshake_model_begins_each_step_from_the_phase_that_admits_it<F: T
 }
 
 /// A step that the phase refuses leaves the phase as it was.
-async fn the_handshake_model_keeps_the_phase_of_a_refused_step<F: TestFlow>() -> TestResult {
+async fn the_handshake_model_keeps_the_phase_of_a_refused_step<F: FlowEndpoints>() -> TestResult {
 	let graph = graph::<F>();
 	let moved = |state: &Facts| state.ledgers.0.refusal_moved || state.ledgers.1.refusal_moved;
 
@@ -408,7 +411,7 @@ async fn the_handshake_model_keeps_the_phase_of_a_refused_step<F: TestFlow>() ->
 }
 
 /// A step that began and failed leaves its role spent.
-async fn the_handshake_model_spends_a_role_whose_step_failed<F: TestFlow>() -> TestResult {
+async fn the_handshake_model_spends_a_role_whose_step_failed<F: FlowEndpoints>() -> TestResult {
 	let graph = graph::<F>();
 	let live = |state: &&Facts| state.ledgers.0.failure_live || state.ledgers.1.failure_live;
 
@@ -419,7 +422,7 @@ async fn the_handshake_model_spends_a_role_whose_step_failed<F: TestFlow>() -> T
 
 /// A role that completed or failed takes no later step, so a handshake
 /// derives at most one session for each role.
-async fn the_handshake_model_ends_each_role_once<F: TestFlow>() -> TestResult {
+async fn the_handshake_model_ends_each_role_once<F: FlowEndpoints>() -> TestResult {
 	let graph = graph::<F>();
 	let states = graph.states();
 	let twice = |state: &&Facts| state.ledgers.0.completed_after_end || state.ledgers.1.completed_after_end;
@@ -436,7 +439,7 @@ async fn the_handshake_model_ends_each_role_once<F: TestFlow>() -> TestResult {
 }
 
 /// The sessions of the two roles hold one pair of keys.
-async fn the_handshake_model_agrees_one_pair_of_keys<F: TestFlow>() -> TestResult {
+async fn the_handshake_model_agrees_one_pair_of_keys<F: FlowEndpoints>() -> TestResult {
 	let graph = graph::<F>();
 	let disagree = graph.states().iter().any(|state| state.keys_agree == Some(false));
 	assert!(!disagree);

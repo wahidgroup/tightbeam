@@ -731,19 +731,12 @@ impl ServletEntry {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
 impl ServletEntry {
-	/// Returns this entry with `trials` consecutive failures counted, so a
-	/// test can start at a count no test run of failures reaches, such as
-	/// `u32::MAX`.
-	pub(super) fn with_trials(self, trials: u32) -> Self {
-		self.trial_count.store(trials, Ordering::Relaxed);
-		self
-	}
-
 	/// The route of `servlet_type` that the peer `peer` advertises at the
 	/// fixture socket `dial`, at the default pheromone and abandonment limit.
-	pub(crate) fn peer_fixture(servlet_type: impl AsRef<[u8]>, peer: impl AsRef<[u8]>, dial: impl AsRef<str>) -> Self {
+	pub fn peer_fixture(servlet_type: impl AsRef<[u8]>, peer: impl AsRef<[u8]>, dial: impl AsRef<str>) -> Self {
 		let route = PeerRoute {
 			peer_id: Arc::from(peer.as_ref()),
 			servlet_type: Arc::from(servlet_type.as_ref()),
@@ -756,11 +749,7 @@ impl ServletEntry {
 	/// The route of `servlet_type` at `address` that the hive `hive`
 	/// registers under the fixture signer, at the default pheromone and
 	/// abandonment limit.
-	pub(crate) fn local_fixture(
-		address: impl AsRef<[u8]>,
-		servlet_type: impl AsRef<[u8]>,
-		hive: impl AsRef<[u8]>,
-	) -> Self {
+	pub fn local_fixture(address: impl AsRef<[u8]>, servlet_type: impl AsRef<[u8]>, hive: impl AsRef<[u8]>) -> Self {
 		use std::sync::OnceLock;
 
 		use crate::colony::protocol::ServletInfo;
@@ -776,6 +765,17 @@ impl ServletEntry {
 		};
 
 		ServletEntry::local(route, super::DEFAULT_INITIAL_PHEROMONE, super::DEFAULT_ABANDONMENT_LIMIT)
+	}
+}
+
+#[cfg(test)]
+impl ServletEntry {
+	/// Returns this entry with `trials` consecutive failures counted, so a
+	/// test can start at a count no test run of failures reaches, such as
+	/// `u32::MAX`.
+	pub(super) fn with_trials(self, trials: u32) -> Self {
+		self.trial_count.store(trials, Ordering::Relaxed);
+		self
 	}
 
 	/// Returns this entry with an abandonment limit of `limit` failures.

@@ -13,20 +13,21 @@
 //! The property holds over every state: no round runs at or past the deadline
 //! that the first round of its handshake set, so a slow peer cannot stretch
 //! the handshake by one allowance per round.
+//!
+//! [`SessionState`]: tightbeam::transport::state::SessionState
 
 use core::time::Duration;
 use std::sync::Arc;
 
-use crate::clock::{Clock, MonotonicInstant};
-use crate::constants::DEFAULT_MAX_ENCRYPTED_ENVELOPE;
-use crate::runtime::rt;
-use crate::testing::fdr::{Graph, Model};
-use crate::testing::TestKey;
-use crate::transport::handshake::{BoxedServerHandshake, EstablishedSession, HandshakeMessage};
-use crate::transport::io::probes::{handshake_round, CountingServer, StreamProbe};
-use crate::transport::{EncryptedMessageIO, TransportError, TransportLimits};
-
-use super::{ServerHandshakeSlot, SessionPhase};
+use tightbeam::clock::{Clock, MonotonicInstant};
+use tightbeam::constants::DEFAULT_MAX_ENCRYPTED_ENVELOPE;
+use tightbeam::runtime::rt;
+use tightbeam::testing::fdr::{Graph, Model};
+use tightbeam::testing::fixtures::io::{handshake_round, CountingServer, StreamProbe};
+use tightbeam::testing::TestKey;
+use tightbeam::transport::handshake::{BoxedServerHandshake, EstablishedSession, HandshakeMessage};
+use tightbeam::transport::state::{ServerHandshakeSlot, SessionPhase};
+use tightbeam::transport::{EncryptedMessageIO, TransportError, TransportLimits};
 
 /// The span of one tick of the clock.
 const TICK: Duration = Duration::from_secs(5);

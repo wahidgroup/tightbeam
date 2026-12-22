@@ -53,6 +53,7 @@ pub struct PheromoneConfig {
 /// `hive_id` on each entry and admits only a locator that names its own
 /// address, so each entry names that hive as owner and dials the address its
 /// identity claims (CWE-639).
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct HiveSlate {
 	hive_id: SharedId,
 	entries: Vec<ServletEntry>,
@@ -72,8 +73,8 @@ impl HiveSlate {
 
 	/// A slate of already built entries, for tests that seed a registry
 	/// with routes the fixtures name directly.
-	#[cfg(test)]
-	pub(super) fn of(hive_id: impl AsRef<[u8]>, entries: impl IntoIterator<Item = ServletEntry>) -> Self {
+	#[cfg(any(test, feature = "testing-fdr"))]
+	pub fn of(hive_id: impl AsRef<[u8]>, entries: impl IntoIterator<Item = ServletEntry>) -> Self {
 		let hive_id = hive_id.as_ref();
 		Self { hive_id: Arc::from(hive_id), entries: entries.into_iter().collect() }
 	}

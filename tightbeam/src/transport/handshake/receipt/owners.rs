@@ -358,10 +358,9 @@ mod tests {
 	use super::*;
 	use crate::crypto::profiles::DefaultCryptoProvider;
 	use crate::crypto::x509::KeyPurposes;
+	use crate::testing::fixtures::handshake::fixture_handshake_secret;
 	use crate::testing::{TestIdentity, TestKey, TestResult};
-	use crate::transport::handshake::tests::{
-		budget_offer, fixture_handshake_secret, fixture_transcript_hash, TEST_BUDGETS,
-	};
+	use crate::transport::handshake::tests::{budget_offer, fixture_transcript_hash, TEST_BUDGETS};
 
 	/// An accept that grants the test budgets.
 	fn budget_accept() -> TransportAccept {

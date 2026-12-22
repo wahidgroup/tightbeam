@@ -1,7 +1,10 @@
 //! Shared test utilities for handshake protocol tests.
 //!
-//! It holds the fixtures, functions, and data structures that every handshake
-//! test module shares, so each setup has one home.
+//! It holds the fixtures that the handshake test modules share with each
+//! other. The fixtures that they share with the handshake model sit in
+//! `crate::testing::fixtures::handshake`.
+
+pub use crate::testing::fixtures::{TestCertificate, TestCertificateChain};
 
 #[cfg(not(feature = "std"))]
 extern crate alloc;
@@ -10,7 +13,6 @@ use alloc::sync::Arc;
 
 use core::str::FromStr;
 use core::time::Duration;
-use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +23,7 @@ use crate::cms::signed_data::{CertificateSet, SignerInfo};
 use crate::constants::{TIGHTBEAM_C2S_KDF_INFO, TIGHTBEAM_S2C_KDF_INFO};
 use crate::crypto::aead::{DirectionalCiphers, RecordDirection, RecvCipher, RuntimeAead};
 use crate::crypto::cms::{AuthEnvelopedData, Opener};
-use crate::crypto::hash::{Digest, Sha3_256, Sha3_512};
+use crate::crypto::hash::{Sha3_256, Sha3_512};
 use crate::crypto::kdf::{KdfFunction, KdfSalt};
 use crate::crypto::key::{KeyBackend, KeyError, SigningKeyProvider};
 use crate::crypto::profiles::{DefaultCryptoProvider, KdfProvider, Kek, SecurityProfileDesc};
@@ -36,17 +38,19 @@ use crate::crypto::x509::attr::{Attribute, Attributes};
 use crate::crypto::x509::error::CertificateValidationError;
 use crate::crypto::x509::policy::{CertificateValidation, RuntimeCertificatePinning};
 use crate::crypto::x509::store::RevocationChecker;
-use crate::crypto::x509::utils::Skid;
 use crate::crypto::x509::{KeyPurposes, PeerCertificate};
 use crate::der::asn1::BitString;
 use crate::der::asn1::GeneralizedTime;
 use crate::der::asn1::{Any as AnyValue, ContextSpecificRef, ObjectIdentifier, PrintableString, SetOfVec};
-use crate::der::oid::AssociatedOid;
 use crate::der::{Decode, Encode, EncodeValue, TagMode, TagNumber, Tagged};
 use crate::marker::MaybeSendFuture;
-use crate::oids::{AES_128_GCM, DATA, HASH_SHA3_256, SIGNED_DATA, SIGNER_ECDSA_WITH_SHA256};
-use crate::spki::{AlgorithmIdentifierOwned, EncodePublicKey, SubjectPublicKeyInfoOwned};
-pub use crate::testing::fixtures::{TestCertificate, TestCertificateChain};
+use crate::oids::{AES_128_GCM, DATA, HASH_SHA3_256, SIGNED_DATA};
+use crate::spki::AlgorithmIdentifierOwned;
+use crate::testing::fixtures::handshake::{
+	create_default_test_profile, create_test_certificate, create_test_server, derive_handshake_secret,
+	fixture_agreement, fixture_base_secret, fixture_handshake_secret, fixture_salt, fixture_transcript, parties,
+	FlowEndpoints, HandshakeCertificate, Parties, TestClient, TestClientConfig, TestServer, TestServerConfig,
+};
 use crate::testing::{TestCmsServer, TestIdentity, TestKey};
 use crate::transport::handshake::attributes::AttributePayload;
 use crate::transport::handshake::flow::ClientFlow;
@@ -60,19 +64,16 @@ use crate::transport::handshake::receipt::{
 	ApprovalRefusal, ReceiptApprover, SessionObserver, SessionOutcome, SessionReceipt,
 };
 use crate::transport::handshake::{
-	Client, ClientConfig, ClientHello, EstablishedSession, Handshake, HandshakeAttribute, HandshakeError,
-	HandshakeMessage, HandshakeProvider, HandshakeSecret, PeerAuthentication, Server, ServerConfig, ServerFlow,
-	ServerHandshake, SupportedProfiles,
+	ClientConfig, ClientHello, EstablishedSession, Handshake, HandshakeAttribute, HandshakeError, HandshakeMessage,
+	HandshakeProvider, HandshakeSecret, PeerAuthentication, ServerConfig, ServerFlow, ServerHandshake,
+	SupportedProfiles,
 };
 use crate::x509::attr::AttributeTypeAndValue;
-use crate::x509::ext::pkix::{KeyUsage, KeyUsages, SubjectKeyIdentifier};
-use crate::x509::ext::Extension;
-use crate::x509::name::RelativeDistinguishedName;
+use crate::x509::ext::pkix::{KeyUsage, KeyUsages};
+use crate::x509::name::{RdnSequence, RelativeDistinguishedName};
 use crate::x509::serial_number::SerialNumber;
 use crate::x509::time::Time;
-use crate::x509::time::Validity;
 use crate::x509::Certificate;
-use crate::x509::{name::RdnSequence, TbsCertificate, Version};
 use crate::TightBeamError;
 use crate::ZeroizingBytes;
 
@@ -88,13 +89,15 @@ use crate::transport::handshake::schedule::{BaseSecret, FinishedRole, KeyConfirm
 use crate::transport::wire_der::WireDer;
 
 #[cfg(feature = "transport-hpke")]
+use crate::testing::fixtures::handshake::hpke_client_settings;
+
+#[cfg(feature = "transport-hpke")]
 mod hpke {
 	pub use crate::cms::content_info::ContentInfo;
-	pub use crate::crypto::x509::policy::DirectTrustValidator;
 	pub use crate::der::asn1::OctetStringRef;
 	pub use crate::der::{Any, Tag};
 	pub use crate::oids::HANDSHAKE_REPLY_CONTENT;
-	pub use crate::transport::handshake::{Hpke, HpkeClientSettings, HpkeServerSettings, LearnedTrust};
+	pub use crate::transport::handshake::{Hpke, HpkeServerSettings};
 }
 
 #[cfg(feature = "transport-hpke")]
@@ -109,7 +112,7 @@ mod cms {
 	pub use crate::der::oid::db::rfc5912::ID_EC_PUBLIC_KEY;
 	pub use crate::oids::{CURVE_SECP256K1, HANDSHAKE_OPENING_CONTENT, HANDSHAKE_SERVER_EPHEMERAL};
 	pub use crate::transport::handshake::attributes::HandshakeAttributes;
-	pub use crate::transport::handshake::{Cms, CmsClientSettings, CmsIdentityPair, CmsServerSettings};
+	pub use crate::transport::handshake::{Cms, CmsClientSettings, CmsServerSettings};
 }
 
 #[cfg(feature = "transport-cms")]
@@ -117,38 +120,9 @@ use crate::transport::handshake::flow::OpeningContent;
 #[cfg(feature = "transport-cms")]
 use cms::*;
 
-/// The default test profile, the one [`DefaultCryptoProvider`] runs.
-pub fn create_default_test_profile() -> SecurityProfileDesc {
-	RunnableProfile::<DefaultCryptoProvider>::native().descriptor()
-}
-
 /// A descriptor that names an AEAD the default provider does not run.
 pub fn foreign_profile() -> SecurityProfileDesc {
 	SecurityProfileDesc { aead: Some(AES_128_GCM), ..create_default_test_profile() }
-}
-
-/// A test certificate beside its signing key, so every test creates
-/// certificates the same way.
-#[derive(Debug, Clone)]
-pub struct HandshakeCertificate {
-	/// The signing key whose public key the certificate carries.
-	pub signing_key: Secp256k1SigningKey,
-	/// The certificate over the public key of `signing_key`.
-	pub certificate: Certificate,
-}
-
-impl HandshakeCertificate {
-	/// The signing certificate of `server` beside its key.
-	pub fn signing_of(server: &TestCmsServer) -> Self {
-		let (signing_key, certificate) = (server.signing_key.to_owned(), server.signing.to_owned());
-		HandshakeCertificate { signing_key, certificate }
-	}
-
-	/// The signing identity of this certificate beside the key that proves
-	/// it.
-	pub fn signing_identity(&self) -> SigningIdentity {
-		TestIdentity::presenting(self.certificate.to_owned(), &self.signing_key)
-	}
 }
 
 /// The two values of the one RDN of [`two_valued_name`]: a CN and an O.
@@ -165,17 +139,6 @@ pub fn rdn_values() -> [AttributeTypeAndValue; 2] {
 pub fn two_valued_name() -> RdnSequence {
 	let values = SetOfVec::try_from(rdn_values().to_vec()).expect("two distinct values are a SET");
 	RdnSequence::from(vec![RelativeDistinguishedName::from(values)])
-}
-
-/// Create a test certificate of the fixed secp256k1 key of `seed`.
-///
-/// Every handshake test creates its certificate this way. The certificate
-/// uses minimal valid data and a long validity period. Two seeds give two
-/// keys, and one seed gives one certificate.
-pub fn create_test_certificate(seed: u8) -> HandshakeCertificate {
-	let signing_key = TestKey::fixed(seed);
-	let certificate = create_test_certificate_inner(&signing_key).expect("Test certificate creation should succeed");
-	HandshakeCertificate { signing_key, certificate }
 }
 
 /// A revocation checker that revokes one certificate once [`Self::revoke`]
@@ -208,12 +171,6 @@ impl RevocationChecker for LaterRevocation {
 			false => Ok(()),
 		}
 	}
-}
-
-/// The test server of the fixed keys of seeds `0xec` (signing) and `0xed`
-/// (key agreement), which no other handshake fixture holds.
-pub fn create_test_server() -> TestCmsServer {
-	TestCmsServer::of("tightbeam test server", TestKey::fixed(0xec), TestKey::fixed(0xed))
 }
 
 /// A test server whose signing certificate sits under an intermediate, which
@@ -411,50 +368,6 @@ pub fn create_issued_test_certificate(seed: u8, serial: impl AsRef<[u8]>) -> Han
 	issued
 }
 
-/// Create a self-signed certificate whose public key matches `signing_key`.
-///
-/// It carries the `subjectKeyIdentifier` of RFC 7093 §2 method 1, as every
-/// certificate the crate creates does, so a CMS signer names it by that value.
-fn create_test_certificate_inner(signing_key: &Secp256k1SigningKey) -> Result<Certificate, Box<dyn Error>> {
-	let verifying_key = *signing_key.verifying_key();
-	let public_key_der = verifying_key.to_public_key_der()?;
-	let subject_public_key_info = SubjectPublicKeyInfoOwned::from_der(public_key_der.as_bytes())?;
-	let key_identifier = SubjectKeyIdentifier::try_from(Skid::of_public_key(&subject_public_key_info))?;
-	let key_identifier = Extension {
-		extn_id: SubjectKeyIdentifier::OID,
-		critical: false,
-		extn_value: OctetString::new(key_identifier.to_der()?)?,
-	};
-
-	// The certificate signs a client Finished or an HPKE reply, so its
-	// `keyUsage` asserts the signing use alone (RFC 5280 §4.2.1.3).
-	let key_usage = KeyUsage(KeyUsages::DigitalSignature.into());
-	let extn_value = OctetString::new(key_usage.to_der()?)?;
-	let key_usage = Extension { extn_id: KeyUsage::OID, critical: true, extn_value };
-
-	let tbs_cert = TbsCertificate {
-		version: Version::V3,
-		serial_number: SerialNumber::new(&[1])?,
-		signature: AlgorithmIdentifierOwned { oid: SIGNER_ECDSA_WITH_SHA256, parameters: None },
-		issuer: RdnSequence::default(),
-		validity: Validity {
-			not_before: Time::GeneralTime(GeneralizedTime::from_unix_duration(Duration::from_secs(0))?),
-			not_after: Time::GeneralTime(GeneralizedTime::from_unix_duration(Duration::from_secs(u32::MAX as u64))?),
-		},
-		subject: RdnSequence::default(),
-		subject_public_key_info,
-		issuer_unique_id: None,
-		subject_unique_id: None,
-		extensions: Some(vec![key_identifier, key_usage]),
-	};
-
-	Ok(Certificate {
-		tbs_certificate: tbs_cert,
-		signature_algorithm: AlgorithmIdentifierOwned { oid: SIGNER_ECDSA_WITH_SHA256, parameters: None },
-		signature: BitString::new(0, vec![0; 64])?,
-	})
-}
-
 /// A compressed encoding at the width of secp256k1 whose x-coordinate lies
 /// off the curve, so the SEC 1 parser refuses it while its length passes every
 /// width check.
@@ -515,63 +428,9 @@ fn exchange_of(scalar: &SecretKey, point: &PublicKey<Secp256k1>) -> ExchangeSecr
 	completed.as_ref().with(|secret| ExchangeSecret::fixture(secret.to_vec()))
 }
 
-/// The handshake secret of `shared`, followed by `base` when the flow
-/// carries one, under `salt`, through the production derivation.
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub fn derive_handshake_secret(
-	shared: &ExchangeSecret,
-	base: Option<&BaseSecret>,
-	salt: KdfSalt<'_>,
-) -> Result<HandshakeSecret, HandshakeError> {
-	match base {
-		Some(base) => HandshakeSecret::hybrid::<DefaultCryptoProvider>(shared, base, salt),
-		None => HandshakeSecret::ephemeral::<DefaultCryptoProvider>(shared, salt),
-	}
-}
-
-/// An exchange secret of 32 `fill` bytes, in place of the secret of an
-/// exchange on secp256k1.
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub fn fixture_agreement(fill: u8) -> ExchangeSecret {
-	ExchangeSecret::fixture(vec![fill; 32])
-}
-
-/// The salt of the fixture derivations, 32 octets of `0x99`.
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub const FIXTURE_SALT: &[u8] = &[0x99u8; 32];
-
-/// [`FIXTURE_SALT`] as the salt a derivation takes.
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub fn fixture_salt() -> KdfSalt<'static> {
-	KdfSalt::try_from(FIXTURE_SALT).expect("the fixture salt meets the floor")
-}
-
-/// A base secret of 32 `fill` bytes.
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub fn fixture_base_secret(fill: u8) -> BaseSecret {
-	BaseSecret::try_from(SecretSlice::from(vec![fill; 32])).expect("32 bytes make a base secret")
-}
-
-/// A handshake secret derived from a fixture ephemeral-ephemeral secret, a
-/// fixture base secret of `fill` bytes, and [`FIXTURE_SALT`].
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub fn fixture_handshake_secret(fill: u8) -> HandshakeSecret {
-	let base = fixture_base_secret(fill);
-	let shared = fixture_agreement(0x11);
-	derive_handshake_secret(&shared, Some(&base), fixture_salt()).expect("fixture inputs derive a handshake secret")
-}
-
 /// The salt and the transcript hash of [`fixture_confirmation`].
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 const FIXTURE_CONFIRMED: [u8; 32] = [0x99u8; 32];
-
-/// `output` as the transcript hash digest `D` gave.
-pub fn fixture_transcript<D: Digest + AssociatedOid>(output: impl AsRef<[u8]>) -> TranscriptHash {
-	let output = digest::Output::<D>::from_exact_iter(output.as_ref().iter().copied());
-	let output = output.expect("the output is as wide as the output of `D`");
-	let transcript = TranscriptHash::from_output::<D>(output);
-	transcript.expect("the output is as wide as a digest output")
-}
 
 /// The transcript hash of the fixture seals: 32 octets of `0x07` as a
 /// SHA3-256 output.
@@ -603,8 +462,7 @@ pub fn fixture_confirmation() -> KeyConfirmation {
 }
 
 /// The sealer of `purpose` that the fixture handshake secret derives under
-/// [`FIXTURE_SALT`] and [`fixture_transcript_hash`], so a reader holds its
-/// key.
+/// [`fixture_salt`] and [`fixture_transcript_hash`], so a reader holds its key.
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 pub fn fixture_sealer(purpose: SecretSeal) -> Sealer<DefaultCryptoProvider> {
 	let secret = fixture_handshake_secret(0x42);
@@ -907,20 +765,6 @@ pub fn fixture_ephemeral(seed: u8) -> SecretKey {
 	SecretKey::from(TestKey::fixed(seed))
 }
 
-/// A `SignedData` over `content` of type `id-data` by the fixed test key of
-/// seed `0x0d`.
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub fn create_test_signed_data(content: impl AsRef<[u8]>) -> SignedData {
-	let signing_key = TestIdentity::certified(TestKey::fixed(0x0d));
-	let content = content.as_ref();
-	let signer = CmsSigner::sign_with::<Secp256k1Signature, _>(&signing_key, SignedContent::data(content));
-	let signer = signer.expect("the test key signs");
-
-	let signed_data = CmsSigner::signed_data(SignedContent::data(content), signer, None);
-	let signed_data = signed_data.expect("the SignedData assembles");
-	signed_data.into_inner()
-}
-
 /// A key provider that counts the public keys it hands out, over the provider
 /// of a test signing key. An HSM or a KMS answers each such call with a round
 /// trip, so the count is what a handshake costs it. No runner attaches an
@@ -1156,25 +1000,6 @@ pub fn presenting(identity: &HandshakeCertificate, key: Arc<dyn SigningKeyProvid
 	SigningIdentity::new(certificate, key).expect("the test key matches its certificate")
 }
 
-/// The settings of an HPKE client that admits `server` and presents
-/// `identity`, when it holds one.
-#[cfg(feature = "transport-hpke")]
-pub fn hpke_client_settings(server: &Certificate, identity: Option<SigningIdentity>) -> HpkeClientSettings {
-	let validator = DirectTrustValidator::default().with_trust_chain(vec![server.to_owned()]);
-	let validator = validator.expect("a test certificate encodes");
-	let mut settings = HpkeClientSettings::new(LearnedTrust::new(validator));
-	settings.identity = identity;
-	settings
-}
-
-/// The configuration of an HPKE client that admits `server` and presents
-/// `identity`, when it holds one.
-#[cfg(feature = "transport-hpke")]
-pub fn hpke_client(server: &Certificate, identity: Option<SigningIdentity>) -> TestClientConfig<Hpke> {
-	let config = ClientConfig::new(hpke_client_settings(server, identity), KeyPurposes::HOUSE);
-	config.expect("a test client identity serves the client role")
-}
-
 /// The configuration of an HPKE server that signs with `identity`, demands
 /// no client certificate, and runs the default test profile.
 #[cfg(feature = "transport-hpke")]
@@ -1205,9 +1030,8 @@ pub struct Recovered {
 	pub base: Option<Vec<u8>>,
 }
 
-/// A flow the handshake tests run over, and the configurations of its two
-/// endpoints.
-pub trait TestFlow: ClientFlow<DefaultCryptoProvider> + ServerFlow<DefaultCryptoProvider> {
+/// A flow the handshake tests run over.
+pub(crate) trait TestFlow: FlowEndpoints {
 	/// The attempts [`StaticKeyObserver::record_attempts`] makes on a session
 	/// of this flow: five candidates under both directional keys, and the key
 	/// from the base secret alone under both directional labels when the flow
@@ -1218,27 +1042,6 @@ pub trait TestFlow: ClientFlow<DefaultCryptoProvider> + ServerFlow<DefaultCrypto
 	/// closing of this flow: five candidates, and the key from the base
 	/// secret alone when the flow carries one.
 	const CLOSING_ATTEMPTS: usize;
-
-	/// The configuration of a client that admits `server` and presents
-	/// `identity`.
-	fn client(server: &TestCmsServer, identity: &HandshakeCertificate) -> TestClientConfig<Self> {
-		Self::client_presenting(server, identity.signing_identity())
-	}
-
-	/// The configuration of a client that admits `server` and presents
-	/// `identity`, whose key may sit behind any provider.
-	fn client_presenting(server: &TestCmsServer, identity: SigningIdentity) -> TestClientConfig<Self>;
-
-	/// The configuration of a server that holds `identity`, demands no client
-	/// certificate, and runs the default test profile.
-	fn server(identity: &TestCmsServer) -> TestServerConfig<Self> {
-		Self::server_presenting(identity, identity.signing_identity())
-	}
-
-	/// The configuration of a server that holds `identity` and signs under
-	/// `signing`, demands no client certificate, and runs the default test
-	/// profile.
-	fn server_presenting(identity: &TestCmsServer, signing: SigningIdentity) -> TestServerConfig<Self>;
 
 	/// Open the recorded legs of `run` with the static keys of
 	/// `server_identity`, through the same path the server runs.
@@ -1274,32 +1077,10 @@ pub trait TestFlow: ClientFlow<DefaultCryptoProvider> + ServerFlow<DefaultCrypto
 	async fn agreed_under<P: HandshakeProvider<Kem = DhKemSecp256k1>>() -> AgreedTerms;
 }
 
-/// A client configuration under the default provider.
-pub type TestClientConfig<F> = ClientConfig<F, DefaultCryptoProvider>;
-
-/// A server configuration under the default provider.
-pub type TestServerConfig<F> = ServerConfig<F, DefaultCryptoProvider>;
-
-/// A client handshake under the default provider.
-pub type TestClient<F> = Handshake<Client, F, DefaultCryptoProvider>;
-
-/// A server handshake under the default provider.
-pub type TestServer<F> = Handshake<Server, F, DefaultCryptoProvider>;
-
 #[cfg(feature = "transport-hpke")]
 impl TestFlow for Hpke {
 	const RECORD_ATTEMPTS: usize = 10;
 	const CLOSING_ATTEMPTS: usize = 5;
-
-	fn client_presenting(server: &TestCmsServer, identity: SigningIdentity) -> TestClientConfig<Self> {
-		hpke_client(&server.signing, Some(identity))
-	}
-
-	fn server_presenting(_identity: &TestCmsServer, signing: SigningIdentity) -> TestServerConfig<Self> {
-		let profiles = SupportedProfiles::from(create_default_test_profile());
-		let config = ServerConfig::new(HpkeServerSettings::new(), signing, profiles, KeyPurposes::HOUSE);
-		config.expect("a test server identity serves the server role")
-	}
 
 	/// The HPKE flow seals nothing to the server, so the static key opens no
 	/// leg. The observer holds the two ephemerals as the hello and the reply
@@ -1364,20 +1145,6 @@ impl TestFlow for Hpke {
 impl TestFlow for Cms {
 	const RECORD_ATTEMPTS: usize = 12;
 	const CLOSING_ATTEMPTS: usize = 6;
-
-	fn client_presenting(server: &TestCmsServer, identity: SigningIdentity) -> TestClientConfig<Self> {
-		let settings = CmsClientSettings { trust: server.trust(), identity };
-		let config = ClientConfig::new(settings, KeyPurposes::HOUSE);
-		config.expect("a test client identity serves the client role")
-	}
-
-	fn server_presenting(identity: &TestCmsServer, signing: SigningIdentity) -> TestServerConfig<Self> {
-		let profiles = SupportedProfiles::from(create_default_test_profile());
-		let pair = CmsIdentityPair::new(signing, identity.key_agreement_identity());
-		let pair = pair.expect("the two test certificates name one subject with two keys");
-		let config = ServerConfig::new(CmsServerSettings, pair, profiles, KeyPurposes::HOUSE);
-		config.expect("a test server pair serves the server role")
-	}
 
 	/// The key-agreement key opens the opening, and the observer holds it as
 	/// the static key that a recorded session meets later.
@@ -1971,33 +1738,7 @@ pub async fn run<F: TestFlow>(client: TestClientConfig<F>, server: TestServerCon
 	Run { opening, reply, closing, transcript_hash, client, server }
 }
 
-/// The identities and the configurations of the two endpoints of one
-/// handshake.
-pub struct Parties<F: TestFlow> {
-	/// The identity the server holds.
-	pub server_identity: TestCmsServer,
-	/// The identity the client presents.
-	pub client_identity: HandshakeCertificate,
-	/// The client configuration, which admits the server.
-	pub client: TestClientConfig<F>,
-	/// The server configuration.
-	pub server: TestServerConfig<F>,
-}
-
-/// Two endpoints of flow `F` under `peer_authentication`, where the client
-/// admits the server and presents the test certificate of seed `0xa0`.
-pub fn parties<F: TestFlow>(peer_authentication: PeerAuthentication) -> Parties<F> {
-	let server_identity = create_test_server();
-	let client_identity = create_test_certificate(0xa0);
-	let client = F::client(&server_identity, &client_identity);
-
-	let mut server = F::server(&server_identity);
-	server.peer_authentication = peer_authentication;
-
-	Parties { server_identity, client_identity, client, server }
-}
-
-impl<F: TestFlow> Parties<F> {
+impl<F: FlowEndpoints> Parties<F> {
 	/// The parties with the budget-bearing offer on both sides, where
 	/// `approver` answers the receipt for the client and `authorizer` grants
 	/// the budgets for the server.
@@ -2021,14 +1762,6 @@ pub fn budget_bearing<F: TestFlow>(authorizer: impl TransportAuthorizer + 'stati
 	parties::<F>(PeerAuthentication::mutual_by_expiry()).budget_bearing(Arc::new(PayingApprover), Arc::new(authorizer))
 }
 
-/// A fresh client and a fresh server of flow `F` under `peer_authentication`,
-/// where the client admits the server and presents the identity of
-/// [`parties`].
-pub fn pair<F: TestFlow>(peer_authentication: PeerAuthentication) -> (TestClient<F>, TestServer<F>) {
-	let Parties { client, server, .. } = parties::<F>(peer_authentication);
-	(Handshake::client(client), Handshake::server(server))
-}
-
 /// A recorded handshake with both sessions established.
 pub struct Established<F: TestFlow> {
 	/// The identity the server holds.
@@ -2050,36 +1783,3 @@ pub async fn established<F: TestFlow>(peer_authentication: PeerAuthentication) -
 	let server_session = run.server.complete().expect("the server completes");
 	Established { server_identity, run, client_session, server_session }
 }
-
-/// Run each named test body once per flow, as a test of each flow's module.
-///
-/// Each body is an `async fn` generic over [`TestFlow`] that returns a
-/// [`TestResult`](crate::testing::TestResult). The attributes of an entry,
-/// such as a `#[cfg(..)]`, go on both of its tests.
-macro_rules! over_each_flow {
-	($($(#[$attr:meta])* $test:ident),* $(,)?) => {
-		#[cfg(feature = "transport-hpke")]
-		mod hpke {
-			$(
-				$(#[$attr])*
-				#[tokio::test]
-				async fn $test() -> $crate::testing::TestResult {
-					super::$test::<$crate::transport::handshake::Hpke>().await
-				}
-			)*
-		}
-
-		#[cfg(feature = "transport-cms")]
-		mod cms {
-			$(
-				$(#[$attr])*
-				#[tokio::test]
-				async fn $test() -> $crate::testing::TestResult {
-					super::$test::<$crate::transport::handshake::Cms>().await
-				}
-			)*
-		}
-	};
-}
-
-pub(crate) use over_each_flow;

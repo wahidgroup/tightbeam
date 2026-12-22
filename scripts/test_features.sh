@@ -28,8 +28,8 @@ runs() {
 	[ "$PART" = all ] || [ "$PART" = "$1" ]
 }
 
-# The test arguments that skip each test under a `model` module.
-SKIP_MODELS=(-- --skip ::model::)
+# The test arguments that skip each state model of the suite.
+SKIP_MODELS=(-- --skip models::)
 
 # The dev feature set leaves `rayon` off, so a run on it takes the sequential
 # FDR walk, and a run on all features takes the parallel one. A dev feature
@@ -211,7 +211,7 @@ if runs unit; then
 	cp "$STRIPPED_MANIFEST" "$ROOT/tightbeam/Cargo.toml"
 	while read -r feature selection; do
 		echo "  $feature off"
-		cargo test --package tightbeam-rs --lib --no-default-features --features "$selection" "${SKIP_MODELS[@]}"
+		cargo test --package tightbeam-rs --lib --no-default-features --features "$selection"
 	done <<<"$OFF_SELECTIONS"
 	for relative in tightbeam/Cargo.toml Cargo.lock; do
 		cp "$MANIFEST_SNAPSHOT/$relative" "$ROOT/$relative"
@@ -232,14 +232,14 @@ if runs checks; then
 	fi
 fi
 
-# The models live in the library and in the suite.
+# The state models live in the suite, under `models`.
 if runs models; then
 	echo "[models] Test: the state models on the sequential FDR walk"
 	require_sequential_walk
-	cargo test --package tightbeam-rs --lib --test suite -- ::model::
+	cargo test --package tightbeam-rs --test suite -- models::
 
 	echo "[models] Test: the state models on the parallel FDR walk"
-	cargo test --package tightbeam-rs --lib --test suite --all-features -- ::model::
+	cargo test --package tightbeam-rs --test suite --all-features -- models::
 fi
 
 echo "=== Feature tests passed: $PART ==="

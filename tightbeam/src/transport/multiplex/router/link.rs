@@ -24,9 +24,9 @@ use crate::transport::envelopes::{
 use crate::transport::error::{TransportError, TransportFailure};
 use crate::transport::{EnvelopeSink, EnvelopeSource, TransportResult};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
 use crate::clock::BlockingClock;
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
 use crate::constants::DEFAULT_OPERATION_TIMEOUT;
 #[cfg(feature = "instrument")]
 use crate::instrumentation::events;
@@ -36,6 +36,7 @@ use crate::instrumentation::events;
 /// bounds each wait of a send for credit and the wait for a unary or streamed
 /// reply.
 #[derive(Clone)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct Pulse {
 	clock: Arc<dyn Clock>,
 	deadline: Duration,
@@ -132,14 +133,14 @@ impl Pulse {
 
 	/// A pace whose bounds run unbounded, as on a clock that parks, for a
 	/// fixture with no link under it.
-	#[cfg(test)]
-	pub(crate) fn fixture() -> Self {
+	#[cfg(any(test, feature = "testing-fdr"))]
+	pub fn fixture() -> Self {
 		Self::paced(Arc::new(BlockingClock::default()), DEFAULT_OPERATION_TIMEOUT)
 	}
 
 	/// A pace on `clock` under the read deadline `deadline`, for a fixture
 	/// with no link under it.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "testing-fdr"))]
 	pub(crate) fn paced(clock: Arc<dyn Clock>, deadline: Duration) -> Self {
 		Self { clock, deadline }
 	}

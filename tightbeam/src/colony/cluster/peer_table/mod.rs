@@ -42,7 +42,9 @@ use loom::sync::Mutex;
 
 mod guard;
 
-use guard::{Bounds, Candidate, GuardedTable, PeerEntry, TableState};
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
+use guard::{Bounds, GuardedTable, TableState};
+use guard::{Candidate, PeerEntry};
 
 use super::{AdmittedDial, ClusterError, PeerConfig, SharedId};
 use crate::clock::UnixMillis;
@@ -187,9 +189,16 @@ impl fmt::Display for PeerAddress {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
 impl PeerAddress {
 	/// A parsed fixture socket, which every fixture spelling names.
+	#[cfg_attr(
+		not(test),
+		expect(
+			clippy::expect_used,
+			reason = "a fixture aborts the test run on a broken fixed input"
+		)
+	)]
 	pub(crate) fn fixture(spelling: impl AsRef<str>) -> Self {
 		spelling.as_ref().parse().expect("fixture spellings name sockets")
 	}
@@ -238,10 +247,11 @@ pub struct PeerHint {
 	pub peer_id: Option<Vec<u8>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
 impl PeerHint {
 	/// A hint of the fixture socket `spelling` that names no fingerprint.
-	pub(crate) fn fixture(spelling: impl AsRef<str>) -> Self {
+	pub fn fixture(spelling: impl AsRef<str>) -> Self {
 		PeerHint { dial: AdmittedDial::fixture(spelling), peer_id: None }
 	}
 }
@@ -343,6 +353,20 @@ pub struct PeerTable {
 	persisted: Mutex<u64>,
 }
 
+#[cfg(feature = "testing-fdr")]
+#[doc(hidden)]
+impl PeerTable {
+	/// Runs `view` over the state of the table under its guard, as the peer
+	/// table model reads it.
+	///
+	/// # Errors
+	///
+	/// - [`ClusterError::LockPoisoned`] -- a panic poisoned the guard.
+	pub fn read_state<T>(&self, view: impl FnOnce(&TableState) -> T) -> Result<T, ClusterError> {
+		self.state.read(view)
+	}
+}
+
 impl Default for PeerTable {
 	fn default() -> Self {
 		Self::assemble(Vec::new(), GuardedTable::new(Bounds::default(), []), Arc::new(MemoryPeerStore))
@@ -401,6 +425,7 @@ impl PeerTable {
 	}
 
 	/// A table over `state`, built before any caller could reach it.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	fn assemble(anchors: Vec<AdmittedDial>, state: GuardedTable, store: Arc<dyn PeerStore>) -> Self {
 		Self { anchors, state, store, persisted: Mutex::new(0) }
 	}

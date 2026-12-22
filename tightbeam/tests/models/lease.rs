@@ -19,18 +19,17 @@
 //! Each control removes the rule that guards one property, and the check
 //! finds the state or the trace that breaks it.
 //!
-//! [`ColonyMembership`]: super::ColonyMembership
+//! [`ColonyMembership`]: tightbeam::colony::cluster::registry::ColonyMembership
 
 use core::time::Duration;
 use std::collections::HashMap;
 
-use crate::basis_points::BasisPoints;
-use crate::clock::Clock;
-use crate::colony::urn::ServletTypeKey;
-use crate::testing::fdr::{Completion, Graph, Model, RefinementOutcome};
-
-use super::tests::{admit, Colony, REFUSED};
-use super::{HiveEntry, SharedId};
+use tightbeam::basis_points::BasisPoints;
+use tightbeam::clock::Clock;
+use tightbeam::colony::cluster::{HiveEntry, SharedId};
+use tightbeam::colony::urn::ServletTypeKey;
+use tightbeam::testing::fdr::{Completion, Graph, Model, RefinementOutcome};
+use tightbeam::testing::fixtures::registry::{admit, Colony, REFUSED};
 
 /// The control addresses of the hives of the model.
 const HIVES: [&[u8]; 2] = [b"hive-a", b"hive-b"];

@@ -41,7 +41,7 @@
 //! - A draw takes each candidate whose backoff has passed, and no other, and
 //!   each state that holds such a candidate with no probe out has a draw.
 //!
-//! [`PeerTable`]: crate::colony::cluster::PeerTable
+//! [`PeerTable`]: tightbeam::colony::cluster::PeerTable
 
 use core::cmp::Reverse;
 use core::num::NonZeroUsize;
@@ -49,12 +49,12 @@ use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use crate::clock::UnixMillis;
-use crate::colony::cluster::{AddressGroup, AdmittedDial, ClusterError, MemoryPeerStore, PeerHint, PeerTable};
-use crate::constants::{MAX_PEER_TRIED_FAILURES, PEER_PROBE_BACKOFF_MS};
-use crate::testing::fdr::{Graph, Model};
-
-use super::{Bounds, GuardedTable, TableState};
+use tightbeam::clock::UnixMillis;
+use tightbeam::colony::cluster::{
+	AddressGroup, AdmittedDial, Bounds, ClusterError, GuardedTable, MemoryPeerStore, PeerHint, PeerTable, TableState,
+};
+use tightbeam::constants::{MAX_PEER_TRIED_FAILURES, PEER_PROBE_BACKOFF_MS};
+use tightbeam::testing::fdr::{Graph, Model};
 
 /// The addresses of the model. The first two and the anchor share a prefix.
 const ADDRESSES: [&str; 5] = [
@@ -162,9 +162,9 @@ impl Place {
 	/// Where `state` holds the address at `index`.
 	fn of(state: &TableState, index: usize) -> Self {
 		let dial = dial(index);
-		let candidate = state.new.get(&dial);
+		let candidate = state.new_table().get(&dial);
 		let (new, probed) = (candidate.map(|entry| entry.failures), candidate.map(|entry| entry.last_probe));
-		let tried = state.tried.get(&dial).map(|entry| {
+		let tried = state.tried_table().get(&dial).map(|entry| {
 			let failures = entry.failures.min(MAX_PEER_TRIED_FAILURES);
 			let peer_id = entry.peer_id.as_deref();
 			let signer = SIGNERS.iter().position(|signer| Some(*signer) == peer_id);
@@ -400,8 +400,8 @@ impl Gateway {
 	/// Clears the probe out of each address outside the new table, because a
 	/// probe fails only on a candidate of the new table.
 	fn settle_draws(&mut self) {
-		let held = |state: &TableState| core::array::from_fn(|index| state.new.contains_key(&dial(index)));
-		let read = self.table.state.read(held);
+		let held = |state: &TableState| core::array::from_fn(|index| state.new_table().contains_key(&dial(index)));
+		let read = self.table.read_state(held);
 		let candidates: [bool; ADDRESSES.len()] = read.expect("the model never poisons the table");
 		for (drawn, candidate) in self.drawn.iter_mut().zip(candidates) {
 			*drawn &= candidate;
@@ -411,7 +411,7 @@ impl Gateway {
 	/// Whether the candidate at `index` failed each probe that the model lets
 	/// it fail.
 	fn failed_each_probe(&self, index: usize) -> bool {
-		let place = self.table.state.read(|state| Place::of(state, index));
+		let place = self.table.read_state(|state| Place::of(state, index));
 		let new = place.expect("the model never poisons the table").new;
 		new.is_some_and(|failures| failures >= PROBE_FAILURES)
 	}
@@ -471,10 +471,10 @@ impl Model for Gateway {
 	}
 
 	fn facts(&self) -> Snapshot {
-		let read = self.table.state.read(|state| {
+		let read = self.table.read_state(|state| {
 			let places = (0..ADDRESSES.len()).map(|index| Place::of(state, index)).collect();
-			let anchor_verified = state.anchors_verified.contains_key(&dial(ANCHOR));
-			let own_excluded = state.local == Some(dial(OWN).address());
+			let anchor_verified = state.anchors_verified().contains_key(&dial(ANCHOR));
+			let own_excluded = state.local() == Some(&dial(OWN).address());
 
 			Snapshot { places, anchor_verified, own_excluded, now: self.now, drawn: self.drawn }
 		});

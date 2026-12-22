@@ -29,18 +29,17 @@ use core::time::Duration;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use crate::clock::UnixMillis;
-use crate::colony::cluster::ClusterError;
-use crate::crypto::hash::Sha3_256;
-use crate::testing::fdr::{
+use tightbeam::clock::UnixMillis;
+use tightbeam::colony::cluster::{
+	Admission, AdmittedGossip, ClusterError, GossipDigest, GossipJournal, Intake, LocalClaim, MemoryGossipJournal,
+	VerifiedRumor,
+};
+use tightbeam::crypto::hash::Sha3_256;
+use tightbeam::testing::fdr::{
 	Completion, DefaultCache, DefaultRefinementChecker, Graph, Model, RefinementChecker, RefinementOutcome,
 };
-use crate::testing::TestRumor;
-use crate::Frame;
-
-use super::{
-	Admission, AdmittedGossip, GossipDigest, GossipJournal, Intake, LocalClaim, MemoryGossipJournal, VerifiedRumor,
-};
+use tightbeam::testing::TestRumor;
+use tightbeam::Frame;
 
 /// The links of the model: a ring from 0 through 3 and back to 0, and a chord
 /// from 1 to 3.

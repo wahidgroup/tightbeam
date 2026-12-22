@@ -1522,8 +1522,9 @@ mod tests {
 		AES_128_GCM, AES_128_WRAP, AES_192_WRAP, AES_256_GCM, AES_256_WRAP, CURVE_SECP256K1, HASH_SHA256,
 		HASH_SHA3_256, HASH_SHA3_512, HKDF_SHA3_256, SIGNER_ECDSA_WITH_SHA256, SIGNER_ECDSA_WITH_SHA3_512,
 	};
+	use crate::testing::fixtures::handshake::create_default_test_profile;
 	use crate::testing::{TestCertificate, TestResult};
-	use crate::transport::handshake::tests::{create_default_test_profile, fixture_receipt, foreign_profile};
+	use crate::transport::handshake::tests::{fixture_receipt, foreign_profile};
 
 	#[cfg(feature = "preview-pqc")]
 	use crate::crypto::profiles::{PreviewPqcProfile, TightbeamProfile};

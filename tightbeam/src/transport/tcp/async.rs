@@ -1102,12 +1102,12 @@ mod tests {
 	use crate::instrumentation::events;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	use crate::policy::TransitStatus;
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	use crate::testing::fixtures::handshake::create_test_signed_data;
 	#[cfg(feature = "instrument")]
 	use crate::testing::fixtures::TestTrace;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	use crate::testing::TestKey;
-	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	use crate::transport::handshake::tests::create_test_signed_data;
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	use crate::transport::handshake::HandshakeMessage;
 	#[cfg(feature = "transport-hpke")]

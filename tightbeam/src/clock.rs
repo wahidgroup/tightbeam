@@ -691,11 +691,31 @@ impl Clock for ManualClock {
 
 /// A [`ManualClock`] whose bounds run unbounded, as a clock whose sleep parks
 /// the thread does ([`Timing::Parks`]).
-#[cfg(all(host_clock, test))]
+#[cfg(all(
+	host_clock,
+	any(
+		test,
+		all(
+			feature = "testing-fdr",
+			feature = "transport-multiplex",
+			any(feature = "tokio", feature = "async-transport")
+		)
+	)
+))]
 #[derive(Debug, Default)]
 pub(crate) struct BlockingClock(pub(crate) ManualClock);
 
-#[cfg(all(host_clock, test))]
+#[cfg(all(
+	host_clock,
+	any(
+		test,
+		all(
+			feature = "testing-fdr",
+			feature = "transport-multiplex",
+			any(feature = "tokio", feature = "async-transport")
+		)
+	)
+))]
 impl Clock for BlockingClock {
 	fn unix(&self) -> UnixMillis {
 		self.0.unix()

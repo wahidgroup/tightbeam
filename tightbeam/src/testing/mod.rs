@@ -87,10 +87,10 @@ pub use fixtures::{Aes256Sha3_512Profile, Aes256Sha3_512Provider};
 #[cfg(feature = "testing-fmea")]
 pub use fmea::{FailureMode, FmeaConfig, FmeaReport, SeverityScale};
 
-/// The return type of a fallible unit test, into which `?` converts each
-/// error.
-#[cfg(test)]
-pub(crate) type TestResult = Result<(), Box<dyn core::error::Error>>;
+/// The return type of a fallible test, into which `?` converts each error.
+#[cfg(any(test, feature = "testing-fdr"))]
+#[doc(hidden)]
+pub type TestResult = Result<(), Box<dyn core::error::Error>>;
 
 #[cfg(test)]
 mod tests {

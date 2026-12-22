@@ -225,7 +225,7 @@ impl ExchangeSecret {
 	}
 
 	/// The secret of `octets`, for a fixture that derives from a fixed secret.
-	#[cfg(test)]
+	#[cfg(any(test, all(feature = "testing-fdr", feature = "transport-cms")))]
 	pub(crate) fn fixture(octets: impl Into<Vec<u8>>) -> Self {
 		Self(SecretSlice::from(octets.into()))
 	}
@@ -259,8 +259,9 @@ mod tests {
 	use crate::crypto::sign::elliptic_curve::sec1::ToEncodedPoint;
 	use crate::crypto::sign::elliptic_curve::PublicKey;
 	use crate::oids::CURVE_NIST_P384;
+	use crate::testing::fixtures::handshake::create_test_certificate;
 	use crate::testing::{SeededStream, TestCertificate, TestResult};
-	use crate::transport::handshake::tests::{create_test_certificate, fixture_ephemeral, negated};
+	use crate::transport::handshake::tests::{fixture_ephemeral, negated};
 
 	/// The house exchange of the tests.
 	type House = Ecdhe<Secp256k1>;

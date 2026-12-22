@@ -547,10 +547,17 @@ pub struct ServletInfo {
 
 wire_sequence!(ServletInfo { servlet_id: plain, address: octets, signer: plain });
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing-fdr"))]
 impl ServletInfo {
 	/// The signer of the certificate on the fixed test key, which a fixture
 	/// servlet that serves under that key presents.
+	#[cfg_attr(
+		not(test),
+		expect(
+			clippy::expect_used,
+			reason = "a fixture aborts the test run on a broken fixed input"
+		)
+	)]
 	pub(crate) fn fixture_signer() -> SignerIdentifier {
 		use crate::crypto::x509::utils::CertificateExt;
 		use crate::testing::TestCertificate;
@@ -558,7 +565,10 @@ impl ServletInfo {
 		let certificate = TestCertificate::insecure_fixed();
 		certificate.signer_identifier().expect("the fixture certificate names its key")
 	}
+}
 
+#[cfg(test)]
+impl ServletInfo {
 	/// The servlet `ping` at `addr`, whose locator names that same address and
 	/// whose signer is [`Self::fixture_signer`].
 	pub(crate) fn fixture(addr: impl AsRef<str>) -> Self {

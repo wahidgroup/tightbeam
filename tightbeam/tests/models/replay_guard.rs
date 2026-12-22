@@ -21,17 +21,16 @@
 //! a prune clock does, and the check finds the state that admits a capture
 //! twice.
 //!
-//! [`ReplayGuard`]: super::ReplayGuard
+//! [`ReplayGuard`]: tightbeam::colony::hive::gates::ReplayGuard
 
 use core::time::Duration;
 
-use crate::clock::UnixMillis;
-use crate::colony::cluster::{FreshnessWindow, PruneClock};
-use crate::crypto::sign::VerifiedSignature;
-use crate::testing::fdr::{Graph, Model};
-
-use super::tests::accepted;
-use super::ReplayGuard;
+use tightbeam::clock::UnixMillis;
+use tightbeam::colony::cluster::{FreshnessWindow, PruneClock};
+use tightbeam::colony::hive::gates::ReplayGuard;
+use tightbeam::crypto::sign::VerifiedSignature;
+use tightbeam::testing::fdr::{Graph, Model};
+use tightbeam::testing::fixtures::gates::accepted;
 
 /// The span of one tick of the wall clock.
 const TICK: u64 = 1_000;
@@ -194,7 +193,7 @@ impl GuardModel {
 	fn spend(&mut self, index: usize) {
 		let now = self.now();
 		if !self.rules.prune_clock {
-			let mut seen = self.guard.seen.lock().expect("the model never poisons the guard");
+			let mut seen = self.guard.seen().lock().expect("the model never poisons the guard");
 			seen.clock = PruneClock::new(FreshnessWindow::new(WINDOW));
 		}
 
@@ -208,8 +207,8 @@ impl GuardModel {
 
 	/// The frames whose records the guard holds.
 	fn records(&self) -> Vec<usize> {
-		let seen = self.guard.seen.lock().expect("the model never poisons the guard");
-		let partition = seen.partitions.get(SIGNER);
+		let seen = self.guard.seen().lock().expect("the model never poisons the guard");
+		let partition = seen.partition(SIGNER);
 		let frame = |held: &VerifiedSignature| (0..FRAMES).find(|&index| signed(index) == *held);
 
 		let mut records: Vec<usize> = partition.into_iter().flat_map(|sigs| sigs.keys()).filter_map(frame).collect();
@@ -245,7 +244,7 @@ impl Model for GuardModel {
 	fn facts(&self) -> Snapshot {
 		let latest = self
 			.guard
-			.seen
+			.seen()
 			.lock()
 			.expect("the model never poisons the guard")
 			.clock

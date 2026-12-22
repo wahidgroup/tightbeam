@@ -30,6 +30,7 @@ use crate::transport::handshake::HandshakeProvider;
 /// Its production constructors are visible to the handshake alone, whose
 /// admissions build every peer a session records.
 #[derive(Debug)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct SessionPeer {
 	/// The certificate the handshake validated: the client's under mutual
 	/// authentication, or the server's signing certificate.
@@ -45,7 +46,13 @@ pub(crate) struct SessionPeer {
 
 /// A peer of `certificate`, for a test that builds a session from a
 /// certificate it holds.
-#[cfg(test)]
+#[cfg(any(
+	test,
+	all(
+		feature = "testing-fdr",
+		any(feature = "transport-cms", feature = "transport-hpke")
+	)
+))]
 impl TryFrom<Arc<Certificate>> for SessionPeer {
 	type Error = HandshakeError;
 

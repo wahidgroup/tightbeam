@@ -613,6 +613,7 @@ mod tests {
 	use crate::oids::{ATTR_CMS_ALGORITHM_PROTECTION, ATTR_CONTENT_TYPE, ATTR_MESSAGE_DIGEST};
 	use crate::oids::{CURVE_SECP256K1, DATA, SESSION_RECEIPT, SIGNED_DATA};
 	use crate::spki::AlgorithmIdentifierOwned;
+	use crate::testing::fixtures::handshake::*;
 	use crate::testing::fixtures::{flip_last, write_interop_samples, KekOpening, TestEnvelope};
 	use crate::testing::TestResult;
 	use crate::testing::{

@@ -19,8 +19,6 @@ mod writer;
 
 #[cfg(test)]
 mod fixtures;
-#[cfg(all(test, feature = "testing-fdr", mux_rekey))]
-mod model;
 
 pub use body::StreamBody;
 pub use flow::BufferedGrantor;
@@ -36,12 +34,15 @@ pub(crate) use body::RelayFailure;
 #[cfg(feature = "tokio")]
 pub use transport::{MuxDrivers, SpawnedMux};
 
+#[cfg(feature = "testing-fdr")]
+pub use self::{
+	link::Pulse,
+	responder::{InFlight, InFlightSet},
+	shared::{BudgetStanding, PeerStream},
+};
 #[cfg(feature = "testing")]
 pub use outbound::Outbound;
 #[cfg(all(feature = "testing", mux_rekey))]
 pub use shared::Expiry;
 #[cfg(feature = "testing")]
 pub use shared::{MuxShared, OpenRequest, RekeyPhase, StreamOutcome, StreamReservation};
-
-#[cfg(all(test, feature = "testing-fdr", mux_rekey))]
-pub(crate) use fixtures::{FlagWake, Parked};

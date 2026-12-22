@@ -2,12 +2,10 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 use std::sync::Arc;
 
 use futures::channel::mpsc;
-use futures::task::ArcWake;
 
 use super::body::{DrainNote, ForwardedStream, StreamBody};
 use super::link::{MuxLink, Pulse};
@@ -111,78 +109,5 @@ impl StreamBody {
 	/// Poll [`chunk`](Self::chunk) once with a waker that does nothing.
 	pub fn poll_chunk_now(&mut self) -> Poll<TransportResult<Option<Vec<u8>>>> {
 		poll_now(self.chunk())
-	}
-}
-
-/// Waker that records delivery, for wake assertions on parked pollers.
-#[derive(Default)]
-pub struct FlagWake {
-	woken: AtomicBool,
-}
-
-impl FlagWake {
-	/// Create a flag and a waker that sets it when woken.
-	pub fn pair() -> (Arc<Self>, Waker) {
-		let flag = Arc::new(Self::default());
-		let waker = futures::task::waker(Arc::clone(&flag));
-		(flag, waker)
-	}
-
-	/// Whether the paired waker has been woken.
-	pub fn woken(&self) -> bool {
-		self.woken.load(Ordering::SeqCst)
-	}
-
-	/// Clears the flag, and answers whether the paired waker has been woken
-	/// since the last take.
-	#[cfg(all(feature = "testing-fdr", mux_rekey))]
-	pub fn take_wake(&self) -> bool {
-		self.woken.swap(false, Ordering::SeqCst)
-	}
-
-	/// Create a flag and its waker as one poller that parks on a poll and
-	/// reads the flag after a wake.
-	pub fn parked() -> Parked {
-		let (flag, waker) = Self::pair();
-		Parked { flag, waker }
-	}
-}
-
-/// A poller that holds a [`FlagWake`] flag and its waker, so one value polls
-/// and reports the wake.
-pub struct Parked {
-	flag: Arc<FlagWake>,
-	waker: Waker,
-}
-
-impl Parked {
-	/// A poll context over the waker of this poller.
-	pub fn cx(&self) -> Context<'_> {
-		Context::from_waker(&self.waker)
-	}
-
-	/// Whether the waker of this poller has been woken.
-	pub fn woken(&self) -> bool {
-		self.flag.woken()
-	}
-
-	/// Clears the flag, and answers whether the waker of this poller has been
-	/// woken since the last take, as an executor takes the wake of a task
-	/// before it polls the task.
-	#[cfg(all(feature = "testing-fdr", mux_rekey))]
-	pub fn take_wake(&self) -> bool {
-		self.flag.take_wake()
-	}
-
-	/// The waker that this poller holds.
-	#[cfg(all(feature = "testing-fdr", mux_rekey))]
-	pub fn waker(&self) -> &Waker {
-		&self.waker
-	}
-}
-
-impl ArcWake for FlagWake {
-	fn wake_by_ref(arc_self: &Arc<Self>) {
-		arc_self.woken.store(true, Ordering::SeqCst);
 	}
 }

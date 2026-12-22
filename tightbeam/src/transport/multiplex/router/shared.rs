@@ -1265,6 +1265,7 @@ impl MuxShared {
 	///
 	/// The balance caps at the terms of the epoch, so a refund that lands
 	/// after a renewal restored the budget stops at those terms.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn refund_budget(&self, credits: u64) {
 		let mut state = self.lock();
 		let Some(balance) = state.send_budget else {
@@ -1279,8 +1280,8 @@ impl MuxShared {
 
 	/// The credits left in the outbound budget, or `None` when the session is
 	/// unmetered.
-	#[cfg(test)]
-	pub(crate) fn send_budget(&self) -> Option<u64> {
+	#[cfg(any(test, feature = "testing-fdr"))]
+	pub fn send_budget(&self) -> Option<u64> {
 		self.lock().send_budget
 	}
 
@@ -2275,11 +2276,12 @@ impl MuxShared {
 
 #[cfg(test)]
 mod tests {
-	use super::super::fixtures::{drained, noop_cx, FlagWake};
+	use super::super::fixtures::{drained, noop_cx};
 	use super::super::link::{MuxLink, Pulse};
 	use super::*;
 
 	use crate::constants::DEFAULT_HOP_BUDGET;
+	use crate::testing::fixtures::wake::FlagWake;
 	use crate::testing::TestResult;
 	use crate::transport::envelopes::MuxEnvelope;
 

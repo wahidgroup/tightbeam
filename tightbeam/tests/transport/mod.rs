@@ -7,7 +7,7 @@ mod connection_reuse;
 mod key_purposes;
 mod loopback;
 mod macros;
-mod multiplex;
+pub(crate) mod multiplex;
 mod mutual_auth;
 mod negotiation;
 mod paywall;

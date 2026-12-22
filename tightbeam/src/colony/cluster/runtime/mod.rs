@@ -25,6 +25,7 @@ mod work;
 
 pub(crate) use bounds::{ColonyConfig, ColonyDialProtocol};
 pub use freshness::FreshnessWindow;
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) use freshness::PruneClock;
 pub(crate) use verify::{VerifiedControlFrame, VerifiedSignerId};
 

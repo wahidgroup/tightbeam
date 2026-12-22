@@ -49,6 +49,13 @@ pub struct HiveEntry {
 }
 
 impl HiveEntry {
+	/// The issue time of the newest control frame of the hive that the
+	/// gateway applied.
+	#[cfg(any(test, feature = "testing-fdr"))]
+	pub(crate) fn applied(&self) -> UnixMillis {
+		self.applied
+	}
+
 	/// The dial of this hive's control address, bound to the signer of its
 	/// registration.
 	///
@@ -159,6 +166,7 @@ pub struct Lease {
 
 /// What one heartbeat does to a [`Lease`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 enum LeaseStep {
 	/// A live answer renewed the lease to this one.
 	Renewed(Lease),
@@ -575,6 +583,7 @@ impl HiveRegistry {
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the member table is poisoned.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn entry(&self, hive_id: impl AsRef<[u8]>) -> Result<Option<HiveEntry>, ClusterError> {
 		let hive_id = hive_id.as_ref();
 		let members = self.members.read()?;
@@ -617,6 +626,7 @@ impl HiveRegistry {
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the member table is poisoned.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	fn unregister(&self, hive_id: impl AsRef<[u8]>) -> Result<Option<HiveEntry>, ClusterError> {
 		let hive_id = hive_id.as_ref();
 		Ok(self.members.write()?.remove(hive_id))
@@ -630,6 +640,7 @@ impl HiveRegistry {
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the member table is poisoned.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	fn settle(
 		&self,
 		dialed: &HiveEntry,
@@ -672,6 +683,7 @@ impl HiveRegistry {
 
 /// What one heartbeat does to the membership of the registration it dialed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) enum BeatOutcome {
 	/// The hive answered alive, so its lease renewed and its count cleared.
 	Renewed,
@@ -694,6 +706,7 @@ pub(crate) enum BeatOutcome {
 /// [`ServletRegistry`]. The pair enters and leaves together, so admission and
 /// retirement are operations here, not a sequence each caller repeats.
 /// Retiring the entry alone would leave routes to a retired hive.
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct ColonyMembership<'a> {
 	hives: &'a HiveRegistry,
 	servlets: &'a ServletRegistry,
@@ -804,6 +817,7 @@ impl<'a> ColonyMembership<'a> {
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- either registry is poisoned.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn settle_beat(
 		&self,
 		dialed: &HiveEntry,
@@ -835,213 +849,25 @@ impl<'a> ColonyMembership<'a> {
 	}
 }
 
-#[cfg(all(test, feature = "testing-fdr"))]
-mod model;
-
-#[cfg(all(test, feature = "testing-fdr"))]
-mod order_model;
-
 #[cfg(test)]
 mod tests {
 	use core::mem::discriminant;
-	use core::str::from_utf8;
 
 	use super::*;
-	use crate::clock::ManualClock;
-	use crate::colony::cluster::ClusterConfig;
-	use crate::colony::protocol::{IssueClock, ServletInfo};
-	use crate::colony::urn::ColonyNamespace;
-	use crate::der::asn1::OctetString;
 	use crate::tb_cases;
+	use crate::testing::fixtures::registry::{
+		admit, applied, hive_id, hive_registry_on, register_as, register_at, retire, signer_named, test_signer,
+		update_at, Colony, HIVE, MAX_FAILURES, REFUSED, TTL,
+	};
 	use crate::testing::fixtures::TestClock;
 	use crate::testing::TestResult;
-	use crate::x509::ext::pkix::SubjectKeyIdentifier;
-
-	/// The silence after which a failed beat ends a fixture lease.
-	const TTL: Duration = Duration::from_secs(15);
-
-	/// The count of failed beats in a row that ends a fixture lease.
-	const MAX_FAILURES: u32 = 3;
 
 	/// The order at which the order tests register their fixture hive.
 	const REGISTERED_AT: UnixMillis = UnixMillis::new(1_000);
 
-	/// The control address of the hive of the order tests.
-	pub(super) const HIVE: &[u8] = b"hive-a";
-
-	/// A hive registry whose lease a failed beat ends after `ttl` of silence,
-	/// or at `max_failures` failed beats, beside the manual clock it reads.
-	fn hive_registry_on(ttl: Duration, max_failures: u32) -> (HiveRegistry, Arc<ManualClock>) {
-		let clock = TestClock::manual();
-		(HiveRegistry::new(ttl, max_failures, TestClock::erased(&clock)), clock)
-	}
-
 	/// A hive registry with the fixture lease, on a manual clock.
 	fn hive_registry() -> HiveRegistry {
 		hive_registry_on(TTL, MAX_FAILURES).0
-	}
-
-	/// A signer named by the subject key identifier `id`.
-	fn signer_named(id: &[u8]) -> Arc<SignerIdentifier> {
-		let key_id = OctetString::new(id).expect("a fixture key identifier fits an OCTET STRING");
-		Arc::new(SignerIdentifier::SubjectKeyIdentifier(SubjectKeyIdentifier(key_id)))
-	}
-
-	/// The signer every fixture registration binds. Registration always
-	/// names one, so the tests name one too.
-	fn test_signer() -> Arc<SignerIdentifier> {
-		signer_named(b"test-signer")
-	}
-
-	/// The shared id of the hive at `addr`.
-	fn hive_id(addr: &[u8]) -> SharedId {
-		SharedId::from(addr)
-	}
-
-	/// The locator of the route of `servlet` that the hive at `addr` installs,
-	/// which is also the address of that route.
-	fn route_locator(addr: &[u8], servlet: &str) -> String {
-		let hive = from_utf8(addr).expect("fixture addresses are UTF-8");
-		format!("{hive}.{servlet}")
-	}
-
-	/// One local route for `hive_addr` of each of `servlets`, the shape a
-	/// registration installs. Each route has a locator of its own, as each
-	/// instance of a hive listens at its own address.
-	fn slate(hive_addr: &SharedId, servlets: &[&str]) -> HiveSlate {
-		let servlet_at = |servlet: &&str| {
-			let locator = route_locator(hive_addr, servlet);
-			ServletInfo {
-				servlet_id: ColonyNamespace::instance_fixture(servlet, &locator),
-				address: locator.into_bytes(),
-				signer: ServletInfo::fixture_signer(),
-			}
-		};
-
-		let servlets: Vec<ServletInfo> = servlets.iter().map(servlet_at).collect();
-		let slate = ClusterConfig::fixture().servlet_slate(&servlets, hive_addr);
-		slate.expect("fixture locators name their own address")
-	}
-
-	/// The pair of registries one gateway serves, with the admission lock
-	/// that binds them, the manual clock of its hive lease, and the orders
-	/// that its hives stamp on that clock.
-	pub(super) struct Colony {
-		pub(super) hives: HiveRegistry,
-		pub(super) servlets: ServletRegistry,
-		admission: Mutex<()>,
-		pub(super) clock: Arc<ManualClock>,
-		orders: IssueClock,
-	}
-
-	impl Colony {
-		/// The registries of a gateway under the fixture lease.
-		pub(super) fn new() -> Self {
-			Self::with_lease(TTL, MAX_FAILURES)
-		}
-
-		/// The registries of a gateway whose lease ends at `max_failures`
-		/// failed beats in a row.
-		fn failing_at(max_failures: u32) -> Self {
-			Self::with_lease(TTL, max_failures)
-		}
-
-		/// The registries of a gateway whose lease a failed beat ends after
-		/// `ttl` of silence, or at `max_failures` failed beats in a row.
-		pub(super) fn with_lease(ttl: Duration, max_failures: u32) -> Self {
-			let (hives, clock) = hive_registry_on(ttl, max_failures);
-			let orders = IssueClock::new(TestClock::erased(&clock));
-			Self {
-				hives,
-				servlets: ServletRegistry::fixture(),
-				admission: Mutex::new(()),
-				clock,
-				orders,
-			}
-		}
-
-		pub(super) fn membership(&self) -> ColonyMembership<'_> {
-			ColonyMembership::new(&self.hives, &self.servlets, &self.admission)
-		}
-
-		/// The order of the next control frame of a fixture hive.
-		pub(super) fn next_order(&self) -> UnixMillis {
-			self.orders.issue().instant()
-		}
-
-		/// The registration that the colony holds at `addr`, which a
-		/// heartbeat dials.
-		fn dialed(&self, addr: &[u8]) -> HiveEntry {
-			let entry = self.hives.entry(addr).expect("the fixture never poisons the registry");
-			entry.expect("the fixture dials a registered hive")
-		}
-	}
-
-	/// Admits the hive at `addr` into `colony` with one route of `servlet`,
-	/// at the next order of the colony.
-	pub(super) fn admit(colony: &Colony, addr: &[u8], servlet: &str) -> Result<(), ClusterError> {
-		register_at(colony, addr, &[servlet], colony.next_order())
-	}
-
-	/// Admits the hive at `addr` into `colony` at `order`, with one route of
-	/// each of `servlets`.
-	pub(super) fn register_at(
-		colony: &Colony,
-		addr: &[u8],
-		servlets: &[&str],
-		order: UnixMillis,
-	) -> Result<(), ClusterError> {
-		register_as(colony, addr, test_signer(), servlets, order)
-	}
-
-	/// Admits the hive at `addr` into `colony` under `signer` at `order`, with
-	/// one route of each of `servlets`.
-	fn register_as(
-		colony: &Colony,
-		addr: &[u8],
-		signer: Arc<SignerIdentifier>,
-		servlets: &[&str],
-		order: UnixMillis,
-	) -> Result<(), ClusterError> {
-		let hive_addr = hive_id(addr);
-		let membership = colony.membership();
-		let admitted = membership.admit(None, signer, slate(&hive_addr, servlets), order);
-		admitted.map(drop)
-	}
-
-	/// Updates the hive at `addr` in `colony` at `order`. The update adds a
-	/// route of each of `added` and removes the route of each of `removed`.
-	pub(super) fn update_at(
-		colony: &Colony,
-		addr: &[u8],
-		added: &[&str],
-		removed: &[&str],
-		order: UnixMillis,
-	) -> Result<(), ClusterError> {
-		let hive_addr = hive_id(addr);
-		let locators: Vec<String> = removed.iter().map(|servlet| route_locator(addr, servlet)).collect();
-		let removed: Vec<&[u8]> = locators.iter().map(String::as_bytes).collect();
-
-		let membership = colony.membership();
-		membership.update_addresses(&test_signer(), slate(&hive_addr, added), &removed, order)
-	}
-
-	/// Fails the beats of the hive at `addr` in `colony` until its lease ends.
-	pub(super) fn retire(colony: &Colony, addr: &[u8]) -> Result<(), ClusterError> {
-		let membership = colony.membership();
-		let dialed = colony.dialed(addr);
-		for _ in 0..MAX_FAILURES {
-			membership.settle_beat(&dialed, Err(REFUSED))?;
-		}
-
-		Ok(())
-	}
-
-	/// The order of the newest control frame that `colony` applied for the
-	/// hive at `addr`, while it holds the hive.
-	pub(super) fn applied(colony: &Colony, addr: &[u8]) -> Result<Option<UnixMillis>, ClusterError> {
-		let entry = colony.hives.entry(addr)?;
-		Ok(entry.map(|entry| entry.applied))
 	}
 
 	/// Admits a hive at each of `addrs` into `colony`, each with one route.
@@ -1049,9 +875,6 @@ mod tests {
 		let admitted = addrs.iter().try_for_each(|addr| admit(colony, addr, "ping"));
 		admitted.expect("a fresh colony admits each fixture hive");
 	}
-
-	/// The status of a beat that the hive refused.
-	pub(super) const REFUSED: TransitStatus = TransitStatus::Unavailable;
 
 	/// An entry at `addr` bound to `signer` that `colony` does not hold, as a
 	/// heartbeat that outlived its registration dialed it.
@@ -1143,7 +966,7 @@ mod tests {
 	// its own.
 	tb_cases! {
 		fn a_live_beat_of_an_unheld_registration_settles_nothing(dialed: Dialed) -> TestResult {
-			let colony = Colony::new();
+			let colony = Colony::default();
 			admit_hives(&colony, &[b"hive1"]);
 
 			let granted = colony.dialed(b"hive1").lease;
@@ -1167,7 +990,7 @@ mod tests {
 	/// A live beat stores the utilization that the hive reported.
 	#[test]
 	fn a_live_beat_records_the_utilization_it_reported() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		admit_hives(&colony, &[b"hive1"]);
 		let dialed = colony.dialed(b"hive1");
 		colony.membership().settle_beat(&dialed, Ok(crate::bps!(5000)))?;
@@ -1182,7 +1005,7 @@ mod tests {
 	/// beat counts from one.
 	#[test]
 	fn a_live_beat_clears_the_failures_counted_before_it() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		admit_hives(&colony, &[b"hive1"]);
 
 		let membership = colony.membership();
@@ -1200,7 +1023,7 @@ mod tests {
 	/// comes between.
 	#[test]
 	fn a_failure_after_a_registration_again_reads_the_silence_since_the_renewal() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		admit_hives(&colony, &[b"hive1"]);
 		let dialed = colony.dialed(b"hive1");
 
@@ -1231,7 +1054,7 @@ mod tests {
 	/// A registration again keeps the utilization of the last live beat.
 	#[test]
 	fn a_registration_again_keeps_the_utilization() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		admit(&colony, HIVE, "ping")?;
 		colony.membership().settle_beat(&colony.dialed(HIVE), Ok(crate::bps!(5000)))?;
 		admit(&colony, HIVE, "ping")?;
@@ -1543,7 +1366,7 @@ mod tests {
 	// (CWE-362).
 	tb_cases! {
 		fn a_hive_frame_lands_past_the_newest_order((control, stated, refusal, newest): OrderRow) -> TestResult {
-			let colony = Colony::new();
+			let colony = Colony::default();
 			register_at(&colony, HIVE, &["ping"], REGISTERED_AT)?;
 
 			let result = control.send(&colony, stated.order());
@@ -1587,7 +1410,7 @@ mod tests {
 	/// order, so a frame that the hive sent between the two still lands.
 	#[test]
 	fn a_refused_update_leaves_the_newest_order() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		register_at(&colony, HIVE, &[], REGISTERED_AT)?;
 
 		// The hive holds no route, so a removal of one refuses.
@@ -1614,7 +1437,7 @@ mod tests {
 	/// registration it displaced in service, with the order it held.
 	#[test]
 	fn a_refused_reregistration_restores_the_hive_it_displaced() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		register_at(&colony, HIVE, &["ping"], REGISTERED_AT)?;
 		poison_routes(&colony.servlets);
 
@@ -1639,7 +1462,7 @@ mod tests {
 	// be.
 	tb_cases! {
 		fn a_retired_hive_refuses_its_older_frames((signer, past, refusal): ReturnRow) -> TestResult {
-			let colony = Colony::new();
+			let colony = Colony::default();
 			let last = colony.next_order();
 			register_at(&colony, HIVE, &["ping"], last)?;
 			retire(&colony, HIVE)?;
@@ -1663,7 +1486,7 @@ mod tests {
 	/// cannot register it again (CWE-362).
 	#[test]
 	fn a_departure_of_another_signer_keeps_the_tombstone_of_the_first() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		let last = colony.next_order();
 		register_at(&colony, HIVE, &["ping"], last)?;
 		retire(&colony, HIVE)?;
@@ -1682,7 +1505,7 @@ mod tests {
 	/// of its second departure (CWE-770).
 	#[test]
 	fn a_second_departure_of_a_hive_replaces_its_tombstone() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		admit(&colony, HIVE, "ping")?;
 		retire(&colony, HIVE)?;
 
@@ -1702,7 +1525,7 @@ mod tests {
 	#[test]
 	fn a_tombstone_leaves_once_its_order_leaves_the_window() -> TestResult {
 		let window = Duration::from_secs(5);
-		let mut colony = Colony::new();
+		let mut colony = Colony::default();
 		colony.hives = colony.hives.with_tombstone_window(window);
 
 		admit_hives(&colony, &[b"hive1"]);
@@ -1723,7 +1546,7 @@ mod tests {
 	/// of it in either registry.
 	#[test]
 	fn a_refused_first_registration_leaves_no_half() -> TestResult {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		poison_routes(&colony.servlets);
 
 		let refused = admit(&colony, b"hive-a", "echo");

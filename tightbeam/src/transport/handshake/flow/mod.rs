@@ -1031,14 +1031,17 @@ mod tests {
 	use crate::crypto::x509::KeyPurposes;
 	use crate::der::{Any, ErrorKind, Tag, TagNumber};
 	use crate::oids::HANDSHAKE_ABORT_ALERT;
+	use crate::over_each_flow;
+	use crate::testing::fixtures::handshake::{
+		create_default_test_profile, create_test_certificate, create_test_server, create_test_signed_data,
+	};
 	use crate::testing::{Aes256Sha3_512Provider, TestCmsServer, TestResult};
 	use crate::transport::envelopes::TransportEnvelope;
 	use crate::transport::handshake::tests::{
-		acknowledgement, build_test_client_finished, create_default_test_profile, create_test_certificate,
-		create_test_server, create_test_signed_data, finished_attribute, fixture_confirmation, fixture_ephemeral,
+		acknowledgement, build_test_client_finished, finished_attribute, fixture_confirmation, fixture_ephemeral,
 		fixture_sealer, fixture_transcript_hash, foreign_profile, foreign_transcript_hash, negated, off_curve_point,
-		over_each_flow, put_off_curve_key, replied, same_key_twin, sealed_finished, two_valued_name,
-		with_certificate_set, with_unsigned_attrs, without_attribute, TestFlow,
+		put_off_curve_key, replied, same_key_twin, sealed_finished, two_valued_name, with_certificate_set,
+		with_unsigned_attrs, without_attribute, TestFlow,
 	};
 	use crate::transport::handshake::{Handshake, HandshakeAlert, HandshakePhase, PeerAuthentication};
 	use crate::x509::Certificate;

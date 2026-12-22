@@ -128,6 +128,7 @@ impl From<Duration> for FreshnessWindow {
 ///   This clock then moves back to that reading, as a restart starts it there,
 ///   and a replay across that step reads as new once.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 pub(crate) struct PruneClock {
 	window: FreshnessWindow,
 	at: UnixMillis,
@@ -136,6 +137,7 @@ pub(crate) struct PruneClock {
 impl PruneClock {
 	/// A clock that no prune read yet, for a ledger that keeps its records for
 	/// `window`.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(crate) fn new(window: FreshnessWindow) -> Self {
 		Self { window, at: UnixMillis::default() }
 	}
@@ -175,8 +177,8 @@ impl PruneClock {
 	}
 
 	/// The clock that the last advance moved this one to.
-	#[cfg(all(test, feature = "testing-fdr"))]
-	pub(crate) fn latest(self) -> UnixMillis {
+	#[cfg(feature = "testing-fdr")]
+	pub fn latest(self) -> UnixMillis {
 		self.at
 	}
 }

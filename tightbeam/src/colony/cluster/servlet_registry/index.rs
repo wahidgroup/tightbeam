@@ -42,6 +42,7 @@ impl ServletRegistry {
 	/// - [`ClusterError::ServletNotOwned`] -- another owner holds a key or
 	///   socket the slate claims, or a route under the hive's bucket.
 	/// - [`ClusterError::LockPoisoned`] -- the route lock is poisoned.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(in crate::colony::cluster) fn reconcile_by_hive(&self, slate: HiveSlate) -> Result<(), ClusterError> {
 		let (hive_id, entries) = slate.into_parts();
 		let bucket = Bucket { id: hive_id.as_ref(), owner: Owner::hive(hive_id.as_ref()) };
@@ -72,6 +73,7 @@ impl ServletRegistry {
 	/// - [`ClusterError::PeerCapExceeded`] -- the slate would pass a direct-route cap.
 	/// - [`ClusterError::PeerSlateConflict`] -- another owner holds a key or socket.
 	/// - [`ClusterError::LockPoisoned`] -- the route lock is poisoned.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(in crate::colony::cluster) fn reconcile_peer_slate(
 		&self,
 		ad: AdmittedPeerAd,
@@ -107,6 +109,7 @@ impl ServletRegistry {
 	/// - Each bucket refuses stale advertisements on its own order ledger, as direct slates do (CWE-294).
 	///
 	/// The change it returns says whether the trail is new to its bucket.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(in crate::colony::cluster) fn reconcile_relay_trail(
 		&self,
 		trail: RelayTrail,
@@ -129,6 +132,7 @@ impl ServletRegistry {
 	///
 	/// A route another owner landed under the same bucket bytes belongs to
 	/// that owner, so it stays in place (CWE-639).
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(in crate::colony::cluster) fn remove_by_hive(
 		&self,
 		hive_id: impl AsRef<[u8]>,
@@ -152,6 +156,7 @@ impl ServletRegistry {
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the route lock is poisoned.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(in crate::colony::cluster) fn withdraw_peer_by_dial(
 		&self,
 		gateway: impl Into<PeerAddress>,
@@ -168,6 +173,7 @@ impl ServletRegistry {
 	/// - [`ClusterError::ServletNotOwned`] -- an address belongs to another owner.
 	/// - [`ClusterError::ServletNotFound`] -- a removal names an absent address.
 	/// - [`ClusterError::LockPoisoned`] -- the route lock is poisoned.
+	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 	pub(in crate::colony::cluster) fn apply_address_update(
 		&self,
 		added: HiveSlate,

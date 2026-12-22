@@ -18,18 +18,16 @@
 //!   so a drained hive holds no route.
 //! - Each answer to a refusal lands below the order bound of the model.
 //!
-//! [`ColonyMembership`]: super::ColonyMembership
+//! [`ColonyMembership`]: tightbeam::colony::cluster::registry::ColonyMembership
 
 use core::time::Duration;
 use std::sync::OnceLock;
 
-use crate::clock::{Clock, UnixMillis};
-use crate::colony::cluster::ClusterError;
-use crate::colony::urn::ColonyNamespace;
-use crate::testing::fdr::{Graph, Model};
-
-use super::tests::{applied, register_at, retire, update_at, Colony, HIVE};
-use super::SharedId;
+use tightbeam::clock::{Clock, UnixMillis};
+use tightbeam::colony::cluster::{ClusterError, SharedId};
+use tightbeam::colony::urn::ColonyNamespace;
+use tightbeam::testing::fdr::{Graph, Model};
+use tightbeam::testing::fixtures::registry::{applied, register_at, retire, update_at, Colony, HIVE};
 
 /// The servlet types of the two routes of the hive.
 const ROUTES: [&str; 2] = ["ping", "echo"];
@@ -267,7 +265,7 @@ struct Network {
 impl Network {
 	/// A gateway that applied the registration of the hive with no route.
 	fn new(rules: Rules) -> Self {
-		let colony = Colony::new();
+		let colony = Colony::default();
 		let base = colony.clock.unix();
 		let first = base.saturating_add(Duration::from_millis(u64::from(FIRST_ORDER)));
 		let registered = register_at(&colony, HIVE, &[], first);
@@ -301,11 +299,9 @@ impl Network {
 	/// Puts `body` in flight at the next order of the hive.
 	///
 	/// A step of the hive issues its order and reads its slate as one step.
-	/// [`IssueClock::stamped`] issues the order before the read, and
+	/// `IssueClock::stamped` issues the order before the read, and
 	/// `notify_scaling` issues it after the change lands, so a change that a
 	/// read misses takes a later order.
-	///
-	/// [`IssueClock::stamped`]: crate::colony::protocol::IssueClock::stamped
 	fn send(&mut self, body: Body) {
 		self.flight.push(Sent { order: self.next, body });
 		self.next += 1;
