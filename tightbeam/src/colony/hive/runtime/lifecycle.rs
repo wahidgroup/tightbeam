@@ -25,7 +25,6 @@ use crate::colony::urn::ColonyResource;
 use crate::constants::DEFAULT_MAX_SERVER_CONNECTIONS;
 use crate::instrumentation::events::HIVE_ESTABLISHED;
 use crate::macros::server::AcceptedConnection;
-use crate::policy::TransitStatus;
 use crate::runtime::{rt, TaskGroup};
 use crate::trace::TraceCollector;
 use crate::transport::accept::AcceptPlane;
@@ -118,8 +117,10 @@ pub struct HiveRuntime<P: Protocol, R: ServletRegistry = HashMapRegistry> {
 	config: HiveConfig,
 	trace: Arc<TraceCollector>,
 	lifecycle: Lifecycle<P>,
-	/// Every background task that this runtime starts.
+	/// The scaling loop and the fan-outs that it starts, which a drain stops.
 	tasks: TaskGroup,
+	/// The anti-entropy beat, which runs until the hive stops.
+	beat: TaskGroup,
 	utilization: Arc<AtomicU16>,
 	drain: DrainMode,
 	/// The admission lock of the instance set, which the control plane and
@@ -220,6 +221,7 @@ impl<P: Protocol, R: ServletRegistry> HiveRuntime<P, R> {
 			trace,
 			lifecycle: Lifecycle::Provisional,
 			tasks: TaskGroup::default(),
+			beat: TaskGroup::default(),
 			utilization: Arc::new(AtomicU16::new(0)),
 			drain: DrainMode::default(),
 			admission: Arc::default(),
@@ -255,6 +257,7 @@ impl<P: Protocol, R: ServletRegistry> HiveRuntime<P, R> {
 	/// run it, so a dropped hive leaks no servlet.
 	fn release(&mut self) {
 		self.tasks.abort_all();
+		self.beat.abort_all();
 		if let Lifecycle::Established { control } = &mut self.lifecycle {
 			if let Some(plane) = control.take() {
 				rt::abort(&plane.handle);
@@ -463,9 +466,9 @@ where
 		self.tasks.adopt(ScalingLoop::new(self, hive_addr).spawn());
 
 		// Gateway registries are soft state, so a hive with a control plane
-		// re-announces its slate each interval.
+		// re-announces its slate each interval until it stops.
 		if let Some(link) = self.cluster_link() {
-			self.tasks.adopt(link.spawn_reregister());
+			self.beat.adopt(link.spawn_reregister());
 		}
 
 		Ok(())
@@ -513,9 +516,10 @@ where
 
 		let cluster_addr = *cluster_addr;
 		let response = link.register(cluster_addr).await?;
-		// The hive remembers a gateway only after the gateway accepts, so the
-		// re-announce beat and the scaling fan-out skip a gateway that refused.
-		if response.status == TransitStatus::Ok {
+		// The hive remembers a gateway that holds it, so the re-announce beat
+		// and the scaling fan-out skip a gateway that refused, and reach one
+		// that holds a newer frame of this hive until a later frame lands.
+		if response.holds_the_hive() {
 			link.remember(cluster_addr);
 		}
 
@@ -525,9 +529,12 @@ where
 	async fn drain(&self) -> Result<(), TightBeamError> {
 		self.drain.begin();
 
-		// The beats stop before the wait on commands, because a re-announce or
-		// a scale-up that outlived the wait would reinstall the routes this
-		// drain withdraws (CWE-362).
+		// The scaling tasks stop before the wait on commands, because a
+		// scale-up that outlived the wait would reinstall the routes this drain
+		// withdraws (CWE-362). The re-announce beat runs on. Each beat takes
+		// its order before it reads the slate, so a beat that read the routes
+		// before this drain carries a lower order than the emptied slate, and
+		// a gateway that holds the emptied slate refuses it.
 		self.tasks.abort_all();
 
 		// One deadline on the hive clock bounds the wait on commands and the
@@ -550,7 +557,9 @@ where
 		let servlets_drained = deadline.within(all_drained).await;
 
 		// The emptied slate goes out at once, so gateways retire this hive's
-		// routes ahead of the heartbeat that would eventually miss.
+		// routes ahead of the heartbeat that would eventually miss. A gateway
+		// that refuses it, such as one that holds a newer frame of an earlier
+		// run of this hive, takes the emptied slate at a later beat.
 		if let Some(link) = self.cluster_link() {
 			link.announce_slate().await?;
 		}
@@ -576,6 +585,7 @@ mod tests {
 	use crate::colony::hive::fixtures::{echo_type, Probe};
 	use crate::colony::hive::ServletScaleConfig;
 	use crate::colony::protocol::ServletInfo;
+	use crate::policy::TransitStatus;
 	use crate::tb_cases;
 	use crate::testing::TestResult;
 	use crate::transport::TokioListener;

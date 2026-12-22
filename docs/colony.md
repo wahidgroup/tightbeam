@@ -253,11 +253,13 @@ These errors come from the trait:
 
 A drain takes five steps:
 
-1. The hive refuses every later command but the heartbeat, and stops its background beats.
+1. The hive refuses every later command but the heartbeat, and stops its scaling loop and its scaling fan-outs.
 2. It waits until no command is in flight, or until the drain timeout passes.
 3. Each servlet drains through `ServletBox::drain_boxed` within what remains of the timeout.
 4. A servlet that still drains when the timeout passes drops unfinished.
 5. The hive announces its empty slate, so gateways retire its routes, and records each gateway's answer as `HIVE_REREGISTERED`.
+
+The re-announce beat runs until the hive stops, so a gateway that refuses the empty slate of the drain takes it at a later beat.
 
 ### `HiveConfig`
 
@@ -477,6 +479,16 @@ The dial list, the advertised address, the dial allowlist, the discovery table, 
 | `ExportGrant`       | `grants(target, session, relayed)` widens the boundary for selected callers                                        |
 | `ExportGate`        | `evaluate(target, session, planes, relayed)` narrows it, and every gate must pass                                  |
 | `TrustPlanes`       | The two trust stores as one classifier. `classify_session` answers a `Party`: `FirstParty`, `Peer`, or `Untrusted` |
+
+### Hive registrations
+
+A gateway applies the registrations and address updates of one hive in the order that the hive issued them:
+
+- Each frame states its issue time in `metadata.order`, and the issue times of one run of a hive increase strictly.
+- The gateway refuses a frame at or below the issue time of the newest frame that it applied for the hive, with `ClusterError::StaleHiveControl`, and answers `Aborted`. A refused frame changes no route, and its signature stays recorded, so a capture of it refuses as a replay.
+- A hive issues the order of a registration before it reads its slate, and the order of a scaling update after the change lands, so a change that a slate misses takes a later order.
+- A hive that a gateway answers `Aborted` keeps that gateway, and each slate announcement stamps the slate again under the notify retry policy. A hive that restarts with its clock behind its last issue time is answered `Aborted` until its clock passes that time.
+- The gateway keeps the newest issue time of a hive whose lease ends for one control freshness window, one for each signer that leaves an address, so a frame that the hive sent before it left cannot register it again. A frame older than that window fails the freshness check.
 
 ### Heartbeats
 

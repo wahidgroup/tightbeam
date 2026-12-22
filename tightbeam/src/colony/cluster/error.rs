@@ -117,6 +117,12 @@ pub enum ClusterError {
 	#[error("Peer advertisement is stale")]
 	StalePeerAd,
 
+	/// A hive registration or address update is no newer than the newest
+	/// control frame that the gateway applied for that hive, or that it holds
+	/// for a hive that left.
+	#[error("Hive control frame is stale")]
+	StaleHiveControl,
+
 	/// The gossip journal refused a record: the journal is at capacity, or the
 	/// record's signer is at its cap for that record kind.
 	#[error("Gossip journal at capacity")]
@@ -147,15 +153,28 @@ impl From<AddrParseError> for ClusterError {
 impl ClusterError {
 	/// The status a refused hive registration or address update answers with.
 	///
-	/// A poisoned registry is this gateway's fault, so it answers `Unavailable`
-	/// and not a denial of the hive's right to register. Every other refusal is
-	/// a claim the gateway judged and denied.
+	/// - A poisoned registry is this gateway's fault, so it answers `Unavailable` and not a denial.
+	/// - A stale frame answers `Aborted`, a failed sequence check, so the hive keeps the gateway and retries.
+	/// - Every other refusal is a claim the gateway judged and denied.
 	#[must_use]
 	pub(crate) fn transit_status(&self) -> TransitStatus {
 		match self {
 			ClusterError::LockPoisoned => TransitStatus::Unavailable,
+			ClusterError::StaleHiveControl => TransitStatus::Aborted,
 			_ => TransitStatus::PermissionDenied,
 		}
+	}
+
+	/// Whether the gateway frees the replay slot of a hive control frame that
+	/// the membership step refused with this error.
+	///
+	/// A stale frame stays stale at each resend while the gateway holds the
+	/// order that refused it, so its slot stays spent and a captured copy buys
+	/// its holder nothing (CWE-294). Every other refusal can clear, so the hive
+	/// can resend the same signed frame.
+	#[must_use]
+	pub(crate) fn releases_replay(&self) -> bool {
+		!matches!(self, ClusterError::StaleHiveControl)
 	}
 
 	/// The transit status a failed forward relays to the caller.
@@ -232,6 +251,7 @@ impl ClusterError {
 			| Self::ServletNotOwned
 			| Self::ServletNotFound
 			| Self::SignerMismatch
+			| Self::StaleHiveControl
 			| Self::GossipJournalAtCapacity
 			| Self::GossipJournalUnavailable
 			| Self::OversizedReconcileReply
@@ -269,6 +289,7 @@ impl ClusterError {
 			| Self::PeerSlateConflict
 			| Self::PeerCapExceeded
 			| Self::StalePeerAd
+			| Self::StaleHiveControl
 			| Self::GossipJournalAtCapacity
 			| Self::GossipJournalUnavailable
 			| Self::OversizedReconcileReply
@@ -324,6 +345,7 @@ impl ClusterError {
 			Self::PeerSlateConflict => "peer-slate-conflict",
 			Self::PeerCapExceeded => "peer-cap-exceeded",
 			Self::StalePeerAd => "stale-peer-ad",
+			Self::StaleHiveControl => "stale-hive-control",
 			Self::GossipJournalAtCapacity => "gossip-journal-at-capacity",
 			Self::GossipJournalUnavailable => "gossip-journal-unavailable",
 			Self::OversizedReconcileReply => "oversized-reconcile-reply",
@@ -365,6 +387,21 @@ mod tests {
 			a_poisoned_lock_is_unavailable => (ClusterError::LockPoisoned, TransitStatus::Unavailable),
 			a_signer_mismatch_is_denied => (ClusterError::SignerMismatch, TransitStatus::PermissionDenied),
 			an_unowned_servlet_is_denied => (ClusterError::ServletNotOwned, TransitStatus::PermissionDenied),
+			a_stale_hive_frame_is_aborted => (ClusterError::StaleHiveControl, TransitStatus::Aborted),
+		}
+	}
+
+	// A stale frame keeps its replay slot, and every other membership refusal
+	// frees it for a resend of the same frame.
+	tb_cases! {
+		fn releases_replay_of((error, expected): (ClusterError, bool)) {
+			let releases = error.releases_replay();
+			assert_eq!(releases, expected);
+		}
+		cases {
+			a_stale_hive_frame_keeps_its_slot => (ClusterError::StaleHiveControl, false),
+			a_signer_mismatch_frees_its_slot => (ClusterError::SignerMismatch, true),
+			an_unowned_servlet_frees_its_slot => (ClusterError::ServletNotOwned, true),
 		}
 	}
 
