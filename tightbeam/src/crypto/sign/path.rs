@@ -16,10 +16,10 @@
 //!    one below it (RFC 5280 §6.1.3(a)(4)).
 //! 3. A self-issued certificate, or an issuer that the set does not hold, ends the path.
 //!
-//! The walk refuses two certificates of one subject, and a path that returns
-//! to a certificate it holds. The store then validates the path to one of its
-//! trust anchors (RFC 5280 §6.1). A signing identity holds only a chain that
-//! the walk takes whole.
+//! The walk refuses an issuer that two certificates of the set carry as
+//! subject, and a path that returns to a certificate it holds. The store then
+//! validates the path to one of its trust anchors (RFC 5280 §6.1). A signing
+//! identity holds only a chain that the walk takes whole.
 
 use core::iter;
 
@@ -37,6 +37,7 @@ use crate::crypto::x509::error::CertificateValidationError;
 use crate::der::asn1::{ContextSpecificRef, SetOfVec};
 use crate::der::{Encode, TagMode, TagNumber};
 use crate::frame::CERTIFICATES_TAG;
+use crate::x509::name::Name;
 use crate::x509::Certificate;
 
 /// The certification path of a signing certificate as a `SignedData`
@@ -63,6 +64,50 @@ pub struct PresentedPath {
 /// [`CertificateValidation`]: crate::crypto::x509::policy::CertificateValidation
 pub(crate) struct PresentedIssuers(Vec<Certificate>);
 
+/// The names of a certificate that the walk of [`PresentedPath`] reads.
+trait CertificateNames {
+	/// The type of a name, which the walk compares for equality.
+	type Name: PartialEq;
+
+	/// The name that the certificate carries as subject.
+	fn subject(&self) -> &Self::Name;
+
+	/// The name that the certificate carries as issuer.
+	fn issuer(&self) -> &Self::Name;
+}
+
+impl CertificateNames for Certificate {
+	type Name = Name;
+
+	fn subject(&self) -> &Name {
+		&self.tbs_certificate.subject
+	}
+
+	fn issuer(&self) -> &Name {
+		&self.tbs_certificate.issuer
+	}
+}
+
+/// A refusal of the walk of [`PresentedPath`], which names the issuer that
+/// the walk refuses.
+#[derive(Debug)]
+enum OrderRefusal<'n, N> {
+	/// Two certificates of the set carry the name as subject.
+	AmbiguousIssuer(&'n N),
+	/// The name is the subject of the leaf, or of a certificate that the walk
+	/// has taken.
+	PathCycle(&'n N),
+}
+
+impl From<OrderRefusal<'_, Name>> for CertificateValidationError {
+	fn from(refusal: OrderRefusal<'_, Name>) -> Self {
+		match refusal {
+			OrderRefusal::AmbiguousIssuer(issuer) => Self::AmbiguousIssuer { issuer: issuer.to_string() },
+			OrderRefusal::PathCycle(issuer) => Self::PathCycle { issuer: issuer.to_string() },
+		}
+	}
+}
+
 impl PresentedPath {
 	/// Refuse a set of `presented` certificates past [`MAX_PRESENTED_PATH`].
 	///
@@ -87,7 +132,9 @@ impl PresentedPath {
 	///
 	/// - [`CertificateValidationError::PathLenExceeded`] -- the set holds more
 	///   than [`MAX_PRESENTED_PATH`] certificates.
-	/// - The errors of [`Self::issuer_order`].
+	/// - [`CertificateValidationError::AmbiguousIssuer`] -- two certificates of
+	///   `held` carry as subject the name of one issuer.
+	/// - [`CertificateValidationError::PathCycle`] -- the walk returns to a certificate of the path.
 	pub(crate) fn walk(leaf: Certificate, held: Vec<Certificate>) -> Result<Self, CertificateValidationError> {
 		Self::bound(held.len().saturating_add(1))?;
 		let order = Self::issuer_order(&leaf, &held)?;
@@ -110,25 +157,28 @@ impl PresentedPath {
 	///
 	/// # Errors
 	///
-	/// - [`CertificateValidationError::AmbiguousIssuer`] -- two certificates of
-	///   `held` carry as subject the name of one issuer.
-	/// - [`CertificateValidationError::PathCycle`] -- the walk returns to a certificate of the path.
-	fn issuer_order(leaf: &Certificate, held: &[Certificate]) -> Result<Vec<usize>, CertificateValidationError> {
+	/// - [`OrderRefusal::AmbiguousIssuer`] -- two certificates of `held` carry
+	///   as subject the name of one issuer.
+	/// - [`OrderRefusal::PathCycle`] -- the walk returns to a certificate of the path.
+	fn issuer_order<'c, C: CertificateNames>(
+		leaf: &'c C,
+		held: &'c [C],
+	) -> Result<Vec<usize>, OrderRefusal<'c, C::Name>> {
 		let mut order: Vec<usize> = Vec::new();
 		let mut current = leaf;
-		while current.tbs_certificate.issuer != current.tbs_certificate.subject {
-			let issuer = &current.tbs_certificate.issuer;
-			let names_issuer = |(_, held): &(usize, &Certificate)| held.tbs_certificate.subject == *issuer;
+		while current.issuer() != current.subject() {
+			let issuer = current.issuer();
+			let names_issuer = |(_, held): &(usize, &C)| held.subject() == issuer;
 			let mut named = held.iter().enumerate().filter(names_issuer);
 			let Some((position, next)) = named.next() else {
 				break;
 			};
 
 			if named.next().is_some() {
-				return Err(CertificateValidationError::AmbiguousIssuer { issuer: issuer.to_string() });
+				return Err(OrderRefusal::AmbiguousIssuer(issuer));
 			}
-			if order.contains(&position) || leaf.tbs_certificate.subject == *issuer {
-				return Err(CertificateValidationError::PathCycle { issuer: issuer.to_string() });
+			if order.contains(&position) || leaf.subject() == issuer {
+				return Err(OrderRefusal::PathCycle(issuer));
 			}
 
 			order.push(position);
@@ -226,5 +276,209 @@ impl PresentedCertificates {
 	/// binds as it is sent.
 	pub(crate) fn field(&self) -> &[u8] {
 		&self.field
+	}
+}
+
+/// Code proofs of the walk of [`PresentedPath`], which `cargo kani` runs over
+/// every leaf and every set of up to 3 certificates of drawn names.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The most certificates of a set that the proofs draw.
+	const HELD: usize = 3;
+
+	/// The number of names that a drawn certificate can carry.
+	const NAMES: u8 = 4;
+
+	/// A certificate whose names the proofs draw.
+	#[derive(Clone, Copy)]
+	struct Drawn {
+		/// The name that the certificate carries as subject.
+		subject: u8,
+		/// The name that the certificate carries as issuer.
+		issuer: u8,
+	}
+
+	impl CertificateNames for Drawn {
+		type Name = u8;
+
+		fn subject(&self) -> &u8 {
+			&self.subject
+		}
+
+		fn issuer(&self) -> &u8 {
+			&self.issuer
+		}
+	}
+
+	/// A walk that orders the issuers of a leaf among a set.
+	type Walk = for<'c> fn(&'c Drawn, &'c [Drawn]) -> Result<Vec<usize>, OrderRefusal<'c, u8>>;
+
+	/// A certificate whose subject and issuer are each a name below [`NAMES`].
+	fn any_drawn() -> Drawn {
+		let subject = kani::any_where(|name: &u8| *name < NAMES);
+		let issuer = kani::any_where(|name: &u8| *name < NAMES);
+		Drawn { subject, issuer }
+	}
+
+	/// The number of certificates of `held` that carry `name` as subject.
+	fn carrying(held: &[Drawn], name: u8) -> usize {
+		held.iter().filter(|cert| cert.subject == name).count()
+	}
+
+	/// Whether `name` lies on a ring of `held`, in which each certificate is
+	/// the one carrier of the issuer of the one before it, and none is
+	/// self-issued.
+	fn on_a_ring(held: &[Drawn], name: u8) -> bool {
+		let mut at = name;
+		for _ in 0..held.len() {
+			let Some(carrier) = held.iter().find(|cert| cert.subject == at) else {
+				return false;
+			};
+			if carrying(held, at) != 1 || carrier.issuer == carrier.subject {
+				return false;
+			}
+
+			at = carrier.issuer;
+			if at == name {
+				return true;
+			}
+		}
+
+		false
+	}
+
+	/// Asserts that `walk` holds this rule over a drawn leaf and set:
+	///
+	/// - Each step of an accepted walk takes the one certificate whose subject
+	///   is the issuer of the one below it.
+	/// - No step returns to the subject of the leaf.
+	/// - An accepted walk ends at a self-issued certificate, or at an issuer that the set does not hold.
+	/// - An ambiguous refusal names an issuer that two certificates carry.
+	/// - A cycle refusal names an issuer that one certificate carries, and that
+	///   is the subject of the leaf or lies on a ring.
+	///
+	/// [`the_walk_takes_each_chain_that_the_rule_admits`] proves the converse,
+	/// so the walk refuses only a set that holds no such chain.
+	fn the_walk_takes_the_one_chain_of_names(walk: Walk) {
+		let leaf = any_drawn();
+		let drawn = [any_drawn(), any_drawn(), any_drawn()];
+		let len = kani::any_where(|len: &usize| *len <= HELD);
+		let held = &drawn[..len];
+
+		match walk(&leaf, held) {
+			Ok(order) => {
+				let mut below = leaf;
+				for position in order.iter() {
+					let next = held[*position];
+					assert!(next.subject == below.issuer);
+					assert!(carrying(held, below.issuer) == 1);
+					assert!(below.issuer != leaf.subject);
+					below = next;
+				}
+
+				kani::cover!(order.len() == HELD, "a walk that takes the whole set");
+				kani::cover!(
+					below.issuer == below.subject && !order.is_empty(),
+					"a walk to a self-issued issuer"
+				);
+				kani::cover!(below.issuer != below.subject, "a walk to an issuer that the set does not hold");
+
+				assert!(below.issuer == below.subject || carrying(held, below.issuer) == 0);
+			}
+			Err(OrderRefusal::AmbiguousIssuer(issuer)) => {
+				kani::cover!(true, "an ambiguous issuer");
+				assert!(carrying(held, *issuer) >= 2);
+			}
+			Err(OrderRefusal::PathCycle(issuer)) => {
+				kani::cover!(*issuer == leaf.subject, "a walk back to the leaf");
+				kani::cover!(*issuer != leaf.subject, "a walk around a ring");
+				assert!(carrying(held, *issuer) == 1);
+				assert!(*issuer == leaf.subject || on_a_ring(held, *issuer));
+			}
+		}
+	}
+
+	/// The walk of [`PresentedPath`] holds the rule of
+	/// [`the_walk_takes_the_one_chain_of_names`].
+	#[kani::proof]
+	#[kani::unwind(5)]
+	fn an_accepted_walk_is_the_one_chain_of_names() {
+		the_walk_takes_the_one_chain_of_names(PresentedPath::issuer_order::<Drawn>);
+	}
+
+	/// The control: a walk that takes the first certificate of a name, and
+	/// reads no second one, breaks the rule.
+	#[kani::proof]
+	#[kani::unwind(5)]
+	#[kani::should_panic]
+	fn a_walk_that_takes_the_first_issuer_breaks_the_rule() {
+		the_walk_takes_the_one_chain_of_names(|leaf, held| {
+			let mut order: Vec<usize> = Vec::new();
+			let mut current = leaf;
+			while current.issuer != current.subject {
+				let issuer = &current.issuer;
+				let Some(position) = held.iter().position(|cert| cert.subject == *issuer) else {
+					break;
+				};
+				if order.contains(&position) || leaf.subject == *issuer {
+					return Err(OrderRefusal::PathCycle(issuer));
+				}
+
+				order.push(position);
+				current = &held[position];
+			}
+
+			Ok(order)
+		});
+	}
+
+	/// The walk takes each chain that the rule admits. The proof draws a leaf,
+	/// a set, and an order of the set, and keeps each draw in which the order
+	/// is a chain of the rule of [`the_walk_takes_the_one_chain_of_names`].
+	#[kani::proof]
+	#[kani::unwind(5)]
+	fn the_walk_takes_each_chain_that_the_rule_admits() {
+		let leaf = any_drawn();
+		let drawn = [any_drawn(), any_drawn(), any_drawn()];
+		let len = kani::any_where(|len: &usize| *len <= HELD);
+		let held = &drawn[..len];
+		let depth = kani::any_where(|depth: &usize| *depth <= len);
+		let order: [usize; HELD] = kani::any();
+
+		// 1. Each step takes the one certificate whose subject is the issuer
+		//    of the one below it, past no self-issued certificate and no
+		//    subject of the leaf.
+		let mut below = leaf;
+		for at in 0..depth {
+			kani::assume(order[at] < len);
+			let next = held[order[at]];
+			kani::assume(below.issuer != below.subject && below.issuer != leaf.subject);
+			kani::assume(carrying(held, below.issuer) == 1 && next.subject == below.issuer);
+			below = next;
+		}
+
+		// 2. The chain ends at a self-issued certificate, or at an issuer that the set does not hold.
+		kani::assume(below.issuer == below.subject || carrying(held, below.issuer) == 0);
+
+		let twins = held.iter().any(|cert| carrying(held, cert.subject) >= 2);
+		kani::cover!(depth == HELD, "a chain of the whole set");
+		kani::cover!(
+			depth > 0 && below.issuer == below.subject,
+			"a chain to a self-issued certificate"
+		);
+		kani::cover!(depth < len, "a chain beside a certificate off it");
+		kani::cover!(
+			depth == 0 && leaf.issuer == leaf.subject && carrying(held, leaf.subject) > 0,
+			"a self-issued leaf beside a certificate of its subject"
+		);
+		kani::cover!(depth > 0 && twins, "a chain beside two certificates of one subject");
+
+		// The proof compares each place alone, so it unwinds no `memcmp` of the
+		// bytes.
+		let walk = PresentedPath::issuer_order(&leaf, held);
+		let taken = |walked: &[usize]| walked.len() == depth && (0..depth).all(|at| walked[at] == order[at]);
+		assert!(walk.is_ok_and(|walked| taken(&walked)));
 	}
 }
