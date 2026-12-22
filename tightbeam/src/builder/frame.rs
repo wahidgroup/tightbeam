@@ -48,6 +48,8 @@ use crate::crypto::sign::{
 };
 #[cfg(any(feature = "digest", feature = "aead"))]
 use crate::der::oid::AssociatedOid;
+#[cfg(feature = "colony")]
+use crate::der::Encode;
 #[cfg(any(feature = "aead", feature = "digest", feature = "signature"))]
 use crate::error::ReceivedExpectedError;
 #[cfg(all(feature = "aead", feature = "signature"))]
@@ -253,11 +255,43 @@ impl From<ErrorAccumulator> for Vec<TightBeamError> {
 	}
 }
 
+/// A message lent in place of an owned `T`. Its DER is the DER of the `T`
+/// that holds the same parts.
+///
+/// [`FrameBuilder::with_lent_message`] composes a frame from it, so no part
+/// copies into an owned `T`. A test pins the two encodings of each lent form.
+#[cfg(feature = "colony")]
+pub(crate) trait LentMessage<T: Message>: Encode {}
+
+/// The message of a build.
+enum Body<T> {
+	/// A message that step 1 of the build encodes.
+	Typed(T),
+	/// The DER of a lent message, which the builder encodes as it takes it.
+	#[cfg(feature = "colony")]
+	Encoded(Vec<u8>),
+}
+
+impl<T: Message> Body<T> {
+	/// The DER of the message.
+	///
+	/// # Errors
+	///
+	/// - [`TightBeamError::SerializationError`] -- a typed message fails to encode.
+	fn into_der(self) -> Result<Vec<u8>> {
+		match self {
+			Self::Typed(message) => crate::encode(&message),
+			#[cfg(feature = "colony")]
+			Self::Encoded(der) => Ok(der),
+		}
+	}
+}
+
 /// A fluent builder that creates a tightbeam [`Frame`] and generates its
 /// metadata.
 pub struct FrameBuilder<T: Message> {
 	version: Version,
-	message: Option<T>,
+	message: Option<Body<T>>,
 	message_oid: Option<ObjectIdentifier>,
 	metadata_builder: MetadataBuilder,
 	errors: ErrorAccumulator,
@@ -326,7 +360,21 @@ impl<T: Message> FrameBuilder<T> {
 
 	/// Set the message body.
 	pub fn with_message(mut self, message: T) -> Self {
-		self.message = Some(message);
+		self.message = Some(Body::Typed(message));
+		self
+	}
+
+	/// Set the message body from `message`, a lent form of `T`.
+	///
+	/// The DER of `message` is the body, so no part of the message copies
+	/// into an owned `T`. A failure to encode `message` fails the build.
+	#[cfg(feature = "colony")]
+	pub(crate) fn with_lent_message(mut self, message: &impl LentMessage<T>) -> Self {
+		match crate::encode(message) {
+			Ok(der) => self.message = Some(Body::Encoded(der)),
+			Err(error) => self.errors.push(error),
+		}
+
 		self
 	}
 
@@ -768,7 +816,7 @@ impl<T: Message> FrameBuilder<T> {
 	/// Encode the message, then commit to, compress, and encrypt it when
 	/// configured.
 	fn build_message_bytes(
-		message: T,
+		message: Body<T>,
 		metadata_builder: MetadataBuilder,
 		#[cfg(feature = "digest")] commitment: Option<Digestor>,
 		#[cfg(feature = "compress")] compressor: Option<Box<dyn Compressor>>,
@@ -779,9 +827,9 @@ impl<T: Message> FrameBuilder<T> {
 		#[cfg(any(feature = "digest", feature = "compress", feature = "aead"))]
 		let mut metadata_builder = metadata_builder;
 
-		// 1. Encode the message in ASN.1, and commit to that one encoding when
-		// a commitment is set.
-		let bytes = crate::encode(&message)?;
+		// 1. Encode the message in ASN.1, where a lent message arrives encoded,
+		// and commit to that one encoding when a commitment is set.
+		let bytes = message.into_der()?;
 		#[cfg(feature = "digest")]
 		if let Some(commit) = commitment {
 			let integrity = commit(&bytes)?;
@@ -885,6 +933,8 @@ mod tests {
 	use crate::compress::ZstdCompression;
 	#[cfg(feature = "sha3")]
 	use crate::crypto::hash::Sha3_256;
+	#[cfg(feature = "colony")]
+	use crate::der::{EncodeValue, ErrorKind, FixedTag, Length, Tag, Writer};
 	#[cfg(feature = "zstd")]
 	use crate::error::CompressionResult;
 
@@ -1015,6 +1065,39 @@ mod tests {
 		let short = refuses_the_short_salt;
 		let both_short = |errors: &[TightBeamError]| matches!(errors, [first, second] if short(first) && short(second));
 		assert!(matches!(result, Err(TightBeamError::Sequence(errors)) if both_short(errors.as_slice())));
+	}
+
+	/// A lent form of [`TestMessage`] whose encoder refuses it as too long.
+	#[cfg(feature = "colony")]
+	struct Overlong;
+
+	#[cfg(feature = "colony")]
+	impl EncodeValue for Overlong {
+		fn value_len(&self) -> crate::der::Result<Length> {
+			Err(ErrorKind::Overlength.into())
+		}
+
+		fn encode_value(&self, _: &mut impl Writer) -> crate::der::Result<()> {
+			Err(ErrorKind::Overlength.into())
+		}
+	}
+
+	#[cfg(feature = "colony")]
+	impl FixedTag for Overlong {
+		const TAG: Tag = Tag::Sequence;
+	}
+
+	#[cfg(feature = "colony")]
+	impl LentMessage<TestMessage> for Overlong {}
+
+	/// A lent message that fails to encode fails the build with the error of
+	/// its encoder, though the builder held a typed message before it.
+	#[test]
+	#[cfg(feature = "colony")]
+	fn a_lent_message_that_fails_to_encode_fails_the_build() {
+		let result = sample_builder(Version::V0).with_lent_message(&Overlong).build();
+		let overlength = |error: &crate::der::Error| error.kind() == ErrorKind::Overlength;
+		assert!(matches!(result, Err(TightBeamError::SerializationError(error)) if overlength(&error)));
 	}
 
 	/// `compose!` builds a frame of the version, the id, the order, and the

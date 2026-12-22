@@ -28,13 +28,16 @@ use crate::crypto::x509::ext::pkix::{
 use crate::crypto::x509::name::Name;
 use crate::crypto::x509::time::Validity;
 use crate::crypto::x509::Certificate;
-use crate::der::asn1::{ObjectIdentifier, OctetString, OctetStringRef};
+use crate::der::asn1::{IntRef, ObjectIdentifier, OctetString, OctetStringRef};
 use crate::der::flagset::FlagSet;
 use crate::der::oid::db::rfc5280::ANY_EXTENDED_KEY_USAGE;
 use crate::der::oid::AssociatedOid;
-use crate::der::{DateTime, Decode, Encode, Reader};
+use crate::der::{
+	DateTime, Decode, DecodeValue, Encode, EncodeValue, ErrorKind, Header, Length, Reader, SliceReader, Tag, TagNumber,
+	Tagged, Writer,
+};
 use crate::error::ReceivedExpectedError;
-use crate::x509::certificate::{CertificateInner, Profile};
+use crate::x509::certificate::{CertificateInner, Profile, Rfc5280};
 use crate::x509::serial_number::SerialNumber;
 
 #[cfg(any(host_clock, feature = "time"))]
@@ -239,6 +242,25 @@ impl<'a> SignerIdentifierRef<'a> {
 		let serial_number = tbs.serial_number.as_bytes();
 		Self::IssuerAndSerialNumber { issuer: &tbs.issuer, serial_number }
 	}
+
+	/// The `INTEGER` whose content octets are `serial_number`, of at most
+	/// `SerialNumber::MAX_LEN` octets.
+	///
+	/// A negative serial number keeps its sign, so the identifier names the
+	/// one certificate that holds it. A non-conforming CA issues such a
+	/// serial number, and a certificate user handles it (RFC 5280 §4.1.2.2).
+	///
+	/// # Errors
+	///
+	/// - [`ErrorKind::Overlength`] -- the `INTEGER` is longer than `SerialNumber::MAX_LEN` octets.
+	fn serial(serial_number: &[u8]) -> crate::der::Result<IntRef<'_>> {
+		let serial = IntRef::new(serial_number)?;
+		if serial.value_len()? > SerialNumber::<Rfc5280>::MAX_LEN {
+			return Err(ErrorKind::Overlength.into());
+		}
+
+		Ok(serial)
+	}
 }
 
 impl<'a, P: Profile> TryFrom<&'a CertificateInner<P>> for SignerIdentifierRef<'a> {
@@ -246,13 +268,16 @@ impl<'a, P: Profile> TryFrom<&'a CertificateInner<P>> for SignerIdentifierRef<'a
 
 	/// Read the identifier that names `certificate`: its
 	/// `subjectKeyIdentifier` when it carries one, and its issuer and serial
-	/// number when it carries none.
+	/// number when it carries none. It refuses the serial number that
+	/// [`CertificateExt::signer_identifier`] refuses.
 	fn try_from(certificate: &'a CertificateInner<P>) -> Result<Self, Self::Error> {
-		let own = match certificate.extension::<SubjectKeyIdentifierRef<'a>>()? {
-			Some(key_identifier) => Self::SubjectKeyIdentifier(key_identifier),
-			None => Self::issuer_and_serial_number(certificate),
-		};
-		Ok(own)
+		if let Some(key_identifier) = certificate.extension::<SubjectKeyIdentifierRef<'a>>()? {
+			return Ok(Self::SubjectKeyIdentifier(key_identifier));
+		}
+
+		let serial_number = certificate.tbs_certificate.serial_number.as_bytes();
+		Self::serial(serial_number)?;
+		Ok(Self::issuer_and_serial_number(certificate))
 	}
 }
 
@@ -272,6 +297,41 @@ impl PartialEq<SignerIdentifier> for SignerIdentifierRef<'_> {
 	}
 }
 
+/// The identifier encodes the DER of the [`SignerIdentifier`] that
+/// `SignerIdentifier::try_from` makes of it, and refuses what that conversion
+/// refuses. The key identifier takes the `[0] IMPLICIT` tag of its arm.
+impl EncodeValue for SignerIdentifierRef<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		match self {
+			Self::SubjectKeyIdentifier(key_identifier) => key_identifier.0.value_len(),
+			Self::IssuerAndSerialNumber { issuer, serial_number } => {
+				let serial_number = Self::serial(serial_number)?;
+				issuer.encoded_len()? + serial_number.encoded_len()?
+			}
+		}
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		match self {
+			Self::SubjectKeyIdentifier(key_identifier) => key_identifier.0.encode_value(writer),
+			Self::IssuerAndSerialNumber { issuer, serial_number } => {
+				let serial_number = Self::serial(serial_number)?;
+				issuer.encode(writer)?;
+				serial_number.encode(writer)
+			}
+		}
+	}
+}
+
+impl Tagged for SignerIdentifierRef<'_> {
+	fn tag(&self) -> Tag {
+		match self {
+			Self::SubjectKeyIdentifier(_) => Tag::ContextSpecific { constructed: false, number: TagNumber::N0 },
+			Self::IssuerAndSerialNumber { .. } => Tag::Sequence,
+		}
+	}
+}
+
 impl TryFrom<SignerIdentifierRef<'_>> for SignerIdentifier {
 	type Error = crate::der::Error;
 
@@ -283,7 +343,10 @@ impl TryFrom<SignerIdentifierRef<'_>> for SignerIdentifier {
 				Ok(Self::SubjectKeyIdentifier(SubjectKeyIdentifier::from(octets)))
 			}
 			SignerIdentifierRef::IssuerAndSerialNumber { issuer, serial_number } => {
-				let serial_number = SerialNumber::new(serial_number)?;
+				let serial = SignerIdentifierRef::serial(serial_number)?;
+				let header = Header::new(Tag::Integer, serial.value_len()?)?;
+				let mut reader = SliceReader::new(serial.as_bytes())?;
+				let serial_number = SerialNumber::decode_value(&mut reader, header)?;
 				let named = IssuerAndSerialNumber { issuer: issuer.clone(), serial_number };
 				Ok(Self::IssuerAndSerialNumber(named))
 			}
@@ -389,7 +452,8 @@ pub trait CertificateExt {
 	/// # Errors
 	///
 	/// - [`CertificateValidationError::EncodingError`] -- the extension value
-	///   or the serial number fails to decode.
+	///   or the serial number fails to decode, or the serial number is longer
+	///   than 20 octets.
 	fn signer_identifier(&self) -> Result<SignerIdentifier, CertificateValidationError>;
 
 	/// The CMS `RecipientIdentifier` that names this certificate
@@ -398,7 +462,8 @@ pub trait CertificateExt {
 	/// # Errors
 	///
 	/// - [`CertificateValidationError::EncodingError`] -- the extension value
-	///   or the serial number fails to decode.
+	///   or the serial number fails to decode, or the serial number is longer
+	///   than 20 octets.
 	fn recipient_identifier(&self) -> Result<RecipientIdentifier, CertificateValidationError>;
 
 	/// Whether `sid` names this certificate: a `subjectKeyIdentifier` form by
@@ -856,12 +921,13 @@ mod tests {
 	use crate::crypto::x509::Certificate;
 	use crate::der::asn1::OctetString;
 	use crate::der::oid::AssociatedOid;
-	use crate::der::{Encode, ErrorKind, Tag, TagNumber};
+	use crate::der::{Decode, Encode, ErrorKind, Tag, TagNumber};
 	use crate::testing::{TestCertificate, TestResult};
 	use crate::x509::ext::pkix::{IssuerAltName, SubjectKeyIdentifier};
 	use crate::x509::ext::Extension;
+	use crate::x509::serial_number::SerialNumber;
 
-	use super::{CertificateExt, Fingerprint, Skid};
+	use super::{CertificateExt, Fingerprint, SignerIdentifierRef, Skid};
 
 	/// The fixed test certificate with an `issuerAltName` extension around
 	/// `value`. The lookup of an extension reads the extensions alone, so the
@@ -919,6 +985,80 @@ mod tests {
 		let skid = Skid::parse([0x5au8; 20]).ok_or(crate::der::Tag::OctetString.value_error())?;
 		let identifier = SubjectKeyIdentifier::try_from(skid)?;
 		assert_eq!(identifier.0.as_bytes(), skid.as_bytes());
+		Ok(())
+	}
+
+	/// The fixed certificate with no extensions, so it names itself by its
+	/// issuer and serial number, under the serial number that `content`
+	/// spells.
+	fn named_by_serial(content: &[u8]) -> Result<Certificate, crate::der::Error> {
+		let mut certificate = TestCertificate::without_extensions(TestCertificate::insecure_fixed());
+		certificate.tbs_certificate.serial_number = SerialNumber::from_der(&tlv(Tag::Integer, content))?;
+		Ok(certificate)
+	}
+
+	// The identifier of a certificate, read in place, encodes the owned
+	// identifier under each arm. A serial number whose high bit is set keeps
+	// its leading zero in both, and a negative one keeps its sign.
+	crate::tb_cases! {
+		fn a_lent_signer_identifier_encodes_the_owned_one(certificate: Certificate) -> TestResult {
+			let lent = SignerIdentifierRef::try_from(&certificate)?.to_der()?;
+			assert_eq!(lent, certificate.signer_identifier()?.to_der()?);
+			Ok(())
+		}
+		cases {
+			of_a_key_identifier => TestCertificate::insecure_fixed(),
+			of_an_issuer_and_serial_number => named_by_serial(&[0x01]).expect("a one-octet serial number decodes"),
+			of_a_serial_number_with_its_high_bit_set => {
+				named_by_serial(&[0x00, 0x80]).expect("a serial number with its leading zero decodes")
+			},
+			of_a_negative_serial_number => named_by_serial(&[0x80]).expect("a negative serial number decodes"),
+		}
+	}
+
+	// A certificate is named by its own identifier, whatever the sign of its
+	// serial number.
+	crate::tb_cases! {
+		fn a_certificate_is_named_by_its_own_identifier(content: &[u8]) -> TestResult {
+			let certificate = named_by_serial(content)?;
+			let sid = certificate.signer_identifier()?;
+			assert!(certificate.is_named_by(&sid)?);
+			Ok(())
+		}
+		cases {
+			of_a_positive_serial_number => &[0x01],
+			of_a_serial_number_with_its_high_bit_set => &[0x00, 0x80],
+			of_a_negative_serial_number => &[0x80],
+		}
+	}
+
+	/// The serial numbers -128 and 128 of one issuer name two certificates,
+	/// so the two identifiers differ.
+	#[test]
+	fn opposite_serial_numbers_name_two_certificates() -> TestResult {
+		let negative = named_by_serial(&[0x80])?.signer_identifier()?;
+		let positive = named_by_serial(&[0x00, 0x80])?.signer_identifier()?;
+		assert_ne!(negative, positive);
+		Ok(())
+	}
+
+	/// A serial number of 20 octets whose high bit is set encodes in 21, past
+	/// `SerialNumber::MAX_LEN`, so the read of the identifier in place refuses
+	/// it as the owned identifier does.
+	#[test]
+	fn a_lent_signer_identifier_refuses_what_the_owned_one_refuses() -> TestResult {
+		let content = [[0x00].as_slice(), &[0x80; 20]].concat();
+		let certificate = named_by_serial(&content)?;
+
+		let lent = match SignerIdentifierRef::try_from(&certificate) {
+			Err(EncodingError(error)) => Some(error.kind()),
+			_ => None,
+		};
+		let owned = match certificate.signer_identifier() {
+			Err(EncodingError(error)) => Some(error.kind()),
+			_ => None,
+		};
+		assert_eq!((lent, owned), (Some(ErrorKind::Overlength), Some(ErrorKind::Overlength)));
 		Ok(())
 	}
 

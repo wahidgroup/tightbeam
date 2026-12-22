@@ -10,13 +10,13 @@ use core::time::Duration;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::builder::TypeBuilder;
-use crate::cms::signed_data::SignerIdentifier;
 use crate::colony::hive::{HiveConfig, ServletRegistry};
 use crate::colony::protocol::{
-	ClusterRequest, IssueClock, IssuedOrder, RegisterHiveRequest, RegisterHiveResponse, ServletAddressUpdateResponse,
-	ServletChange,
+	ClusterRequest, IssueClock, IssuedOrder, LentRegistration, LentRequest, RegisterHiveResponse,
+	ServletAddressUpdateResponse, ServletChange,
 };
-use crate::crypto::x509::utils::CertificateExt;
+use crate::crypto::x509::utils::SignerIdentifierRef;
+use crate::crypto::x509::Certificate;
 use crate::instrumentation::events::HIVE_REREGISTERED;
 use crate::policy::TransitStatus;
 use crate::runtime::{rt, TaskGroup};
@@ -27,7 +27,7 @@ use crate::transport::multiplex::MuxConnector;
 use crate::transport::state::{DialableEncryption, EncryptedProtocolState};
 use crate::transport::{EndpointConfig, MessageEmitter, Protocol, TransportResult};
 use crate::urn::Urn;
-use crate::{Frame, Message, TightBeamError, Version};
+use crate::{Frame, TightBeamError, Version};
 
 /// This hive's link to the gateways it registered with.
 ///
@@ -54,7 +54,9 @@ use crate::{Frame, Message, TightBeamError, Version};
 pub struct ClusterLink<P: Protocol, R: ServletRegistry> {
 	servlets: Arc<R>,
 	cluster_addrs: Arc<RwLock<Vec<P::Address>>>,
-	hive_addr: P::Address,
+	/// The bytes of the hive's control address, which each registration
+	/// lends.
+	hive_addr: Arc<[u8]>,
 	config: Arc<HiveConfig>,
 	/// The hive's trace, which each announcement records into.
 	trace: Arc<TraceCollector>,
@@ -74,7 +76,7 @@ where
 		Self {
 			servlets: Arc::clone(&self.servlets),
 			cluster_addrs: Arc::clone(&self.cluster_addrs),
-			hive_addr: self.hive_addr.clone(),
+			hive_addr: Arc::clone(&self.hive_addr),
 			config: Arc::clone(&self.config),
 			trace: Arc::clone(&self.trace),
 			terms: self.terms.clone(),
@@ -96,10 +98,9 @@ struct ScalingNotice<'a> {
 
 impl ScalingNotice<'_> {
 	/// The address update of this change, named for `gateway`.
-	fn request(&self, gateway: SignerIdentifier) -> ClusterRequest {
-		let hive_id = self.hive_urn.clone();
-		let update = self.change.update(hive_id, gateway);
-		ClusterRequest::ServletAddressUpdate(update)
+	fn request<'b>(&'b self, gateway: SignerIdentifierRef<'b>) -> LentRequest<'b> {
+		let update = self.change.update(self.hive_urn, gateway);
+		LentRequest::ServletAddressUpdate(update)
 	}
 }
 
@@ -125,6 +126,8 @@ where
 	) -> Self {
 		let handle = TraceHandle::new(Arc::clone(&trace));
 		let terms = ConnectionTerms::new(handle, None);
+		let hive_addr: Vec<u8> = hive_addr.into();
+		let hive_addr = Arc::from(hive_addr);
 
 		Self { servlets, cluster_addrs, hive_addr, config, trace, terms, issue_clock }
 	}
@@ -155,12 +158,7 @@ where
 	/// each beat of [`ClusterLink::spawn_reregister`] dials each gateway once.
 	pub fn remember(&self, gateway: P::Address) {
 		let mut addrs = self.addrs_mut();
-		let incoming: Vec<u8> = gateway.into();
-		let known = addrs.iter().any(|addr| {
-			let bytes: Vec<u8> = (*addr).into();
-			bytes == incoming
-		});
-		if !known {
+		if !addrs.contains(&gateway) {
 			addrs.push(gateway);
 		}
 	}
@@ -173,24 +171,26 @@ where
 	///
 	/// - [`TightBeamError::MissingResponse`] -- the gateway answers with no frame.
 	/// - [`TransportError::MissingEncryption`] -- the dial authenticated no gateway.
-	/// - [`TightBeamError`] -- the dial, the handshake, the frame's build or
+	/// - [`TightBeamError`] -- the dial, the handshake, the read of the
+	///   identifier of the presented certificate, the frame's build or
 	///   signature, the exchange, or the decode of the answer fails.
 	pub async fn register(&self, gateway: P::Address) -> Result<RegisterHiveResponse, TightBeamError> {
 		let mut transport = self.dial(gateway).await?;
-		let audience = Self::audience(&mut transport).await?;
+		let presented = Self::presented_certificate(&mut transport).await?;
+		let audience = SignerIdentifierRef::try_from(presented.as_ref())?;
 
 		// The order comes before the read of the slate, so a scaling change
 		// that the read misses takes a later order, and the gateway applies
 		// that change after this slate (CWE-362).
 		let (order, servlet_addresses) = self.issue_clock.stamped(|| self.servlets.slate());
-		let request = ClusterRequest::RegisterHive(RegisterHiveRequest {
-			hive_addr: self.hive_addr.into(),
-			servlet_addresses,
-			metadata: Some(b"hive".to_vec()),
+		let request = LentRequest::RegisterHive(LentRegistration {
+			hive_addr: &self.hive_addr,
+			servlet_addresses: &servlet_addresses,
+			metadata: Some(b"hive"),
 			gateway: audience,
 		});
 
-		let frame = self.control_frame(b"hive-registration", order, request).await?;
+		let frame = self.control_frame(b"hive-registration", order, &request).await?;
 		let response_frame = transport.emit(frame, None).await?.ok_or(TightBeamError::MissingResponse)?;
 		response_frame.decode_message::<RegisterHiveResponse>()
 	}
@@ -347,19 +347,18 @@ where
 		Ok(transport)
 	}
 
-	/// Completes the handshake of `transport`, and returns the
-	/// `SignerIdentifier` of the certificate that the gateway presented in it,
-	/// which a control frame names as its audience.
+	/// Completes the handshake of `transport`, and returns the certificate that
+	/// the gateway presented in it, whose `SignerIdentifier` a control frame
+	/// names as its audience.
 	///
 	/// # Errors
 	///
 	/// - [`TransportError::MissingEncryption`] -- the dial authenticated no gateway.
-	/// - [`TightBeamError`] -- the handshake fails, or the certificate names no signer.
-	async fn audience(transport: &mut P::Transport) -> Result<SignerIdentifier, TightBeamError> {
+	/// - [`TightBeamError`] -- the handshake fails.
+	async fn presented_certificate(transport: &mut P::Transport) -> Result<Arc<Certificate>, TightBeamError> {
 		transport.complete_client_handshake().await?;
-		let presented = transport.session_state().peer_certificate();
-		let presented = presented.ok_or(TransportError::MissingEncryption)?;
-		Ok(presented.signer_identifier()?)
+		let presented = transport.session_state().peer_certificate_arc();
+		Ok(presented.ok_or(TransportError::MissingEncryption)?)
 	}
 
 	/// Connects to `gateway` under `endpoint`, within its operation timeout,
@@ -375,13 +374,13 @@ where
 		Ok(self.terms.apply(transport))
 	}
 
-	/// Builds a hive-to-cluster control frame at `order`, signed when hive
-	/// TLS is configured.
+	/// Builds the hive-to-cluster control frame of `request` at `order`,
+	/// signed when hive TLS is configured.
 	async fn control_frame(
 		&self,
 		id: impl AsRef<[u8]>,
 		order: IssuedOrder,
-		message: impl Message,
+		request: &LentRequest<'_>,
 	) -> Result<Frame, TightBeamError> {
 		let id = id.as_ref();
 		// `metadata.order` is the control freshness binding (CWE-294), and the
@@ -390,20 +389,20 @@ where
 			Some(hive_tls) => {
 				// Signatures are a V1 field, so a signed frame is V1.
 				let mut signed = Version::V1
-					.compose()
+					.compose::<ClusterRequest>()
 					.with_id(id)
 					.with_order(order.instant().get())
-					.with_message(message)
+					.with_lent_message(request)
 					.build()?;
 				signed.sign_with_provider(hive_tls.identity()).await?;
 				Ok(signed)
 			}
 			None => {
 				let frame = Version::V0
-					.compose()
+					.compose::<ClusterRequest>()
 					.with_id(id)
 					.with_order(order.instant().get())
-					.with_message(message)
+					.with_lent_message(request)
 					.build()?;
 				Ok(frame)
 			}
@@ -445,7 +444,11 @@ where
 				continue;
 			};
 
-			let Ok(audience) = Self::audience(&mut transport).await else {
+			let Ok(presented) = Self::presented_certificate(&mut transport).await else {
+				self.retry_delay(attempt).await;
+				continue;
+			};
+			let Ok(audience) = SignerIdentifierRef::try_from(presented.as_ref()) else {
 				self.retry_delay(attempt).await;
 				continue;
 			};
@@ -453,7 +456,7 @@ where
 			// A frame that fails to build reaches no gateway, so the slate
 			// announcement of the caller takes its place.
 			let request = notice.request(audience);
-			let Ok(frame) = self.control_frame(b"scaling-update", notice.order, request).await else {
+			let Ok(frame) = self.control_frame(b"scaling-update", notice.order, &request).await else {
 				return false;
 			};
 
@@ -592,6 +595,28 @@ mod tests {
 		let mut config = HiveConfig::default();
 		config.control.notify_retry = Arc::new(once);
 		config
+	}
+
+	/// The list of gateways holds one row for each gateway, however often the
+	/// hive remembers it.
+	#[test]
+	fn a_gateway_is_remembered_once() {
+		let clock = TestClock::manual();
+		let address = |port| TightBeamSocketAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+		let link = ClusterLink::<TokioListener, HashMapRegistry>::new(
+			Arc::new(HashMapRegistry::default()),
+			Arc::default(),
+			address(7030),
+			Arc::new(HiveConfig::default()),
+			Arc::new(TraceCollector::default()),
+			Arc::new(IssueClock::new(TestClock::erased(&clock))),
+		);
+
+		let (first, second) = (address(7031), address(7032));
+		link.remember(first);
+		link.remember(first);
+		link.remember(second);
+		assert_eq!(link.gateways(), [first, second]);
 	}
 
 	/// A loopback address whose port no listener holds, so a dial to it ends
