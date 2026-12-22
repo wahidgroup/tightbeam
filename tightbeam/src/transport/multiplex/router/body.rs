@@ -37,6 +37,19 @@ pub enum BodyEvent {
 	Failed(TransportError),
 }
 
+/// What became of one event that the reader forwards into a [`StreamBody`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardOutcome {
+	/// The body channel holds the event.
+	Delivered,
+	/// The body dropped, so the local side ended the stream, and the peer
+	/// broke no rule.
+	Severed,
+	/// The peer sent past its granted limit, or past the channel bound that
+	/// the grant clamps to.
+	Refused,
+}
+
 /// The failure that ended a relay of a [`StreamBody`] into a sink, by the side
 /// that failed.
 #[cfg(feature = "colony")]
@@ -435,32 +448,37 @@ impl ForwardedStream {
 		true
 	}
 
-	/// Forwards a body event, and returns `false` on a failure.
+	/// Forwards a body event.
 	///
 	/// The reader clamps grants to the channel capacity, so a full channel is
-	/// unreachable for a conforming peer, and an overflow reports as a failure
-	/// like a disconnect. A dropped body closes the channel, which is also a
-	/// failure because consumed credit stays consumed.
-	pub fn forward(&mut self, event: BodyEvent) -> bool {
-		self.events.try_send(event).is_ok()
+	/// unreachable for a conforming peer, and an overflow is
+	/// [`ForwardOutcome::Refused`]. A dropped body closes the channel, which is
+	/// [`ForwardOutcome::Severed`].
+	pub fn forward(&mut self, event: BodyEvent) -> ForwardOutcome {
+		match self.events.try_send(event) {
+			Ok(()) => ForwardOutcome::Delivered,
+			Err(refusal) if refusal.is_disconnected() => ForwardOutcome::Severed,
+			Err(_) => ForwardOutcome::Refused,
+		}
 	}
 
-	/// Accounts and forwards one payload chunk, and returns `false` on a credit
-	/// overrun or a full channel.
+	/// Accounts and forwards one payload chunk. A credit overrun is
+	/// [`ForwardOutcome::Refused`].
 	///
 	/// An empty payload, such as a bare trailer or an empty body, consumes its
 	/// credit and forwards no chunk event. The consumer therefore sees data or
 	/// the end, and no phantom empty chunk.
-	pub fn accept_and_forward(&mut self, payload: impl AsRef<[u8]>) -> bool {
-		let payload = payload.as_ref();
+	pub fn accept_and_forward(&mut self, payload: impl Into<Vec<u8>>) -> ForwardOutcome {
 		if !self.accept_chunk() {
-			return false;
-		}
-		if payload.is_empty() {
-			return true;
+			return ForwardOutcome::Refused;
 		}
 
-		self.forward(BodyEvent::Chunk(payload.to_vec()))
+		let payload = payload.into();
+		if payload.is_empty() {
+			return ForwardOutcome::Delivered;
+		}
+
+		self.forward(BodyEvent::Chunk(payload))
 	}
 
 	/// Whether the body that consumes this stream dropped, refused at the cap
@@ -495,7 +513,8 @@ mod tests {
 		events: impl IntoIterator<Item = BodyEvent>,
 	) -> (StreamBody, ForwardedStream, mpsc::Receiver<DrainNote>) {
 		let (body, mut forwarder, notes) = StreamBody::fixture(7, 4);
-		let carried = events.into_iter().all(|event| forwarder.forward(event));
+		let delivered = |event| forwarder.forward(event) == ForwardOutcome::Delivered;
+		let carried = events.into_iter().all(delivered);
 		assert!(carried);
 
 		(body, forwarder, notes)
@@ -506,11 +525,11 @@ mod tests {
 	fn forwarded_body(count: usize) -> (StreamBody, mpsc::Receiver<DrainNote>) {
 		let window = u64::try_from(count).expect("a chunk count fits u64");
 		let (body, mut forwarder, notes) = StreamBody::fixture(7, window);
-		let chunk = vec![0xAB; CEILING_CHUNK_LEN];
+		let mut forward_chunk = || forwarder.accept_and_forward(vec![0xAB; CEILING_CHUNK_LEN]);
 
-		let forwarded = (0..count).all(|_| forwarder.accept_and_forward(&chunk));
+		let forwarded = (0..count).all(|_| forward_chunk() == ForwardOutcome::Delivered);
 		let ended = forwarder.forward(BodyEvent::End);
-		assert!(forwarded && ended);
+		assert!(forwarded && ended == ForwardOutcome::Delivered);
 
 		(body, notes)
 	}
@@ -520,9 +539,9 @@ mod tests {
 	fn two_chunk_body(budget: Arc<ReassemblyBudget>) -> StreamBody {
 		let (body, mut forwarder, _notes) = StreamBody::budgeted_fixture(7, 4, budget);
 
-		let forwarded = (0..2).all(|_| forwarder.accept_and_forward([0xAB; 100]));
+		let forwarded = (0..2).all(|_| forwarder.accept_and_forward([0xAB; 100]) == ForwardOutcome::Delivered);
 		let ended = forwarder.forward(BodyEvent::End);
-		assert!(forwarded && ended);
+		assert!(forwarded && ended == ForwardOutcome::Delivered);
 
 		body
 	}
@@ -533,8 +552,8 @@ mod tests {
 	fn a_body_yields_its_chunks_and_reports_each_drain() {
 		let (mut body, mut forwarder, mut notes) = StreamBody::fixture(7, 4);
 		assert!(forwarder.accept_chunk());
-		assert!(forwarder.forward(BodyEvent::Chunk(vec![1, 2])));
-		assert!(forwarder.forward(BodyEvent::End));
+		assert_eq!(forwarder.forward(BodyEvent::Chunk(vec![1, 2])), ForwardOutcome::Delivered);
+		assert_eq!(forwarder.forward(BodyEvent::End), ForwardOutcome::Delivered);
 
 		let first = body.poll_chunk_now();
 		assert!(matches!(first, Poll::Ready(Ok(Some(chunk))) if chunk == [1, 2]));
@@ -603,15 +622,26 @@ mod tests {
 		assert!(!forwarder.accept_chunk());
 	}
 
-	/// A dropped body closes the channel, so forward must report failure. A
-	/// forward that treated `Closed` as a success would keep credit draining.
+	/// A dropped body closes the channel, so a forward reports the body
+	/// severed, which no peer caused.
 	#[test]
-	fn a_forward_fails_once_the_body_dropped() {
+	fn a_forward_reports_a_dropped_body_severed() {
 		let (body, mut forwarder, _notes) = StreamBody::fixture(7, 4);
 		drop(body);
 
 		let forwarded = forwarder.forward(BodyEvent::Chunk(vec![1]));
-		assert!(!forwarded);
+		assert_eq!(forwarded, ForwardOutcome::Severed);
+	}
+
+	/// A forward into a full channel is refused, as a peer past its grant
+	/// fills it.
+	#[test]
+	fn a_forward_into_a_full_channel_is_refused() {
+		let (_body, mut forwarder, _notes) = StreamBody::fixture(7, 1);
+
+		let mut outcomes = (0..8).map(|_| forwarder.forward(BodyEvent::Chunk(vec![1])));
+		let refused = outcomes.find(|forwarded| *forwarded != ForwardOutcome::Delivered);
+		assert_eq!(refused, Some(ForwardOutcome::Refused));
 	}
 
 	/// The first item a body stream yields, which a row tests.
@@ -711,8 +741,8 @@ mod tests {
 	#[test]
 	fn a_forwarder_skips_an_empty_payload() {
 		let (mut body, mut forwarder, _notes) = StreamBody::fixture(7, 4);
-		assert!(forwarder.accept_and_forward([]));
-		assert!(forwarder.forward(BodyEvent::End));
+		assert_eq!(forwarder.accept_and_forward(Vec::new()), ForwardOutcome::Delivered);
+		assert_eq!(forwarder.forward(BodyEvent::End), ForwardOutcome::Delivered);
 
 		let ended = body.poll_chunk_now();
 		assert!(matches!(ended, Poll::Ready(Ok(None))));
@@ -752,7 +782,7 @@ mod tests {
 			drop(shared.remove_pending(1));
 
 			let (body, mut forwarder, _notes) = StreamBody::fixture(2, 4);
-			assert!(forwarder.accept_and_forward(b"chunk"));
+			assert_eq!(forwarder.accept_and_forward(b"chunk"), ForwardOutcome::Delivered);
 
 			let relayed = poll_now(body.drain_into(sink));
 			assert!(matches!(relayed, Poll::Ready(Ok(()))));
@@ -770,7 +800,7 @@ mod tests {
 			drop(shared.remove_pending(1));
 
 			let (body, mut forwarder, _notes) = StreamBody::fixture(2, 4);
-			assert!(forwarder.forward(BodyEvent::End));
+			assert_eq!(forwarder.forward(BodyEvent::End), ForwardOutcome::Delivered);
 
 			let relayed = poll_now(body.drain_into(sink));
 			assert!(matches!(relayed, Poll::Ready(Ok(()))));
@@ -786,7 +816,7 @@ mod tests {
 			shared.fail_all_pending();
 
 			let (body, mut forwarder, _notes) = StreamBody::fixture(2, 4);
-			assert!(forwarder.accept_and_forward(b"chunk"));
+			assert_eq!(forwarder.accept_and_forward(b"chunk"), ForwardOutcome::Delivered);
 
 			let relayed = poll_now(body.drain_into(sink));
 			let at_sink = matches!(relayed, Poll::Ready(Err(RelayFailure::Sink(TransportError::ConnectionClosed))));
@@ -800,7 +830,8 @@ mod tests {
 			let (handle, _shared, _wire) = client();
 			let (sink, _response) = handle.open_stream()?;
 			let (body, mut forwarder, _notes) = StreamBody::fixture(2, 4);
-			assert!(forwarder.forward(BodyEvent::Failed(TransportError::ConnectionClosed)));
+			let failed = forwarder.forward(BodyEvent::Failed(TransportError::ConnectionClosed));
+			assert_eq!(failed, ForwardOutcome::Delivered);
 
 			let relayed = poll_now(body.drain_into(sink));
 			assert!(matches!(relayed, Poll::Ready(Err(RelayFailure::Source(_)))));

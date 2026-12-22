@@ -705,7 +705,7 @@ mod tests {
 
 	use futures::channel::mpsc;
 
-	use super::super::body::{BodyEvent, DrainNote};
+	use super::super::body::{BodyEvent, DrainNote, ForwardOutcome};
 	use super::super::fixtures::{next_mux, poll_now, FIXTURE_PEER_CAP};
 	use super::super::link::Pulse;
 	use super::*;
@@ -945,8 +945,22 @@ mod tests {
 
 		assert!(matches!(next_mux(&mut sent), Some(MuxEnvelope::Open(_))));
 		assert!(matches!(next_mux(&mut sent), Some(MuxEnvelope::Cancel(package)) if package.stream_id() == 1));
-		assert!(handle.link.shared().take_duplex(1).is_none());
+		assert!(handle.link.shared().duplex_limits(1).is_none());
 		assert!(!handle.link.shared().is_pending(1));
+		Ok(())
+	}
+
+	/// A removal of a pending duplex takes its reply forwarder with the entry,
+	/// as each end of a stream does.
+	#[test]
+	fn a_removed_duplex_leaves_no_forwarder() -> TestResult {
+		let (handle, _sent, _notes) = duplex_handle();
+		let (mut sink, _body) = handle.open_duplex()?;
+		assert!(matches!(poll_now(sink.push([1u8])), Poll::Ready(Ok(()))));
+
+		let shared = handle.link.shared();
+		drop(shared.remove_pending(1));
+		assert!(shared.duplex_limits(1).is_none());
 		Ok(())
 	}
 
@@ -1016,8 +1030,8 @@ mod tests {
 		let (mut sink, mut body) = handle.open_duplex()?;
 		assert!(matches!(poll_now(sink.push([1u8])), Poll::Ready(Ok(()))));
 
-		let mut forwarder = handle.link.shared().take_duplex(1).ok_or("the open registered the forwarder")?;
-		assert!(forwarder.accept_and_forward([7u8]));
+		let forwarded = handle.link.shared().forward_duplex_chunk(1, &mut vec![7u8]);
+		assert_eq!(forwarded, Some(ForwardOutcome::Delivered));
 
 		let chunk = body.poll_chunk_now();
 		assert!(matches!(chunk, Poll::Ready(Ok(Some(_)))));
@@ -1099,15 +1113,14 @@ mod tests {
 	#[test]
 	fn a_terminal_body_disarms_its_drop_cancel() -> TestResult {
 		let (handle, mut sent, _notes) = duplex_handle();
-		let (sink, mut body) = handle.open_duplex()?;
-		assert!(matches!(poll_now(sink.close()), Poll::Ready(Ok(()))));
+		let (mut sink, _response) = handle.open_stream()?;
+		assert!(matches!(poll_now(sink.push(b"open")), Poll::Ready(Ok(()))));
 
-		let shared = handle.link.shared();
-		let mut forwarder = shared.take_duplex(1).ok_or("open_duplex registered the forwarder")?;
-		// The reply ledger entry is dropped so the terminal event alone, and
-		// no pending reply, decides what the drop guard sees.
-		let _ = shared.remove_pending(1);
-		assert!(forwarder.forward(BodyEvent::End));
+		// The body ends through its own forwarder, and its stream stays
+		// pending, so an armed guard would cancel the stream at the drop.
+		let (mut body, mut forwarder, _drains) = StreamBody::fixture(1, 4);
+		body.arm_guard(CancelOnDrop::new(&handle.link, OpenSlot::assigned(1)));
+		assert_eq!(forwarder.forward(BodyEvent::End), ForwardOutcome::Delivered);
 		assert!(matches!(body.poll_chunk_now(), Poll::Ready(Ok(None))));
 
 		drop(body);

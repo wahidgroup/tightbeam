@@ -12,7 +12,7 @@ use futures::channel::mpsc;
 use futures::future::{select, Either};
 use futures::{pin_mut, SinkExt, StreamExt};
 
-use super::body::{BodyEvent, DrainNote, ForwardedStream, StreamBody};
+use super::body::{BodyEvent, DrainNote, ForwardOutcome, ForwardedStream, StreamBody};
 use super::flow::{cap_as_usize, BufferedGrantor, ChunkSize};
 use super::link::MuxLink;
 use super::outbound::Outbound;
@@ -948,55 +948,83 @@ impl InboundRouter {
 			self.charge_inbound_chunk(package.payload())?;
 		}
 
-		// A duplex reply trailer closes the body, as a clean end on Ok and as
-		// its transport error on any other status.
-		if let Some(forwarder) = self.link.shared().take_duplex(stream_id) {
-			return self.finish_duplex_body(forwarder, &package);
+		// A duplex reply trailer closes the body: its final inline chunk goes
+		// first, and then a clean end on Ok, or its transport error on any
+		// other status. A chunk past the grant is a protocol violation, and a
+		// body that dropped has ended its stream already.
+		let status = package.status();
+		let terminal = match status {
+			TransitStatus::Ok => BodyEvent::End,
+			status => BodyEvent::Failed(TransportError::from(status)),
+		};
+
+		let mut chunk = package.payload.into_bytes();
+		let close = |forwarder: &mut ForwardedStream| {
+			// A bare trailer travels outside stream credit, so it spends none.
+			let forwarded = if chunk.is_empty() {
+				ForwardOutcome::Delivered
+			} else {
+				forwarder.accept_and_forward(core::mem::take(&mut chunk))
+			};
+			if forwarded == ForwardOutcome::Delivered {
+				// A reply body already dropped has no reader for the end.
+				let _ = forwarder.forward(terminal);
+			}
+
+			forwarded
+		};
+
+		// The stream ends in one critical section, so a local end that races
+		// this trailer leaves the reader the duplex or a stale end, and never a
+		// duplex to reassemble.
+		let (closed, entry) = self.link.shared().end_local_with(stream_id, close);
+		// A duplex reply travels through its body, so the outcome sender of its
+		// entry has no reader. A reply chunk that raced the Open of the duplex
+		// can hold a unary reassembly under its ID, which the end drops.
+		match closed {
+			Some(ForwardOutcome::Refused) => return Err(self.protocol_violation()),
+			Some(ForwardOutcome::Delivered | ForwardOutcome::Severed) => {
+				self.local_reassembly.remove(&stream_id);
+				return Ok(());
+			}
+			None => {}
 		}
 
 		// The stream resolves before the decode. The reader discards a stale
 		// end with its payload unread, and a non-Ok trailer contributes no
 		// frame, so garbage bytes on either cannot tear down the connection.
-		let Some(sender) = self.link.shared().remove_pending(stream_id) else {
+		let Some(sender) = entry else {
 			self.local_reassembly.remove(&stream_id);
 			return Ok(());
 		};
 
-		let mut stream = self.take_local_reassembly(stream_id);
-		if !package.payload().is_empty() && !stream.accept_chunk(package.payload()) {
-			return Err(self.protocol_violation());
-		}
+		// A reply with earlier chunks completes its reassembly. A whole reply
+		// in its trailer fits the credit floor of one, so it decodes in place,
+		// as a whole-frame open does, and it drops the partial replies of
+		// resolved streams, as a new reassembly does.
+		let reply = match self.local_reassembly.remove(&stream_id) {
+			Some(mut stream) => {
+				if !chunk.is_empty() && !stream.accept_chunk(chunk) {
+					return Err(self.protocol_violation());
+				}
 
-		let message = match package.status() {
-			TransitStatus::Ok => self.decode_stream_frame(stream.bytes.as_slice())?,
+				stream.bytes.into_bytes()
+			}
+			None => {
+				self.drop_resolved_partials();
+				chunk
+			}
+		};
+
+		let message = match status {
+			TransitStatus::Ok => self.decode_stream_frame(reply)?,
 			_ => None,
 		};
 
-		let response = ResponsePackage::new(package.status(), message);
+		let response = ResponsePackage::new(status, message);
 		// The initiator may have dropped its future, a cancel this response
 		// lost the race to.
 		let _ = sender.send(StreamOutcome::Response(response));
-		Ok(())
-	}
-
-	/// Closes a duplex reply body from its `End` trailer: it forwards the final
-	/// inline chunk when present, then ends the stream with the terminal event
-	/// through [`MuxShared::end_duplex`].
-	///
-	/// [`MuxShared::end_duplex`]: super::shared::MuxShared::end_duplex
-	fn finish_duplex_body(&mut self, mut forwarder: ForwardedStream, package: &MuxEndPackage) -> TransportResult<()> {
-		if !package.payload().is_empty() && !forwarder.accept_and_forward(package.payload()) {
-			return Err(self.protocol_violation());
-		}
-
-		let terminal = match package.status() {
-			TransitStatus::Ok => BodyEvent::End,
-			status => BodyEvent::Failed(TransportError::from(status)),
-		};
-		// The reply of a duplex travels through its body, so the outcome
-		// sender of its pending entry has no reader.
-		let _released = self.link.shared().end_duplex(package.stream_id(), forwarder, terminal);
-
 		Ok(())
 	}
 
@@ -1100,14 +1128,14 @@ impl InboundRouter {
 			self.link.drain_feedback(),
 			self.link.shared().reassembly_budget(),
 		);
-		if !forwarder.accept_and_forward(package.payload()) {
+		let MuxOpenPackage { last, kind, payload, target, hops_remaining, .. } = package;
+		if forwarder.accept_and_forward(payload.into_bytes()) != ForwardOutcome::Delivered {
 			return Err(self.protocol_violation());
 		}
 
-		let kind = package.kind();
-		let route = StreamRoute::from_parts(package.target().cloned(), package.hops_remaining());
+		let route = StreamRoute::from_parts(target, hops_remaining);
 
-		if package.last() {
+		if last {
 			// The reader hands the body to the handler below, and a handler
 			// that drops it unread has closed the stream either way.
 			let _ = forwarder.forward(BodyEvent::End);
@@ -1228,7 +1256,7 @@ impl InboundRouter {
 		self.charge_inbound_chunk(package.payload())?;
 
 		if self.peer_bodies.contains_key(&stream_id) {
-			return self.forward_request_chunk(&package);
+			return self.forward_request_chunk(package);
 		}
 
 		let Some(stream) = self.peer_reassembly.remove(&stream_id) else {
@@ -1262,22 +1290,23 @@ impl InboundRouter {
 	///   the forwarder. The stream's remaining flushes then route through the
 	///   tolerated refused-stream path in place of a copy into a dead channel,
 	///   and consumed credit stays consumed, with no refund.
-	fn forward_request_chunk(&mut self, package: &MuxDataPackage) -> TransportResult<()> {
+	fn forward_request_chunk(&mut self, package: MuxDataPackage) -> TransportResult<()> {
 		let stream_id = package.stream_id();
+		let last = package.last();
 		let Some(stream) = self.peer_bodies.get_mut(&stream_id) else {
 			return Err(self.protocol_violation());
 		};
 
-		if stream.severed() {
-			self.evict_body(stream_id);
-			return Ok(());
+		match stream.accept_and_forward(package.payload.into_bytes()) {
+			ForwardOutcome::Delivered => {}
+			ForwardOutcome::Severed => {
+				self.evict_body(stream_id);
+				return Ok(());
+			}
+			ForwardOutcome::Refused => return Err(self.protocol_violation()),
 		}
 
-		if !stream.accept_and_forward(package.payload()) {
-			return Err(self.protocol_violation());
-		}
-
-		if package.last() {
+		if last {
 			if let Some(mut stream) = self.evict_body(stream_id) {
 				// A handler that dropped the body has no reader for `End`,
 				// and a dropped body is a closed stream either way.
@@ -1300,13 +1329,18 @@ impl InboundRouter {
 			return Err(self.protocol_violation());
 		}
 
-		// A duplex reply forwards into the body instead of reassembling.
-		if let Some(accepted) = self.link.shared().forward_duplex_chunk(stream_id, package.payload()) {
-			if !accepted {
-				return Err(self.protocol_violation());
+		// A duplex reply forwards into the body instead of reassembling. A body
+		// that dropped before its guard ended the stream, or before the stream
+		// had an ID, leaves the reader to cancel the stream as the guard does.
+		let mut chunk = package.payload.into_bytes();
+		match self.link.shared().forward_duplex_chunk(stream_id, &mut chunk) {
+			Some(ForwardOutcome::Delivered) => return Ok(()),
+			Some(ForwardOutcome::Severed) => {
+				self.link.enqueue_stream_cancel(stream_id, CancelReason::Cancelled);
+				return Ok(());
 			}
-
-			return Ok(());
+			Some(ForwardOutcome::Refused) => return Err(self.protocol_violation()),
+			None => {}
 		}
 
 		// This is a stale flush of a stream this endpoint already resolved.
@@ -1317,7 +1351,7 @@ impl InboundRouter {
 		}
 
 		let stream = self.take_local_reassembly(stream_id);
-		let stream = self.park_reassembly(stream_id, stream, package.payload())?;
+		let stream = self.park_reassembly(stream_id, stream, chunk)?;
 		self.local_reassembly.insert(stream_id, stream);
 
 		Ok(())
@@ -1469,6 +1503,7 @@ mod tests {
 	use super::super::link::Pulse;
 	use super::super::shared::MuxShared;
 	use super::*;
+	use crate::der::Encode;
 	use crate::marker::MaybeSend;
 	use crate::testing::{TestFrame, TestResult};
 	use crate::transport::multiplex::MuxRole;
@@ -1852,7 +1887,7 @@ mod tests {
 
 		fixture.driver.router.peer_bodies.insert(1, forwarder);
 		let chunk = data_package(false, vec![7u8; 4]);
-		fixture.driver.router.forward_request_chunk(&chunk)?;
+		fixture.driver.router.forward_request_chunk(chunk)?;
 
 		assert!(fixture.driver.router.peer_bodies.is_empty());
 		Ok(())
@@ -1985,5 +2020,257 @@ mod tests {
 
 		assert_eq!(budget.used(), 4);
 		Ok(())
+	}
+
+	/// A whole reply in its trailer decodes in place, so it charges no
+	/// reassembly budget and resolves its stream past a budget smaller than
+	/// the reply. It first drops the partial reply of a cancelled stream, as a
+	/// reassembled reply does.
+	#[test]
+	fn a_whole_reply_in_its_trailer_charges_no_reassembly_budget() -> TestResult {
+		let settings = MuxSettings::symmetric(FIXTURE_PEER_CAP);
+		let budget = Arc::new(ReassemblyBudget::with_ceiling(4));
+		let shared = MuxShared::budgeted_fixture(MuxRole::Client, &settings, Arc::clone(&budget));
+		let (link, _wire, notes) = MuxLink::over(shared, 8);
+		let handle = MuxHandle::new(link.clone());
+		let frame = TestFrame::v0(None, None);
+
+		let (inbound, _requests) = mpsc::channel(1);
+		let source = ScriptedSource { envelopes: VecDeque::new(), delivered: Arc::new(AtomicUsize::new(0)) };
+		let mut driver = MuxReaderDriver::new(source, link, inbound, notes, &settings);
+
+		let mut cancelled = Box::pin(handle.emit_on_stream(&frame));
+		poll_times(&mut cancelled, 1);
+
+		let partial = MuxDataPackage::new(1, false, [7u8; 4])?;
+		let held = poll_now(driver.router.route_response_data(partial));
+		assert!(matches!(held, Poll::Ready(Ok(()))));
+		drop(cancelled);
+
+		let mut whole = Box::pin(handle.emit_on_stream(&frame));
+		poll_times(&mut whole, 1);
+
+		let trailer = MuxEndPackage::new(3, TransitStatus::Ok, frame.to_der()?)?;
+		let routed = driver.router.route_end(trailer);
+		let resolved = poll_now(whole);
+		assert!(routed.is_ok());
+		assert!(matches!(resolved, Poll::Ready(Ok(Some(reply))) if reply == frame));
+		assert_eq!(budget.used(), 0);
+		Ok(())
+	}
+
+	/// A reply body that drops before its first push leaves its guard no
+	/// stream ID to cancel. The first reply chunk finds the body severed, and
+	/// the reader cancels the stream, because the peer broke no rule.
+	#[test]
+	fn a_reply_to_a_body_dropped_before_its_open_cancels_the_stream() -> TestResult {
+		let settings = MuxSettings::symmetric(FIXTURE_PEER_CAP);
+		let (link, mut wire, notes) = MuxLink::over(MuxShared::fixture(MuxRole::Client, &settings), 8);
+		let (mut sink, body) = MuxHandle::new(link.clone()).open_duplex()?;
+		drop(body);
+		assert!(matches!(poll_now(sink.push([1u8])), Poll::Ready(Ok(()))));
+		assert!(matches!(next_mux(&mut wire), Some(MuxEnvelope::Open(_))));
+
+		let (inbound, _requests) = mpsc::channel(1);
+		let source = ScriptedSource { envelopes: VecDeque::new(), delivered: Arc::new(AtomicUsize::new(0)) };
+		let mut driver = MuxReaderDriver::new(source, link, inbound, notes, &settings);
+
+		let reply = MuxDataPackage::new(1, false, vec![7u8; 4])?;
+		let routed = poll_now(driver.router.route_response_data(reply));
+		let sent = next_mux(&mut wire);
+		assert!(matches!(routed, Poll::Ready(Ok(()))));
+		assert!(matches!(sent, Some(MuxEnvelope::Cancel(package)) if package.stream_id() == 1));
+		Ok(())
+	}
+
+	/// A trailer whose inline chunk passes the reply credit of a duplex is a
+	/// protocol violation, as a reply chunk past the credit is.
+	#[test]
+	fn a_trailer_chunk_past_the_credit_of_a_duplex_ends_the_connection() -> TestResult {
+		let settings = MuxSettings::symmetric(FIXTURE_PEER_CAP);
+		let (link, mut wire, notes) = MuxLink::over(MuxShared::fixture(MuxRole::Client, &settings), 8);
+		let (mut sink, _body) = MuxHandle::new(link.clone()).open_duplex()?;
+		assert!(matches!(poll_now(sink.push([1u8])), Poll::Ready(Ok(()))));
+		assert!(matches!(next_mux(&mut wire), Some(MuxEnvelope::Open(_))));
+
+		let shared = Arc::clone(link.shared());
+		let granted = shared.duplex_limits(1).map_or(0, |limits| limits.limit);
+		let forward = || shared.forward_duplex_chunk(1, &mut vec![7u8]);
+		let spent = (0..granted).all(|_| forward() == Some(ForwardOutcome::Delivered));
+		assert!(spent);
+
+		let (inbound, _requests) = mpsc::channel(1);
+		let source = ScriptedSource { envelopes: VecDeque::new(), delivered: Arc::new(AtomicUsize::new(0)) };
+		let mut driver = MuxReaderDriver::new(source, link, inbound, notes, &settings);
+
+		let trailer = MuxEndPackage::new(1, TransitStatus::Ok, [7u8])?;
+		let routed = driver.router.route_end(trailer);
+		let sent = next_mux(&mut wire);
+		assert!(matches!(routed, Err(TransportError::InvalidMessage)));
+		assert!(matches!(sent, Some(MuxEnvelope::GoAway(package)) if package.reason() == GoAwayReason::ProtocolError));
+		Ok(())
+	}
+
+	/// The loom models of the end of a duplex, which a local end and the
+	/// records of the peer race from two tasks.
+	#[cfg(tightbeam_loom)]
+	mod loom_models {
+		use std::collections::HashSet;
+
+		use loom::thread;
+
+		use super::*;
+		use crate::testing::loom_model::{joined, outcomes_of};
+		use crate::transport::envelopes::CancelReason;
+		use crate::transport::TransportFailure;
+
+		/// A reply chunk of a duplex, from which no Frame decodes.
+		const REPLY_CHUNK: [u8; 3] = [0xAB; 3];
+
+		/// A local cancel of a duplex races the trailer of its reply, and the
+		/// connection serves on. The party that ends the stream decides what
+		/// the body holds, and a cancel goes out only when the cancel ends it.
+		/// The race reaches each party.
+		#[test]
+		fn a_local_cancel_racing_the_trailer_of_a_duplex_keeps_the_connection() {
+			let outcomes = outcomes_of(|| {
+				let settings = MuxSettings::symmetric(FIXTURE_PEER_CAP);
+				let (link, mut wire, notes) = MuxLink::over(MuxShared::fixture(MuxRole::Client, &settings), 8);
+				let opened = MuxHandle::new(link.clone()).open_duplex();
+				let (mut sink, mut body) = opened.expect("the cap admits the duplex");
+				assert!(matches!(poll_now(sink.push([1u8])), Poll::Ready(Ok(()))));
+				assert!(matches!(next_mux(&mut wire), Some(MuxEnvelope::Open(_))));
+
+				let (inbound, _requests) = mpsc::channel(1);
+				let source = ScriptedSource { envelopes: VecDeque::new(), delivered: Arc::new(AtomicUsize::new(0)) };
+				let canceller = link.clone();
+				let mut driver = MuxReaderDriver::new(source, link, inbound, notes, &settings);
+
+				let cancel = thread::spawn(move || canceller.enqueue_stream_cancel(1, CancelReason::Cancelled));
+				let trailer = MuxEndPackage::new(1, TransitStatus::Ok, REPLY_CHUNK).expect("the trailer encodes");
+				let routed = driver.router.route_end(trailer);
+				joined(cancel);
+
+				let sent = next_mux(&mut wire);
+				let cancelled = matches!(sent, Some(MuxEnvelope::Cancel(package)) if package.stream_id() == 1);
+				let ended = body.poll_chunk_now();
+				let cancel_ended = matches!(
+					ended,
+					Poll::Ready(Err(TransportError::OperationFailed(TransportFailure::Cancelled)))
+				);
+				let trailer_ended = matches!(&ended, Poll::Ready(Ok(Some(chunk))) if chunk.as_slice() == REPLY_CHUNK);
+				assert!(routed.is_ok());
+				assert!(!cancelled || cancel_ended);
+				assert!(cancelled || trailer_ended);
+
+				cancelled
+			});
+
+			assert_eq!(outcomes, HashSet::from([false, true]));
+		}
+
+		/// A reply body that drops races the trailer of its duplex, and the
+		/// connection serves on. A trailer that meets the closed channel of the
+		/// body before the guard of the body ends the stream reads the stream
+		/// as ended. The race reaches each party.
+		#[test]
+		fn a_body_drop_racing_the_trailer_of_its_duplex_keeps_the_connection() {
+			let outcomes = outcomes_of(|| {
+				let settings = MuxSettings::symmetric(FIXTURE_PEER_CAP);
+				let (link, mut wire, notes) = MuxLink::over(MuxShared::fixture(MuxRole::Client, &settings), 8);
+				let opened = MuxHandle::new(link.clone()).open_duplex();
+				let (mut sink, body) = opened.expect("the cap admits the duplex");
+				assert!(matches!(poll_now(sink.push([1u8])), Poll::Ready(Ok(()))));
+				assert!(matches!(next_mux(&mut wire), Some(MuxEnvelope::Open(_))));
+
+				let (inbound, _requests) = mpsc::channel(1);
+				let source = ScriptedSource { envelopes: VecDeque::new(), delivered: Arc::new(AtomicUsize::new(0)) };
+				let mut driver = MuxReaderDriver::new(source, link, inbound, notes, &settings);
+
+				let dropped = thread::spawn(move || drop(body));
+				let trailer = MuxEndPackage::new(1, TransitStatus::Ok, REPLY_CHUNK).expect("the trailer encodes");
+				let routed = driver.router.route_end(trailer);
+				joined(dropped);
+
+				let sent = next_mux(&mut wire);
+				let cancelled = matches!(sent, Some(MuxEnvelope::Cancel(package)) if package.stream_id() == 1);
+				assert!(routed.is_ok());
+
+				cancelled
+			});
+
+			assert_eq!(outcomes, HashSet::from([false, true]));
+		}
+
+		/// A local cancel of a duplex races a reply chunk, and the chunk holds
+		/// no reassembly budget after both. The order of the two decides
+		/// whether the body reads the chunk, and the race reaches each order.
+		#[test]
+		fn a_local_cancel_racing_a_reply_chunk_of_a_duplex_holds_no_budget() {
+			let outcomes = outcomes_of(|| {
+				let settings = MuxSettings::symmetric(FIXTURE_PEER_CAP);
+				let (link, mut wire, notes) = MuxLink::over(MuxShared::fixture(MuxRole::Client, &settings), 8);
+				let budget = link.shared().reassembly_budget();
+				let opened = MuxHandle::new(link.clone()).open_duplex();
+				let (mut sink, mut body) = opened.expect("the cap admits the duplex");
+				assert!(matches!(poll_now(sink.push([1u8])), Poll::Ready(Ok(()))));
+				assert!(matches!(next_mux(&mut wire), Some(MuxEnvelope::Open(_))));
+
+				let (inbound, _requests) = mpsc::channel(1);
+				let source = ScriptedSource { envelopes: VecDeque::new(), delivered: Arc::new(AtomicUsize::new(0)) };
+				let canceller = link.clone();
+				let mut driver = MuxReaderDriver::new(source, link, inbound, notes, &settings);
+
+				let cancel = thread::spawn(move || canceller.enqueue_stream_cancel(1, CancelReason::Cancelled));
+				let reply = MuxDataPackage::new(1, false, REPLY_CHUNK).expect("the chunk encodes");
+				let routed = poll_now(driver.router.route_response_data(reply));
+				joined(cancel);
+
+				let delivered = matches!(body.poll_chunk_now(), Poll::Ready(Ok(Some(_))));
+				assert!(matches!(routed, Poll::Ready(Ok(()))));
+				assert_eq!(budget.used(), 0);
+
+				delivered
+			});
+
+			assert_eq!(outcomes, HashSet::from([false, true]));
+		}
+
+		/// A reply chunk that a peer sends ahead of the Open of its duplex
+		/// races that Open. A chunk that lands between the two reads of the
+		/// reader parks in the unary reassembly, and the end of the duplex
+		/// drops it. The race reaches a parked chunk and an unparked one.
+		#[test]
+		fn a_reply_chunk_racing_the_open_of_its_duplex_holds_no_budget_after_the_end() {
+			let outcomes = outcomes_of(|| {
+				let settings = MuxSettings::symmetric(FIXTURE_PEER_CAP);
+				let (link, _wire, notes) = MuxLink::over(MuxShared::fixture(MuxRole::Client, &settings), 8);
+				let budget = link.shared().reassembly_budget();
+				let opened = MuxHandle::new(link.clone()).open_duplex();
+				let (mut sink, _body) = opened.expect("the cap admits the duplex");
+
+				let (inbound, _requests) = mpsc::channel(1);
+				let source = ScriptedSource { envelopes: VecDeque::new(), delivered: Arc::new(AtomicUsize::new(0)) };
+				let mut driver = MuxReaderDriver::new(source, link, inbound, notes, &settings);
+
+				let open = thread::spawn(move || {
+					assert!(matches!(poll_now(sink.push([1u8])), Poll::Ready(Ok(()))));
+					sink
+				});
+
+				let reply = MuxDataPackage::new(1, false, REPLY_CHUNK).expect("the chunk encodes");
+				let routed = poll_now(driver.router.route_response_data(reply));
+				let _sink = joined(open);
+
+				let parked = budget.used();
+				let trailer = MuxEndPackage::new(1, TransitStatus::Ok, []).expect("the trailer encodes");
+				let ended = driver.router.route_end(trailer);
+				assert_eq!(budget.used(), 0);
+
+				(parked, matches!(routed, Poll::Ready(Ok(()))) && ended.is_ok())
+			});
+
+			assert_eq!(outcomes, HashSet::from([(0, true), (REPLY_CHUNK.len(), true)]));
+		}
 	}
 }

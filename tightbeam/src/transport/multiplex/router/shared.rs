@@ -8,11 +8,17 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use core::task::{Context, Poll, Waker};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
+
+#[cfg(not(all(test, tightbeam_loom)))]
+use std::sync::{Mutex, MutexGuard};
+
+#[cfg(all(test, tightbeam_loom))]
+use loom::sync::{Mutex, MutexGuard};
 
 use futures::channel::{mpsc, oneshot};
 
-use super::body::{BodyEvent, DrainNote, ForwardedStream, GrantWindow, StreamBody};
+use super::body::{BodyEvent, DrainNote, ForwardOutcome, ForwardedStream, GrantWindow, StreamBody};
 use super::flow::{cap_as_usize, ChunkSize};
 use super::outbound::Outbound;
 use super::pending::{PendingReplies, ReservationKey};
@@ -490,6 +496,33 @@ struct MuxState {
 }
 
 impl MuxState {
+	/// Detaches the outcome sender of the pending stream `stream_id`, and
+	/// releases its sender ledger. Returns `None` for an unknown ID.
+	fn release_pending(&mut self, stream_id: u32) -> Option<oneshot::Sender<StreamOutcome>> {
+		let entry = self.pending.take_stream(stream_id);
+		if entry.is_some() {
+			// The stream is over, so the release of its sender ledger wakes a
+			// producer parked on credit, and that producer stops.
+			self.drop_send_stream(stream_id);
+			self.wake_drain_waiters();
+			self.wake_slot_waiters();
+		}
+
+		entry
+	}
+
+	/// Drops a stream's sender ledger. Its unflushed chunks return to the
+	/// drain accounting, and the drop of the ledger wakes each producer parked
+	/// on it to observe the removal.
+	fn drop_send_stream(&mut self, stream_id: u32) {
+		if let Some(ended) = self.send_streams.remove(&stream_id) {
+			self.unsent_chunks = self.unsent_chunks.saturating_sub(ended.unsent);
+			drop(ended);
+
+			self.wake_on_quiesce();
+		}
+	}
+
 	/// Wakes every task parked until the pending table drains.
 	fn wake_drain_waiters(&mut self) {
 		wake_all(&mut self.drain_wakers);
@@ -661,6 +694,13 @@ pub struct MuxShared {
 	/// peer-initiated ones. Every teardown path (cancel, GoAway, connection
 	/// failure) must clear its side of both registries, and the pending table
 	/// for a stream that has not opened.
+	///
+	/// # Lock order
+	///
+	/// This lock nests under the state lock, and never the other way. Each
+	/// insert and each removal takes the locked state as a witness, so a
+	/// forwarder enters and leaves this map in the critical section that opens
+	/// or ends its pending entry.
 	duplex_recv: Mutex<HashMap<u32, ForwardedStream>>,
 	/// The reassembly ceiling that every peer stream on this connection
 	/// shares: the unary reassembly of the reader, and the collect of each
@@ -803,56 +843,61 @@ impl MuxShared {
 		self.duplex_recv.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// Registers the reply forwarder for a locally-initiated duplex stream. The
-	/// caller holds the state lock, and the table admitted the stream, so no
-	/// forwarder lands on a failed connection.
-	fn insert_duplex(&self, stream_id: u32, forwarder: ForwardedStream) {
+	/// Registers the reply forwarder for a locally-initiated duplex stream,
+	/// under `_locked`. The table admitted the stream, so no forwarder lands
+	/// on a failed connection.
+	fn insert_duplex(&self, _locked: &MuxState, stream_id: u32, forwarder: ForwardedStream) {
 		self.duplex_lock().insert(stream_id, forwarder);
 	}
 
-	/// Detaches a duplex reply forwarder while its stream resolves.
-	pub fn take_duplex(&self, stream_id: u32) -> Option<ForwardedStream> {
+	/// Detaches the reply forwarder of `stream_id`, under `_locked`.
+	fn take_duplex(&self, _locked: &MuxState, stream_id: u32) -> Option<ForwardedStream> {
 		self.duplex_lock().remove(&stream_id)
 	}
 
-	/// Ends the duplex stream `stream_id`, whose reply `forwarder` the caller
-	/// took: the reply body takes `terminal`, and then the pending entry of the
-	/// stream releases, which wakes a push parked on credit. Returns the
-	/// outcome sender of that entry.
+	/// Ends the locally-initiated stream `stream_id` in one critical section:
+	/// `close` gives a duplex reply body its end, and then the pending entry of
+	/// the stream releases, which wakes a push parked on credit.
 	///
-	/// The body holds its end before the release, so a producer that wakes to
-	/// the release finds the end in the reply. A reply body already dropped has
-	/// no reader for the end, and the stream ends either way.
-	pub fn end_duplex(
+	/// - Each party that ends the stream finds its forwarder and its entry together, so one party ends it.
+	/// - The body holds its end before the release, so a producer that wakes
+	///   to the release finds the end in the reply.
+	///
+	/// Returns a pair: what `close` returned, or `None` for a stream with no
+	/// duplex body, and the outcome sender of the entry, or `None` for a
+	/// stream with no entry.
+	pub(crate) fn end_local_with<R>(
 		&self,
 		stream_id: u32,
-		mut forwarder: ForwardedStream,
-		terminal: BodyEvent,
-	) -> Option<oneshot::Sender<StreamOutcome>> {
-		let _ = forwarder.forward(terminal);
-		self.remove_pending(stream_id)
+		close: impl FnOnce(&mut ForwardedStream) -> R,
+	) -> (Option<R>, Option<oneshot::Sender<StreamOutcome>>) {
+		let mut state = self.lock();
+
+		let closed = self.take_duplex(&state, stream_id).map(|mut forwarder| close(&mut forwarder));
+		let entry = state.release_pending(stream_id);
+		(closed, entry)
 	}
 
-	/// Ends the locally-initiated stream `stream_id`, and gives a duplex reply
-	/// body `terminal` first, as [`Self::end_duplex`] does. Returns the outcome
-	/// sender of the pending entry of the stream.
+	/// Ends the locally-initiated stream `stream_id` through
+	/// [`Self::end_local_with`], and gives a duplex reply body `terminal`.
+	/// Returns the outcome sender of the pending entry of the stream.
+	///
+	/// A reply body already dropped has no reader for the end, and the stream
+	/// ends either way.
 	pub fn end_local(&self, stream_id: u32, terminal: BodyEvent) -> Option<oneshot::Sender<StreamOutcome>> {
-		match self.take_duplex(stream_id) {
-			Some(forwarder) => self.end_duplex(stream_id, forwarder, terminal),
-			None => self.remove_pending(stream_id),
-		}
+		let (_forwarded, entry) = self.end_local_with(stream_id, |forwarder| forwarder.forward(terminal));
+		entry
 	}
 
-	/// Forwards one reply chunk into a duplex body. It returns `None` when the
-	/// registry holds no forwarder for the stream, and `Some(false)` on a
-	/// credit overrun or a body channel that refuses the chunk.
-	pub fn forward_duplex_chunk(&self, stream_id: u32, payload: impl AsRef<[u8]>) -> Option<bool> {
-		let payload = payload.as_ref();
+	/// Forwards one reply chunk into a duplex body, and moves `chunk` into the
+	/// body when the registry holds a forwarder for the stream. It returns
+	/// `None`, with `chunk` whole, when the registry holds none.
+	pub fn forward_duplex_chunk(&self, stream_id: u32, chunk: &mut Vec<u8>) -> Option<ForwardOutcome> {
 		let mut map = self.duplex_lock();
 		let stream = map.get_mut(&stream_id)?;
 
-		let accepted = stream.accept_and_forward(payload);
-		Some(accepted)
+		let forwarded = stream.accept_and_forward(core::mem::take(chunk));
+		Some(forwarded)
 	}
 
 	/// The grant arithmetic of a duplex reply body, while its forwarder is
@@ -870,9 +915,10 @@ impl MuxShared {
 		}
 	}
 
-	/// Fails the duplex replies that the peer's GoAway disowned: the streams
-	/// above its high-water mark, which the peer leaves unanswered.
-	fn fail_duplex_above(&self, last_stream_id: u32) {
+	/// Fails the duplex replies that the peer's GoAway disowned, under
+	/// `_locked`: the streams above its high-water mark, which the peer leaves
+	/// unanswered.
+	fn fail_duplex_above(&self, _locked: &MuxState, last_stream_id: u32) {
 		let mut map = self.duplex_lock();
 		map.retain(|stream_id, stream| {
 			if *stream_id <= last_stream_id {
@@ -886,22 +932,10 @@ impl MuxShared {
 		});
 	}
 
-	/// Drops every duplex reply forwarder on connection failure, so the bodies
-	/// observe the closed channel.
-	fn fail_all_duplex(&self) {
+	/// Drops every duplex reply forwarder on connection failure, under
+	/// `_locked`, so the bodies observe the closed channel.
+	fn fail_all_duplex(&self, _locked: &MuxState) {
 		self.duplex_lock().clear();
-	}
-
-	/// Drops a stream's sender ledger under the lock. Its unflushed chunks
-	/// return to the drain accounting, and the drop of the ledger wakes each
-	/// producer parked on it to observe the removal.
-	fn drop_send_stream(state: &mut MuxState, stream_id: u32) {
-		if let Some(ended) = state.send_streams.remove(&stream_id) {
-			state.unsent_chunks = state.unsent_chunks.saturating_sub(ended.unsent);
-			drop(ended);
-
-			state.wake_on_quiesce();
-		}
 	}
 
 	/// Moves the rekey phase on `event`, and reports whether the table of
@@ -926,8 +960,7 @@ impl MuxShared {
 	/// Drops a stream's sender ledger outside the pending-table paths, such as
 	/// for response streams and abandoned sends.
 	pub fn finish_send_stream(&self, stream_id: u32) {
-		let mut state = self.lock();
-		Self::drop_send_stream(&mut state, stream_id);
+		self.lock().drop_send_stream(stream_id);
 	}
 
 	/// Extends a registered sender ledger by `chunks` outbound records, or
@@ -1741,38 +1774,31 @@ impl MuxShared {
 		// The forwarder registers before the Open can reach the peer, so a
 		// reply chunk always finds it.
 		if let Some(forwarder) = reply {
-			self.insert_duplex(stream_id, forwarder);
+			self.insert_duplex(&state, stream_id, forwarder);
 		}
 
 		let package = package.with_route(request.target.take(), request.hops_remaining);
 		let enqueued = outbound
 			.start_send(Outbound::Envelope(package.into()))
 			.map_err(|_| TransportError::ConnectionClosed);
+
 		if enqueued.is_err() {
 			// The Open stayed off the queue, so each registration that waits
 			// on it drops here, and each dropped sender ends its half of the
 			// stream.
-			Self::drop_send_stream(&mut state, stream_id);
-			drop(state.pending.take_stream(stream_id));
-			drop(self.take_duplex(stream_id));
+			drop(self.take_duplex(&state, stream_id));
+			drop(state.release_pending(stream_id));
 		}
 
 		Poll::Ready(enqueued.map(|()| stream_id))
 	}
 
 	/// Detaches a pending stream's outcome sender and releases its sender
-	/// ledger, or returns `None` for an unknown ID.
+	/// ledger, or returns `None` for an unknown ID. It ends the stream through
+	/// [`Self::end_local_with`], so a duplex reply body reads its closed
+	/// channel.
 	pub fn remove_pending(&self, stream_id: u32) -> Option<oneshot::Sender<StreamOutcome>> {
-		let mut state = self.lock();
-		let entry = state.pending.take_stream(stream_id);
-		if entry.is_some() {
-			// The stream is over, so the release of its sender ledger wakes a
-			// producer parked on credit, and that producer stops.
-			Self::drop_send_stream(&mut state, stream_id);
-			state.wake_drain_waiters();
-			state.wake_slot_waiters();
-		}
-
+		let (_closed, entry) = self.end_local_with(stream_id, |_forwarder| {});
 		entry
 	}
 
@@ -1849,7 +1875,7 @@ impl MuxShared {
 		// An Open registers its reply forwarder under this lock, after the
 		// table admits it, so the clear here, behind the close, catches every
 		// forwarder the table admitted.
-		self.fail_all_duplex();
+		self.fail_all_duplex(&state);
 
 		state.send_streams.clear();
 		state.unsent_chunks = 0;
@@ -1865,7 +1891,7 @@ impl MuxShared {
 	/// peer's reason for [`MuxShared::goaway_reason`].
 	///
 	/// A duplex reply above the mark takes `Draining` in its body before the
-	/// pending entries release, as [`Self::end_duplex`] orders one end.
+	/// pending entries release, as [`Self::end_local_with`] orders one end.
 	///
 	/// # Errors
 	///
@@ -1880,7 +1906,7 @@ impl MuxShared {
 
 			// An Open registers its reply forwarder under this lock, so the
 			// sweep here catches every duplex reply above the watermark.
-			self.fail_duplex_above(last_stream_id);
+			self.fail_duplex_above(&state, last_stream_id);
 
 			if let Some(first_dropped) = last_stream_id.checked_add(1) {
 				for (stream_id, sender) in state.pending.take_streams_from(first_dropped) {
@@ -1889,7 +1915,7 @@ impl MuxShared {
 					let _ = sender.send(StreamOutcome::Draining);
 					// The peer's credit for a stream it disowned has ended, so
 					// the ledger goes and a producer parked on it wakes.
-					Self::drop_send_stream(&mut state, stream_id);
+					state.drop_send_stream(stream_id);
 				}
 			}
 
@@ -2118,6 +2144,13 @@ impl MuxShared {
 	/// Connection state of `role` under `settings`, shared.
 	pub(crate) fn fixture(role: MuxRole, settings: &MuxSettings) -> Arc<Self> {
 		Arc::new(MuxShared::new(role, settings))
+	}
+
+	/// The state of [`Self::fixture`], whose reassemblies charge `budget`.
+	pub(crate) fn budgeted_fixture(role: MuxRole, settings: &MuxSettings, budget: Arc<ReassemblyBudget>) -> Arc<Self> {
+		let mut shared = MuxShared::new(role, settings);
+		shared.reassembly_budget = budget;
+		Arc::new(shared)
 	}
 
 	/// Connection state of `role` under `settings` that records into `trace`.
@@ -3690,14 +3723,15 @@ mod tests {
 		let (mut kept, below) = StreamBody::pair(OpenSlot::assigned(1), 4, feedback.clone(), Arc::clone(&budget));
 		let (mut disowned, above) = StreamBody::pair(OpenSlot::assigned(3), 4, feedback, budget);
 
-		shared.insert_duplex(1, below);
-		shared.insert_duplex(3, above);
-		shared.fail_duplex_above(1);
+		let state = shared.lock();
+		shared.insert_duplex(&state, 1, below);
+		shared.insert_duplex(&state, 3, above);
+		shared.fail_duplex_above(&state, 1);
 
 		assert!(matches!(kept.poll_chunk_now(), Poll::Pending));
 		assert!(matches!(disowned.poll_chunk_now(), Poll::Ready(Err(TransportError::Draining))));
-		assert!(shared.take_duplex(1).is_some());
-		assert!(shared.take_duplex(3).is_none());
+		assert!(shared.take_duplex(&state, 1).is_some());
+		assert!(shared.take_duplex(&state, 3).is_none());
 	}
 
 	/// A duplex Open that registers its reply while a peer GoAway waits for
@@ -3719,7 +3753,7 @@ mod tests {
 				locked.send(()).expect("the test waits for the lock");
 				// The GoAway reaches the lock while the Open registers.
 				std::thread::sleep(core::time::Duration::from_millis(50));
-				opener.insert_duplex(3, above);
+				opener.insert_duplex(&state, 3, above);
 
 				drop(state);
 			});
