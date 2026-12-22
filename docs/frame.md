@@ -234,7 +234,7 @@ A caller with its own hasher, cipher, or compressor builds the structural frame 
 1. Replace the body with `Frame::with_body` when the caller encoded it.
 2. Install the commitment with `Frame::with_message_integrity`. `CommitmentSalt::preimage` feeds the bytes to hash to the caller's hasher, part by part.
 3. Replace the body with `Frame::with_compactness`.
-4. Replace the body with `Frame::with_confidentiality`.
+4. Replace the body with `Frame::with_confidentiality`. The cipher of a frame that a party signs names that party through `Sealer::attribute` (`tightbeam::asn1::Sealer`) among the authenticated attributes of the envelope.
 5. Install the witness with `Frame::with_frame_integrity`. `Frame::witness_preimage` feeds the bytes to hash to the caller's hasher, part by part.
 6. Sign with `Frame::signing_draft` and `Frame::attach_signer_info`.
 
@@ -260,12 +260,13 @@ The crate encodes and decodes with the `der` 0.7 crate:
 | Plain      | `version`, `metadata`, `order`, `compactness`                                            | The field type's own DER codec       |
 | Context    | `Metadata.integrity` to `Metadata.matrix`, `Frame.integrity`, and `Frame.nonrepudiation` | `[n] EXPLICIT`, left out when `None` |
 
-The decoder refuses four kinds of input:
+The decoder refuses five kinds of input:
 
 - A context field numbered below the one it reads next, so a repeated field and a field out of schema order both fail (X.690 § 8.9.2). `der` 0.7 alone skips such a field as absent.
 - A gated field below the frame version ([Versions and gated fields](#versions-and-gated-fields)).
 - A matrix whose `data` length differs from `n * n` ([Matrix](#matrix)).
 - An envelope or a signature whose SETs break the CMS admission rules: a universal SET out of DER order or with a repeated element, and a SET of more than 32 elements.
+- An envelope that names another signer than the `sid` of the signature, names none on a signed frame, names one on a frame that carries no signature, or carries the signer attribute twice or with other than one value ([README §5.2](../README.md#52-cryptographic-structures)).
 
 Every SET of a frame sits inside the envelope or the signature. `WireDer` and `Signed` each run the admission walk on their contents and hold the value to the bytes it arrived as.
 
@@ -381,18 +382,20 @@ assert!(matches!(short, Err(TightBeamError::InvalidSaltLength(_))));
 
 - `C: AssociatedOid` names the content-encryption algorithm, `E: Encryptor<C>` seals as an `AuthEnvelopedData` under `C`, and `T: CheckAeadOid<C>` admits `C` for the message. The compiler checks all three.
 - The build moves the ciphertext out of the envelope into `Frame.message`, and stores the envelope in `Metadata.confidentiality` (RFC 5652 §6.1).
+- The envelope names the signer of the frame in the authenticated attribute `oids::FRAME_SIGNER`: the key of `with_signer`, or the identity of `build_and_sign_with_provider`.
 
 The frame opens and seals in place through these methods:
 
-| Method                                   | Effect                                                                                                                                       | Errors                                                                                       |
-| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `decrypt_in_place(&decryptor, inflator)` | Opens the body, inflates it when compressed, clears `confidentiality` and `compactness`, returns `Opened`                                    | `MissingEncryptionInfo`, `MissingInflator`, and the errors of the decryptor and the inflator |
-| `decrypt::<T>(decryptor, inflator)`      | Holds the frame, as it arrived, to the requirements of `T` (`validate_for`), runs `decrypt_in_place` on the frame it takes, then decodes `T` | `Requirement`, those of `decrypt_in_place`, and `SerializationError`                         |
-| `decrypt_bytes(decryptor)`               | Takes the frame and returns the plaintext as a `SecretSlice<u8>`, still compressed when the body was                                         | `MissingEncryptionInfo`, and the errors of the decryptor                                     |
-| `encrypt_with_provider::<P>(&provider)`  | Seals the body under a key-encryption key an `EncryptingKeyProvider` holds                                                                   | `UnsupportedField`, `InstallOutOfOrder`, `EnvelopeError`                                     |
-| `decrypt_with_provider::<P>(&provider)`  | Opens a body sealed to a provider, clears `confidentiality`, returns `Opened`                                                                | `MissingEncryptionInfo`, `EnvelopeError`                                                     |
+| Method                                                      | Effect                                                                                                                                                 | Errors                                                                                       |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `decrypt_in_place(&decryptor, inflator)`                    | Opens the body, inflates it when compressed, clears `confidentiality` and `compactness`, returns `Opened`                                              | `MissingEncryptionInfo`, `MissingInflator`, and the errors of the decryptor and the inflator |
+| `decrypt::<T>(decryptor, inflator)`                         | Holds the frame, as it arrived, to the requirements of `T` (`validate_for`), runs `decrypt_in_place` on the frame it takes, then decodes `T`           | `Requirement`, those of `decrypt_in_place`, and `SerializationError`                         |
+| `decrypt_bytes(decryptor)`                                  | Takes the frame and returns the plaintext as a `SecretSlice<u8>`, still compressed when the body was                                                   | `MissingEncryptionInfo`, and the errors of the decryptor                                     |
+| `encrypt_with_provider::<P>(&provider)`                     | Seals the body under a key-encryption key an `EncryptingKeyProvider` holds, for a frame that takes no signature                                        | `UnsupportedField`, `InstallOutOfOrder`, `EnvelopeError`                                     |
+| `encrypt_and_sign_with_provider::<P>(&provider, &identity)` | Takes the frame, seals it as `encrypt_with_provider` does with `identity` named in the envelope, signs it as `sign_with_provider` does, and returns it | Those of `encrypt_with_provider` and `sign_with_provider`                                    |
+| `decrypt_with_provider::<P>(&provider)`                     | Opens a body sealed to a provider, clears `confidentiality`, returns `Opened`                                                                          | `MissingEncryptionInfo`, `EnvelopeError`                                                     |
 
-All five are async. The in-place methods leave the frame unchanged on error. `encrypt_with_provider` refuses a frame that already carries an envelope, FI, or a signature. A second seal would lose the first envelope, and FI and a signature would cover the frame as it stood before the seal.
+All six are async. The in-place methods leave the frame unchanged on error, and a method that takes the frame drops it. `encrypt_with_provider` refuses a frame that already carries an envelope, FI, or a signature. A second seal would lose the first envelope, and FI and a signature would cover the frame as it stood before the seal.
 
 ### Previous frame chaining
 
@@ -424,15 +427,16 @@ assert_eq!(child.metadata().previous_frame(), Some(&parent.compute_hash::<Sha3_2
 
 [README §5.7.5](../README.md#575-nonrepudiation-coverage-and-binding) states the coverage and the value of each `SignerInfo` field.
 
-`Frame::to_tbs()` returns the bytes the signature covers: the DER of the frame with `nonrepudiation` absent, from a view that borrows the first four fields. A frame takes its signature through one of three paths:
+`Frame::to_tbs()` returns the bytes the signature covers: the DER of the frame with `nonrepudiation` absent, from a view that borrows the first four fields. A frame takes its signature through one of four paths:
 
 | Path                                                                                                        | Key                                                                                       |
 | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `with_signer::<S, X>(CertifiedKey<X>)`, the `nonrepudiation<S, _>` key                                      | An `X: PrehashSigner<S>` beside its certificate, which signs as the last stage of `build` |
 | `Frame::sign_with_provider(&SigningIdentity)`                                                               | A key provider, such as an HSM or a KMS                                                   |
+| `FrameBuilder::build_and_sign_with_provider(&SigningIdentity)`                                              | A key provider, which signs after the other stages of the build                           |
 | `Frame::signing_draft::<S>(&Certificate)`, then `SignerInfoDraft::complete` and `Frame::attach_signer_info` | An external backend that signs `SignerInfoDraft::prehash`                                 |
 
-`CertifiedKey::new` admits the certificate for signing, refuses a key whose public half differs from it, and reads the `sid` from it ([README §7.3](../README.md#73-cryptographic-key-management)). Each path brings the signature value to its canonical form through `CanonicalForm` before it attaches it.
+`CertifiedKey::new` admits the certificate for signing, refuses a key whose public half differs from it, and reads the `sid` from it ([README §7.3](../README.md#73-cryptographic-key-management)). Each path brings the signature value to its canonical form through `CanonicalForm` before it attaches it. `sign_with_provider` and `attach_signer_info` refuse with `TightBeamError::SealerMismatch` a sealed frame whose envelope names another signer, or names none.
 
 A receiver verifies through one of two methods:
 

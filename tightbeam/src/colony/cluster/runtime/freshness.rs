@@ -5,7 +5,8 @@
 //!   window, and the gossip journal's retention all judge through it, each
 //!   on the instant its frame or rumor states.
 //! - [`PruneClock`] is the one rule for the clock that a ledger of stated instants prunes at.
-//! - [`GatewayReplayGuard`] is the one home for how a gateway spends and frees a control frame's replay slot.
+//! - [`GatewayReplayGuard`] is the one home for how a gateway spends and
+//!   frees the replay slot of a control frame or a relay frame.
 //!
 //! # Sources
 //!
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use crate::clock::{Clock, UnixMillis};
 use crate::colony::hive::ReplayGuard;
 use crate::colony::protocol::IssuedAt;
+use crate::constants::MAX_GOSSIP_LOG;
 use crate::crypto::sign::VerifiedSignature;
 use crate::policy::TransitStatus;
 use crate::Frame;
@@ -179,9 +181,21 @@ impl PruneClock {
 	}
 }
 
-/// The ledger that admits each signed control frame once.
+/// The ledgers that admit each signed control frame and each relay frame
+/// once.
 pub(crate) struct GatewayReplayGuard {
+	/// The ledger of control frames, whose orders come from the issue clock of
+	/// their sender.
 	ledger: Arc<ReplayGuard>,
+	/// The ledger of relay frames, whose orders come from the relay clock of
+	/// their sender.
+	///
+	/// - The two clocks are apart, so the order spaces of one signer are apart
+	///   too, and a relay frame takes no slot of the control frames of its
+	///   relay.
+	/// - A partition holds [`MAX_GOSSIP_LOG`] records, so one repair round of a
+	///   full journal fits in one window.
+	relays: Arc<ReplayGuard>,
 	/// The gateway's clock, against which the guard judges freshness.
 	clock: Arc<dyn Clock>,
 }
@@ -190,7 +204,9 @@ impl GatewayReplayGuard {
 	/// A guard that admits each frame once inside `window` of its stated issue
 	/// time, as `clock` reads it.
 	pub(crate) fn new(window: Duration, clock: Arc<dyn Clock>) -> Self {
-		Self { ledger: Arc::new(ReplayGuard::new(window)), clock }
+		let ledger = Arc::new(ReplayGuard::new(window));
+		let relays = Arc::new(ReplayGuard::with_capacity(window, MAX_GOSSIP_LOG));
+		Self { ledger, relays, clock }
 	}
 
 	/// Whether `frame`, whose signature verified as `signature`, is a fresh,
@@ -209,20 +225,33 @@ impl GatewayReplayGuard {
 	///   with `s` flipped to `n - s` finds the slot its original spent.
 	/// - A second frame of the signer at an order it holds, whatever its signature.
 	pub(crate) fn admits(&self, frame: &Frame, signature: &VerifiedSignature) -> TransitStatus {
+		self.spend(&self.ledger, frame, signature)
+	}
+
+	/// Whether `frame`, a relay frame whose signature verified as
+	/// `signature`, is fresh and first seen, by the checks of [`Self::admits`]
+	/// on the ledger of relay frames.
+	pub(crate) fn admits_relay(&self, frame: &Frame, signature: &VerifiedSignature) -> TransitStatus {
+		self.spend(&self.relays, frame, signature)
+	}
+
+	/// Spends the slot of `frame` in `ledger`, by the checks of
+	/// [`Self::admits`].
+	fn spend(&self, ledger: &ReplayGuard, frame: &Frame, signature: &VerifiedSignature) -> TransitStatus {
 		let Some(signer_id) = frame.signer_id() else {
 			return TransitStatus::PermissionDenied;
 		};
 
 		let now = self.clock.unix();
-		if !self.ledger.check_and_insert(&signer_id, signature, frame.issued_at(), now) {
+		if !ledger.check_and_insert(&signer_id, signature, frame.issued_at(), now) {
 			return TransitStatus::PermissionDenied;
 		}
 
 		TransitStatus::Ok
 	}
 
-	/// Frees the slot `signature` spent, so a refused frame stays
-	/// admissible.
+	/// Frees the slot that `signature` spent in the ledger of control frames,
+	/// so a refused frame stays admissible.
 	///
 	/// A gateway that refuses after admission would otherwise consume the
 	/// peer's one chance to send that frame (CWE-645).
@@ -233,7 +262,8 @@ impl GatewayReplayGuard {
 
 impl Clone for GatewayReplayGuard {
 	fn clone(&self) -> Self {
-		Self { ledger: Arc::clone(&self.ledger), clock: Arc::clone(&self.clock) }
+		let (ledger, relays) = (Arc::clone(&self.ledger), Arc::clone(&self.relays));
+		Self { ledger, relays, clock: Arc::clone(&self.clock) }
 	}
 }
 
@@ -241,6 +271,7 @@ impl Clone for GatewayReplayGuard {
 mod tests {
 	use super::*;
 	use crate::clock::ManualClock;
+	use crate::colony::hive::gates::REPLAY_GUARD_CAPACITY;
 	use crate::tb_cases;
 	use crate::testing::fixtures::{TestClock, TestIdentity, TestRumor};
 
@@ -337,6 +368,23 @@ mod tests {
 		let admitted = guard.admits(&first, &first_signature);
 		let duplicate = guard.admits(&second, &second_signature);
 		assert_eq!((admitted, duplicate), (TransitStatus::Ok, TransitStatus::PermissionDenied));
+	}
+
+	/// The ledger of relay frames holds more relay frames of one signer than
+	/// a partition of control frames holds, so a repair round of a full
+	/// journal fits in one window.
+	#[test]
+	fn a_relay_ledger_holds_past_a_partition_of_control_frames() {
+		let clock = TestClock::manual();
+		let guard = guard_on(&clock);
+		let first = clock.unix();
+		let relayed = |step: u64| {
+			let (frame, signature) = signed_at(first.saturating_add(Duration::from_millis(step)));
+			guard.admits_relay(&frame, &signature)
+		};
+
+		let admitted = (0..=REPLAY_GUARD_CAPACITY as u64).all(|step| relayed(step) == TransitStatus::Ok);
+		assert!(admitted);
 	}
 }
 

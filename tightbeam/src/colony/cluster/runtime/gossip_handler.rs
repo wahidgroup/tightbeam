@@ -14,7 +14,8 @@ use crate::colony::cluster::{ClusterConfig, ClusterError, PeerCaps, ServletRegis
 use crate::colony::cluster::{GossipDigest, RouteKind, WantList};
 use crate::colony::protocol::PeerGossip;
 use crate::colony::protocol::{
-	GossipReconciliation, GossipRumor, GossipWant, PeerAdvertisement, PeerAdvertisementResponse, ReplyForm,
+	GossipPublish, GossipReconciliation, GossipRelay, GossipWant, PeerAdvertisement, PeerAdvertisementResponse,
+	ReplyForm,
 };
 use crate::constants::{MAX_GOSSIP_LOG, MAX_PEX_SAMPLE};
 use crate::instrumentation::events::{CLUSTER_PEER_ADVERTISED, CLUSTER_RECONCILE_ANSWERED};
@@ -93,12 +94,23 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 
 impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 	/// Admits a peer-relayed origin-signed rumor and continues the flood.
+	///
+	/// The relay frame passes three checks before its rumor costs the relay
+	/// anything:
+	///
+	/// 1. The relay MUST be a member of the flood of this gateway.
+	/// 2. The relay MUST name this gateway as its member, so a member that
+	///    received it cannot replay it to another member.
+	/// 3. The relay ledger of the replay guard MUST admit the relay frame, so
+	///    one relay frame spends one token of its relay at most (CWE-294,
+	///    CWE-770).
 	pub(crate) async fn relay(
 		self,
 		frame: Frame,
-		rumor: Box<Frame>,
+		relay: GossipRelay,
 		audit: &RequestAudit,
 	) -> Result<Option<Frame>, TightBeamError> {
+		let GossipRelay { rumor, member } = relay;
 		let rumor = *rumor;
 		// The flood is scoped (CWE-668), so the relay peer MUST be a member of
 		// it. A peer outside it is a policy refusal, so the relay's score stays
@@ -107,21 +119,27 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			return Refusal::to(&frame, audit).gossip(TransitStatus::PermissionDenied);
 		};
 
-		let relay_id = match self.config.verify_peer(&frame) {
-			Ok(verified) => {
-				let relay_id = verified.fingerprint();
-				if let Err(status) = flood.member(verified.signer_cert()) {
-					return Refusal::to(&frame, audit).by(&relay_id).gossip(status);
-				}
-
-				relay_id
-			}
+		let verified = match self.config.verify_peer(&frame) {
+			Ok(verified) => verified,
 			Err(refusal) => {
 				return Refusal::to(&frame, audit).gossip(refusal.into());
 			}
 		};
 
+		let relay_id = verified.fingerprint();
 		let refusal = Refusal::to(&frame, audit).by(&relay_id);
+		if let Err(status) = flood.member(verified.signer_cert()) {
+			return refusal.gossip(status);
+		}
+
+		if let Err(error) = self.config.tls.refuse_other_audience(&member) {
+			return refusal.gossip_refused(&error);
+		}
+
+		let freshness_status = self.replay_guard.admits_relay(&frame, verified.signature());
+		if freshness_status != TransitStatus::Ok {
+			return refusal.gossip(freshness_status);
+		}
 
 		// The origin signature verifies on the peer trust plane, and the
 		// refusal settles what an unverifiable rumor costs the relay. An
@@ -139,6 +157,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 				return refusal.gossip_settled(settled);
 			}
 		};
+
 		let rumor = VerifiedRumor::new(rumor, signature);
 
 		// The freshness of a relayed rumor is its issue time, which admission
@@ -150,18 +169,25 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 	}
 
 	/// Signs and floods origin gossip from a local hive-plane publisher.
+	///
+	/// The publish MUST name this gateway, so a holder of the publish cannot
+	/// make a second gateway flood the payload again under its own signature.
 	pub(crate) async fn publish(
 		self,
 		frame: Frame,
-		body: GossipRumor,
+		publish: GossipPublish,
 		audit: &RequestAudit,
 	) -> Result<Option<Frame>, TightBeamError> {
+		let GossipPublish { rumor: body, gateway } = publish;
 		let publisher = match self.config.verify_hive(&frame) {
 			Ok(verified) => verified.fingerprint(),
 			Err(refusal) => return Refusal::to(&frame, audit).gossip(refusal.into()),
 		};
-		let refusal = Refusal::to(&frame, audit).by(&publisher);
 
+		let refusal = Refusal::to(&frame, audit).by(&publisher);
+		if let Err(error) = self.config.tls.refuse_other_audience(&gateway) {
+			return refusal.gossip_refused(&error);
+		}
 		// An origin rumor travels in this gateway's flood, so a gateway in no
 		// flood has nowhere to publish.
 		if self.config.flood().is_none() {
@@ -348,14 +374,16 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 #[cfg(all(test, feature = "instrument"))]
 mod tests {
 	use super::*;
+	use crate::cms::signed_data::SignerIdentifier;
 	use crate::colony::cluster::runtime::bounds::fixtures::Audited;
-	use crate::colony::protocol::ClusterRequest;
+	use crate::colony::protocol::{ClusterRequest, GossipResponse, GossipRumor};
 	use crate::colony::urn::ColonyNamespace;
+	use crate::crypto::x509::store::CertificateTrust;
 	use crate::instrumentation::events::{CLUSTER_GOSSIP_REFUSED, CLUSTER_PEER_ADVERTISE_REFUSED};
 	use crate::policy::SessionContext;
 	use crate::tb_cases;
-	use crate::testing::fixtures::TestTrace;
-	use crate::testing::TestResult;
+	use crate::testing::fixtures::{TestIdentity, TestStore, TestTrace};
+	use crate::testing::{TestCertificate, TestFrame, TestKey, TestResult};
 	use crate::transport::TokioListener;
 
 	/// The gateway socket the test advertisement claims, which the default
@@ -422,5 +450,146 @@ mod tests {
 		let labels = reconcile_refusal_labels(&audited.gateway).await?;
 		assert_eq!(labels, [Some(String::from("Unavailable/lock-poisoned"))]);
 		Ok(())
+	}
+
+	/// The relay frame that `gateway` signs at its next relay order, which
+	/// carries a rumor of an origin outside its peer trust to `member`.
+	fn stranger_relay(gateway: &GatewayRuntimeCtx<TokioListener>, member: SignerIdentifier) -> Frame {
+		let config = &gateway.config;
+		let stranger = TestIdentity::of(&TestKey::fixed(0x09));
+		let body = GossipRumor::application(b"rumor of a stranger".to_vec());
+		let rumor = config.rumor_frame(b"stranger-rumor", config.clock.unix().get(), RumorReach::Local, body);
+		let rumor = TestFrame::signed_by(rumor.build().expect("a rumor frame builds"), &stranger);
+
+		let request = ClusterRequest::Gossip(GossipRelay { rumor: Box::new(rumor), member });
+		let built = config.control_frame(b"gossip-relay", config.relay_order(), request).build();
+		TestFrame::signed_by(built.expect("a relay frame builds"), config.tls.identity())
+	}
+
+	/// The status that `gateway` answers the gossip `frame` with.
+	async fn gossip_status(
+		gateway: &GatewayRuntimeCtx<TokioListener>,
+		frame: Frame,
+	) -> Result<TransitStatus, TightBeamError> {
+		let reply = gateway.clone().handle_request(frame, SessionContext::default()).await?;
+		let reply = reply.ok_or(TightBeamError::MissingResponse)?;
+		Ok(reply.decode_message::<GossipResponse>()?.status)
+	}
+
+	/// The first copy of a relay frame reaches the settlement of its origin,
+	/// and the replay guard refuses the second copy before the origin
+	/// settles, so a member that holds the frame cannot drain the bucket of
+	/// the relay (CWE-294, CWE-770).
+	#[tokio::test]
+	async fn a_relay_frame_applies_once() -> TestResult {
+		let audited = Audited::of(ClusterConfig::self_peering());
+		let gateway = &audited.gateway;
+		let relay = stranger_relay(gateway, gateway.config.tls.audience().clone());
+
+		let first = gossip_status(gateway, relay.clone()).await?;
+		let replayed = gossip_status(gateway, relay).await?;
+		assert_eq!(
+			(first, replayed),
+			(TransitStatus::Unauthenticated, TransitStatus::PermissionDenied)
+		);
+		Ok(())
+	}
+
+	/// A relay frame spends its slot in the ledger of relay frames, so the
+	/// control frames of its relay keep every slot of their own ledger.
+	#[tokio::test]
+	async fn a_relay_frame_spends_no_slot_of_a_control_frame() -> TestResult {
+		let audited = Audited::of(ClusterConfig::self_peering());
+		let gateway = &audited.gateway;
+		let relay = stranger_relay(gateway, gateway.config.tls.audience().clone());
+		let verified = gateway.config.verify_peer(&relay);
+		let signature = verified.expect("the gateway trusts its own signature").into_signature();
+
+		let relayed = gossip_status(gateway, relay.clone()).await?;
+		let control = gateway.replay_guard.admits(&relay, &signature);
+		assert_eq!((relayed, control), (TransitStatus::Unauthenticated, TransitStatus::Ok));
+		Ok(())
+	}
+
+	// A relay that names this gateway reaches the settlement of its origin,
+	// and a relay that names another member is refused before it, so a
+	// member that received a relay frame cannot replay it to another member.
+	// The record of each refusal names its cause (CWE-778).
+	tb_cases! {
+		async fn a_relay_reaches_the_member_it_names_alone(
+			(member, expected, label): (SignerIdentifier, TransitStatus, &'static str)
+		) -> TestResult {
+			let audited = Audited::of(ClusterConfig::self_peering());
+			let relay = stranger_relay(&audited.gateway, member);
+
+			let status = gossip_status(&audited.gateway, relay).await?;
+			let labels = TestTrace::labels(&audited.trace, CLUSTER_GOSSIP_REFUSED);
+			assert_eq!((status, labels), (expected, vec![Some(String::from(label))]));
+			Ok(())
+		}
+		cases {
+			this_member => (
+				ClusterConfig::self_peering().tls.audience().clone(),
+				TransitStatus::Unauthenticated,
+				"Unauthenticated",
+			),
+			another_member => (
+				TestIdentity::of(&TestKey::fixed(0x0a)).signer_identifier().clone(),
+				TransitStatus::PermissionDenied,
+				"PermissionDenied/audience-mismatch",
+			),
+		}
+	}
+
+	/// The key byte of the publisher of these tests, which a gateway of
+	/// [`publishing_gateway`] trusts on its hive plane.
+	const PUBLISHER: u8 = 0x0b;
+
+	/// A gateway in a flood, whose hive trust holds the certificate of the
+	/// publisher of these tests.
+	fn publishing_gateway() -> Audited {
+		let publisher = TestCertificate::self_signed(&TestKey::fixed(PUBLISHER));
+		let hive_trust: Arc<dyn CertificateTrust> = Arc::new(TestStore::holding([publisher]));
+		let mut config = ClusterConfig::self_peering();
+		config.tls.hive_trust = Some(hive_trust);
+		Audited::of(config)
+	}
+
+	/// A publish of one application rumor to `audience`, which the publisher
+	/// of these tests signs at the next order of `gateway`.
+	fn publish_to(gateway: &GatewayRuntimeCtx<TokioListener>, audience: SignerIdentifier) -> Frame {
+		let config = &gateway.config;
+		let rumor = GossipRumor::application(b"published rumor".to_vec());
+		let request = ClusterRequest::PublishGossip(GossipPublish { rumor, gateway: audience });
+
+		let built = config.control_frame(b"gossip-publish", config.issue_order(), request).build();
+		let publisher = TestIdentity::of(&TestKey::fixed(PUBLISHER));
+		TestFrame::signed_by(built.expect("a publish frame builds"), &publisher)
+	}
+
+	// A publish that names this gateway floods, and the gateway refuses a
+	// publish that names another gateway before it signs the rumor, so a
+	// holder of the publish cannot flood it again under a second origin. The
+	// record of the refusal names its cause (CWE-778).
+	tb_cases! {
+		async fn a_publish_floods_at_the_gateway_it_names_alone(
+			(audience, expected, labels): (SignerIdentifier, TransitStatus, Vec<Option<String>>)
+		) -> TestResult {
+			let audited = publishing_gateway();
+			let publish = publish_to(&audited.gateway, audience);
+
+			let status = gossip_status(&audited.gateway, publish).await?;
+			let refused = TestTrace::labels(&audited.trace, CLUSTER_GOSSIP_REFUSED);
+			assert_eq!((status, refused), (expected, labels));
+			Ok(())
+		}
+		cases {
+			this_gateway => (ClusterConfig::self_peering().tls.audience().clone(), TransitStatus::Ok, vec![]),
+			another_gateway => (
+				TestIdentity::of(&TestKey::fixed(0x0a)).signer_identifier().clone(),
+				TransitStatus::PermissionDenied,
+				vec![Some(String::from("PermissionDenied/audience-mismatch"))],
+			),
+		}
 	}
 }

@@ -317,7 +317,7 @@ pub trait ExportGate: Send + Sync {
 	/// - `planes`: the two federation trust planes, for a gate that reuses the
 	///   first-party classifier ([`TrustPlanes::classify_session`]) beside its
 	///   own rules.
-	/// - `relayed`: `true` when the request already spent relay budget, so it entered through a peer gateway.
+	/// - `relayed`: `true` when the hop budget that the caller sent shows a spent hop, which the caller sets.
 	fn evaluate(
 		&self,
 		target: &Urn<'_>,
@@ -335,10 +335,10 @@ pub trait ExportGate: Send + Sync {
 ///
 /// # Subject rule
 ///
-/// The session identity is the adjacent authenticated principal. On a relayed
-/// request it is the peer gateway that relayed the request, not the original
-/// caller, so a grant that matches a relayed request trusts that relay
-/// gateway. A conservative grant tests `!relayed`.
+/// The session identity is the adjacent authenticated principal, which on a
+/// relayed request is the peer gateway that relayed it, so a grant that
+/// matches a peer trusts every request that the peer sends. The `relayed` flag
+/// is the claim of that peer, as the hop marker of the allowlist is.
 ///
 /// # Discoverability
 ///
@@ -351,7 +351,7 @@ pub trait ExportGrant: Send + Sync {
 	///
 	/// - `target`: the servlet type under the grant.
 	/// - `session`: the identity of the adjacent authenticated caller.
-	/// - `relayed`: `true` when the request already spent relay budget.
+	/// - `relayed`: `true` when the hop budget that the caller sent shows a spent hop, which the caller sets.
 	fn grants(&self, target: &Urn<'_>, session: &SessionContext, relayed: bool) -> bool;
 }
 

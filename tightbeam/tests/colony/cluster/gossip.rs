@@ -77,7 +77,7 @@ pub async fn hive_publish_gossip_at(
 	let id = id.as_ref();
 	let publisher = hive_plane_certs(gateway);
 
-	signed_publish_gossip_at(&publisher.key, id, body, ttl, issued_at).await
+	signed_publish_gossip_at(&publisher.key, gateway, id, body, ttl, issued_at).await
 }
 
 /// A payload-only rumor body.
@@ -127,18 +127,20 @@ async fn mint_origin_rumor_at(
 }
 
 /// Signs a [`ClusterRequest::Gossip`] relay frame that carries an unchanged
-/// origin rumor.
+/// origin rumor to the member that presents the certificate of `member`.
 async fn signed_relay_gossip(
 	key: &Secp256k1SigningKey,
+	member: &ClusterTestCerts,
 	id: impl AsRef<[u8]>,
 	rumor: Frame,
 ) -> Result<Frame, TightBeamError> {
 	let id = id.as_ref();
+	let relay = GossipRelay { rumor: Box::new(rumor), member: signer_of(&member.cert) };
 	let mut signed = Version::V2
 		.compose()
 		.with_id(id)
 		.with_order(issue_order())
-		.with_message(ClusterRequest::Gossip(Box::new(rumor)))
+		.with_message(ClusterRequest::Gossip(relay))
 		.build()?;
 
 	let identity = TestIdentity::of(key);
@@ -209,7 +211,7 @@ impl RumorRelay<'_> {
 		let relay_id = format!("{label}-relay");
 		let body = rumor_body(encode(&PingRequest { value: 21 })?);
 		let rumor = mint_origin_rumor(self.origin_key, inner_id.as_bytes(), body, lifetime).await?;
-		let frame = signed_relay_gossip(self.relay_key, relay_id.as_bytes(), rumor).await?;
+		let frame = signed_relay_gossip(self.relay_key, connect_certs, relay_id.as_bytes(), rumor).await?;
 		send_gossip_frame(connect_certs, cluster, frame).await
 	}
 }
@@ -594,12 +596,14 @@ tb_scenario! {
 				2,
 			)
 			.await?;
-			let frame = signed_relay_gossip(&ctx.gateway.key, b"cross-plane-relay", dummy).await?;
+
+			let frame = signed_relay_gossip(&ctx.gateway.key, &ctx.gateway, b"cross-plane-relay", dummy).await?;
 			let replied = send_gossip_frame(&ctx.gateway, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::PermissionDenied, "peer trust refuses a relay that a hive-plane signer signs");
 
 			let frame = signed_publish_gossip(
 				&ctx.peer_key,
+				&ctx.gateway,
 				b"cross-plane-publish",
 				rumor_body(encode(&PingRequest { value: 21 })?),
 				2,
@@ -626,6 +630,7 @@ tb_scenario! {
 			let mut mux_client = pool.connect(cluster.addr().to_owned()).await?;
 			let frame = signed_publish_gossip(
 				&ctx.gateway.key,
+				&ctx.gateway,
 				b"oversized-rumor",
 				rumor_body(vec![0u8; MAX_GOSSIP_PAYLOAD_BYTES + 1]),
 				2,
@@ -640,7 +645,7 @@ tb_scenario! {
 			assert_eq!(refused_held.len(), 0);
 
 			let body = rumor_body(encode(&PingRequest { value: 21 })?);
-			let frame = signed_publish_gossip(&ctx.gateway.key, b"in-bounds-publish", body, 0).await?;
+			let frame = signed_publish_gossip(&ctx.gateway.key, &ctx.gateway, b"in-bounds-publish", body, 0).await?;
 			let replied = send_gossip_frame(&ctx.gateway, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::Ok);
 
@@ -1302,7 +1307,7 @@ tb_scenario! {
 			)
 			.await?;
 
-			let frame = signed_relay_gossip(&certs.key, b"honest-relay", honest).await?;
+			let frame = signed_relay_gossip(&certs.key, &certs, b"honest-relay", honest).await?;
 			let replied = send_gossip_frame(&certs, &gateway, frame).await?;
 			assert_eq!(replied, TransitStatus::Ok, "the gateway admits the rumor");
 
@@ -1328,7 +1333,7 @@ async fn over_ttl_relays(
 		let body = rumor_body(encode(&PingRequest { value: index })?);
 		let rumor = mint_origin_rumor(&certs.key, &rumor_id, body, u64::from(GOSSIP_FLOOD_LIFETIME) + 1).await?;
 		let id = [b'b', b'a', b'd', index_octet];
-		let frame = signed_relay_gossip(&certs.key, &id, rumor).await?;
+		let frame = signed_relay_gossip(&certs.key, certs, &id, rumor).await?;
 		statuses.push(send_gossip_frame(certs, gateway, frame).await?);
 	}
 
@@ -1366,7 +1371,7 @@ tb_scenario! {
 			let issued_at = UnixMillis::new(two_windows_ago);
 			let body = rumor_body(encode(&PingRequest { value: 21 })?);
 			let rumor = mint_origin_rumor_at(&certs.key, b"stale-inner", body, 0, issued_at).await?;
-			let frame = signed_relay_gossip(&certs.key, b"stale-relay", rumor).await?;
+			let frame = signed_relay_gossip(&certs.key, &certs, b"stale-relay", rumor).await?;
 			let replied = send_gossip_frame(&certs, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::PermissionDenied, "the gateway refuses the stale rumor");
 
@@ -1426,11 +1431,11 @@ tb_scenario! {
 			.await?;
 
 			let rumor = TestFrame::tamper(&signed, &signed_body, &forged_body);
-			let frame = signed_relay_gossip(&certs.key, b"tamper-relay", rumor).await?;
+			let frame = signed_relay_gossip(&certs.key, &certs, b"tamper-relay", rumor).await?;
 			let replied = send_gossip_frame(&certs, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::PermissionDenied, "the gateway refuses the tampered rumor");
 
-			let frame = signed_relay_gossip(&certs.key, b"honest-relay", signed).await?;
+			let frame = signed_relay_gossip(&certs.key, &certs, b"honest-relay", signed).await?;
 			let replied = send_gossip_frame(&certs, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::Ok);
 
@@ -2144,7 +2149,7 @@ tb_scenario! {
 			)
 			.await?;
 
-			let frame = signed_relay_gossip(&ctx.relay_a_key, b"budget-relay-1", first).await?;
+			let frame = signed_relay_gossip(&ctx.relay_a_key, &ctx.gateway, b"budget-relay-1", first).await?;
 			let replied = send_gossip_frame(&ctx.gateway, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::Ok, "the gateway admits the rumor");
 
@@ -2156,7 +2161,7 @@ tb_scenario! {
 			)
 			.await?;
 
-			let frame = signed_relay_gossip(&ctx.relay_b_key, b"budget-relay-2", second).await?;
+			let frame = signed_relay_gossip(&ctx.relay_b_key, &ctx.gateway, b"budget-relay-2", second).await?;
 			let replied = send_gossip_frame(&ctx.gateway, &cluster, frame).await?;
 			assert_eq!(replied, TransitStatus::ResourceExhausted, "the origin's one token is spent through relay A");
 			assert_eq!(cluster.peer_routes()?.len(), 1);
@@ -2626,7 +2631,7 @@ tb_scenario! {
 			let signer = signer_of(&hive_plane.cert);
 			let servlets = [servlet_info_signed_by("rumor", impostor.addr().to_string(), signer)];
 			let registered =
-				register_signed_hive_serving(&mut control, &hive_plane.key, b"impostor", hive_addr, servlets).await?;
+				register_signed_hive_serving(&mut control, &certs, &hive_plane.key, b"impostor", hive_addr, servlets).await?;
 			assert_eq!(registered.status, TransitStatus::Ok, "the gateway registers the hive that names the servlet");
 
 			let body = rumor_body(encode(&PingRequest { value: 21 })?);

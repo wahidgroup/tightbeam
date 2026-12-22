@@ -2,6 +2,7 @@
 //! and each Tamarin header also maps the fields of the messages it reads.
 //! These tests hold each line to the code and to the model:
 //!
+//! - Each model maps a label or the fields of a message.
 //! - Each label of `constants.rs` is mapped by a model or named in
 //!   `LEFT_OUT`, and each message of `MESSAGES` is mapped by a model.
 //! - Each mapped label and field exists in the code, and the model uses the
@@ -21,7 +22,7 @@ const LABELS_HEADING: &str = "Labels of constants.rs:";
 const FIELDS_HEADING: &str = "Fields of ";
 
 /// The labels that no model maps.
-const LEFT_OUT: [&str; 5] = [
+const LEFT_OUT: [&str; 4] = [
 	// The models derive the key of one direction, and the other derives the
 	// same way under its own label.
 	"TIGHTBEAM_S2C_KDF_INFO",
@@ -29,14 +30,13 @@ const LEFT_OUT: [&str; 5] = [
 	// identifier names that key.
 	"TIGHTBEAM_ACK_KEY_ID_DOMAIN",
 	"TIGHTBEAM_CLOSING_KEY_ID_DOMAIN",
-	// Records and frames sit outside every model.
+	// Records sit outside every model.
 	"TIGHTBEAM_RECORD_KEY_ID_DOMAIN",
-	"TIGHTBEAM_FRAME_UKM_LABEL",
 ];
 
 /// The messages that the models map, each a struct beside its path under
 /// `src/`.
-const MESSAGES: [(&str, &str); 7] = [
+const MESSAGES: [(&str, &str); 15] = [
 	("ClientHello", "transport/handshake/mod.rs"),
 	("ServerHandshake", "transport/handshake/mod.rs"),
 	("SessionReceipt", "transport/handshake/receipt.rs"),
@@ -44,6 +44,14 @@ const MESSAGES: [(&str, &str); 7] = [
 	("MuxRekeyRequestPackage", "transport/envelopes.rs"),
 	("MuxRekeyResponsePackage", "transport/envelopes.rs"),
 	("MuxRekeyAckPackage", "transport/envelopes.rs"),
+	("Frame", "frame/mod.rs"),
+	("Metadata", "frame/mod.rs"),
+	("RegisterHiveRequest", "colony/protocol.rs"),
+	("ServletAddressUpdate", "colony/protocol.rs"),
+	("PeerAdvertisement", "colony/protocol.rs"),
+	("GossipPublish", "colony/protocol.rs"),
+	("GossipRumor", "colony/protocol.rs"),
+	("GossipRelay", "colony/protocol.rs"),
 ];
 
 /// The text of the file at `path` under the crate folder.
@@ -222,6 +230,17 @@ fn declares_a_field(line: &str) -> bool {
 	!line.is_empty() && !annotation
 }
 
+/// Each model maps a label or the fields of a message.
+#[test]
+fn each_model_maps_its_code() {
+	for model in Model::all() {
+		let blocks = model.blocks();
+		let maps_a_message = blocks.iter().any(|block| matches!(block.heading, Heading::Fields { .. }));
+		let maps_a_label = !model.labels().is_empty();
+		assert!(maps_a_label || maps_a_message, "{} maps no label and no message", model.file);
+	}
+}
+
 /// Each label a model maps is a `tb/` label of `constants.rs`, the model uses
 /// its term, and no constant or term repeats in one model.
 #[test]
@@ -231,7 +250,6 @@ fn each_mapped_label_is_a_label_of_the_code() {
 	for model in Model::all() {
 		let file = &model.file;
 		let mapped = model.labels();
-		assert!(!mapped.is_empty(), "{file} maps no label");
 
 		let constants: BTreeSet<&String> = mapped.iter().map(|(constant, _)| constant).collect();
 		let terms: BTreeSet<&String> = mapped.iter().map(|(_, term)| term).collect();

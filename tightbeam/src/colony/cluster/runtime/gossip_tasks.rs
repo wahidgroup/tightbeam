@@ -17,7 +17,6 @@ use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::builder::frame::FrameBuilder;
 use crate::builder::TypeBuilder;
 use crate::clock::UnixMillis;
 use crate::colony::cluster::export::ExportScope;
@@ -25,6 +24,7 @@ use crate::colony::cluster::gossip::{Intake, LocalClaimGuard, RumorConsumer, Rum
 use crate::colony::cluster::peer::AdmittedPeerAd;
 use crate::colony::cluster::runtime::advertise::{Advertiser, SignedAdvertisement};
 use crate::colony::cluster::runtime::bounds::{ColonyConfig, ColonyDialProtocol, ColonyDigest, GatewayRuntimeCtx};
+use crate::colony::cluster::runtime::freshness::GatewayReplayGuard;
 use crate::colony::cluster::runtime::hop::{FloodClient, HivePlane, PeerPlane};
 use crate::colony::cluster::runtime::refuse::Refusal;
 use crate::colony::cluster::runtime::verify::RequestAudit;
@@ -61,8 +61,8 @@ use crate::trace::TraceCollector;
 use crate::transport::Protocol;
 use crate::urn::Urn;
 use crate::Frame;
+use crate::MessagePriority;
 use crate::TightBeamError;
-use crate::{MessagePriority, Version};
 
 /// The origin of one gossip pipeline run.
 #[derive(Clone, Copy)]
@@ -348,6 +348,8 @@ enum FloodHop {
 	OutsideFlood(AdmittedDial),
 	/// The target answered that the rumor's origin is outside its trust.
 	OriginRefused(AdmittedDial),
+	/// The relay frame of the target failed to build or to sign.
+	Unbuilt,
 	/// The dial or the emit failed.
 	Unreached,
 }
@@ -595,7 +597,8 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 	/// Refloods a live rumor to the anchors and the verified tried peers. Each
 	/// dial proves in [`PeerPlane::connect_member`] that the answer is a flood
 	/// member before the rumor leaves, so a configured peer outside the flood
-	/// gets none (CWE-668).
+	/// gets none (CWE-668). Each member gets the relay frame that names it,
+	/// by the rule of [`FloodClient::relay_frame`].
 	///
 	/// # Re-encoding
 	///
@@ -615,32 +618,18 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 		let origin = rumor.signer_id();
 		let now = self.config.clock.unix();
 
-		let request = ClusterRequest::Gossip(Box::new(rumor));
-		let builder = FrameBuilder::from(Version::V2)
-			.with_id(b"gossip-reflood")
-			.with_message(request)
-			.with_priority(MessagePriority::NetworkControl);
-		let mut signed_frame = match self.config.witnessed(builder).build() {
-			Ok(signed_frame) => signed_frame,
-			Err(_unbuilt) => {
-				self.trace.emit_marker(CLUSTER_GOSSIP_REFLOOD_FAILED)?;
-
-				return Ok(());
-			}
-		};
-
-		let signing = signed_frame.sign_with_provider(self.config.tls.identity()).await;
-		if signing.is_err() {
-			self.trace.emit_marker(CLUSTER_GOSSIP_REFLOOD_FAILED)?;
-			return Ok(());
-		}
+		// Each member reads the relay frame that names it alone, so every
+		// relay frame of this rumor states one order of the relay clock.
+		let order = self.config.relay_order();
 
 		let mut fanout = tokio::task::JoinSet::new();
 		let mut unreached: u64 = 0;
+		let mut unbuilt = false;
 		for peer in targets.iter() {
 			if !self.offers(*peer, origin.as_deref(), now) {
 				continue;
 			}
+
 			let Ok(peer_addr) = peer.protocol_address::<P::Address>() else {
 				unreached = unreached.saturating_add(1);
 				continue;
@@ -648,8 +637,10 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 
 			let target = *peer;
 			let dial_plane = self.peer_plane.clone();
-			// Each emit owns its frame, so the fan-out clones one per target.
-			let frame = signed_frame.clone();
+			let config = self.config.clone();
+			// Each relay frame owns its rumor, so the fan-out clones one per
+			// target.
+			let rumor = rumor.clone();
 
 			fanout.spawn(async move {
 				let Ok(answered) = dial_plane.connect_member(peer_addr).await else {
@@ -658,6 +649,9 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 				// A gateway outside the flood is owed no rumor.
 				let Some(mut client) = answered else {
 					return FloodHop::OutsideFlood(target);
+				};
+				let Ok(frame) = client.relay_frame(&config, b"gossip-reflood", order, rumor).await else {
+					return FloodHop::Unbuilt;
 				};
 				let Ok(reply) = client.emit(frame, None).await else {
 					return FloodHop::Unreached;
@@ -686,8 +680,13 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 						self.settle_refused_origin(target, origin, now)?;
 					}
 				}
+				Ok(FloodHop::Unbuilt) => unbuilt = true,
 				Ok(FloodHop::Unreached) | Err(_) => unreached = unreached.saturating_add(1),
 			}
+		}
+
+		if unbuilt {
+			self.trace.emit_marker(CLUSTER_GOSSIP_REFLOOD_FAILED)?;
 		}
 
 		if unreached > 0 {
@@ -1013,15 +1012,9 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 
 			// A push that fails to build, sign, or reach the peer leaves as a
 			// cluster error and skips the round. A trace fault ends the beat.
-			let push = ClusterRequest::Gossip(Box::new(rumor));
-			let builder = FrameBuilder::from(Version::V2)
-				.with_id(b"gossip-repair")
-				.with_message(push)
-				.with_priority(MessagePriority::NetworkControl);
-
-			let mut signed = self.config.witnessed(builder).build().map_err(ClusterError::from)?;
-			let signing = signed.sign_with_provider(self.config.tls.identity()).await;
-			signing.map_err(ClusterError::from)?;
+			let order = self.config.relay_order();
+			let push = client.relay_frame(&self.config, b"gossip-repair", order, rumor).await;
+			let signed = push.map_err(ClusterError::from)?;
 
 			let Some(push_reply) = client.emit(signed, None).await.map_err(ClusterError::from)? else {
 				continue;
@@ -1060,6 +1053,9 @@ pub(crate) struct GossipPipelineCtx<P: Protocol> {
 	pub(crate) peer_plane: PeerPlane<P>,
 	/// The trace collector for gossip admission and refusal events.
 	pub(crate) trace: Arc<TraceCollector>,
+	/// The replay guard, whose ledger of relay frames admits each relay frame
+	/// once.
+	pub(crate) replay_guard: GatewayReplayGuard,
 	/// The gateway's task group, which owns the reflood this pipeline starts,
 	/// so a stop of the gateway also stops a reflood in flight.
 	pub(crate) tasks: TaskGroup,
@@ -1076,6 +1072,7 @@ impl<P: Protocol> From<GatewayRuntimeCtx<P>> for GossipPipelineCtx<P> {
 			peer_plane: ctx.peer_plane,
 			hive_plane: ctx.hive_plane,
 			trace: ctx.trace,
+			replay_guard: ctx.replay_guard,
 			tasks: ctx.tasks,
 			ledgers: ctx.ledgers,
 		}
@@ -1782,6 +1779,7 @@ mod tests {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	use super::*;
+	use crate::builder::frame::FrameBuilder;
 	use crate::clock::{Clock, ManualClock};
 	use crate::colony::cluster::runtime::bounds::fixtures::Audited;
 	use crate::colony::cluster::{Admission, GossipJournal, LocalClaim, MemoryGossipJournal};
@@ -1798,6 +1796,7 @@ mod tests {
 	use crate::testing::{unhex, SetupEnv, TestCertificate, TestKey, TestResult, TestRumor};
 	use crate::transport::tcp::TightBeamSocketAddr;
 	use crate::transport::TokioListener;
+	use crate::Version;
 	use crate::{absent, exactly, tb_assert_spec, tb_cases, tb_scenario};
 
 	/// The window a refusal stands for in these tests.

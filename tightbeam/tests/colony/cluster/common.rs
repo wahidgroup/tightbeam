@@ -51,8 +51,8 @@ pub use tightbeam::colony::cluster::{
 };
 pub use tightbeam::colony::hive::{Hive, HiveConfig, HiveTlsConfig, ServletBox};
 pub use tightbeam::colony::protocol::{
-	ClusterRequest, GossipReconciliation, GossipResponse, GossipRumor, GossipWant, PeerAdvertisement,
-	PeerAdvertisementResponse, RegisterHiveRequest, RegisterHiveResponse, ServletAddressUpdate,
+	ClusterRequest, GossipPublish, GossipReconciliation, GossipRelay, GossipResponse, GossipRumor, GossipWant,
+	PeerAdvertisement, PeerAdvertisementResponse, RegisterHiveRequest, RegisterHiveResponse, ServletAddressUpdate,
 	ServletAddressUpdateResponse, ServletInfo,
 };
 pub use tightbeam::colony::servlet::{ServletConfig, ServletConfigBuilder, WithCertificate};
@@ -581,33 +581,38 @@ pub fn gateway_fingerprint(certificate: &Certificate) -> Vec<u8> {
 	fingerprint.as_slice().to_vec()
 }
 
-/// Signs a [`ClusterRequest::PublishGossip`] control frame with an
-/// issue-time order and the lifetime that the publish requests.
+/// Signs a [`ClusterRequest::PublishGossip`] control frame to the gateway
+/// that presents the certificate of `gateway`, with an issue-time order and
+/// the lifetime that the publish requests.
 pub async fn signed_publish_gossip(
 	key: &Secp256k1SigningKey,
+	gateway: &ClusterTestCerts,
 	id: impl AsRef<[u8]>,
 	body: GossipRumor,
 	lifetime: u64,
 ) -> Result<Frame, TightBeamError> {
-	signed_publish_gossip_at(key, id, body, lifetime, UnixMillis::now()).await
+	signed_publish_gossip_at(key, gateway, id, body, lifetime, UnixMillis::now()).await
 }
 
-/// Signs a [`ClusterRequest::PublishGossip`] control frame issued at
-/// `issued_at`, the reading of the clock its gateway judges freshness on.
+/// Signs a [`ClusterRequest::PublishGossip`] control frame to the gateway
+/// that presents the certificate of `gateway`, issued at `issued_at`, the
+/// reading of the clock its gateway judges freshness on.
 pub async fn signed_publish_gossip_at(
 	key: &Secp256k1SigningKey,
+	gateway: &ClusterTestCerts,
 	id: impl AsRef<[u8]>,
 	body: GossipRumor,
 	lifetime: u64,
 	issued_at: UnixMillis,
 ) -> Result<Frame, TightBeamError> {
 	let id = id.as_ref();
+	let publish = GossipPublish { rumor: body, gateway: signer_of(&gateway.cert) };
 	let unsigned = Version::V2
 		.compose()
 		.with_id(id)
 		.with_order(issued_at.get())
 		.with_lifetime(lifetime)
-		.with_message(ClusterRequest::PublishGossip(body))
+		.with_message(ClusterRequest::PublishGossip(publish))
 		.build()?;
 
 	sign_frame(unsigned, key).await
@@ -679,13 +684,16 @@ pub fn hive_urn(hive_addr: &(impl AsRef<[u8]> + ?Sized)) -> Urn<'static> {
 		.expect("test locators satisfy the mint grammar")
 }
 
-/// A registration for `hive_addr` with an empty servlet list.
-pub fn registration_request(hive_addr: impl AsRef<[u8]>) -> ClusterRequest {
-	registration_request_serving(hive_addr, [])
+/// A registration for `hive_addr` with an empty servlet list, to the gateway
+/// that presents the certificate of `gateway`.
+pub fn registration_request(gateway: &ClusterTestCerts, hive_addr: impl AsRef<[u8]>) -> ClusterRequest {
+	registration_request_serving(gateway, hive_addr, [])
 }
 
-/// A registration for `hive_addr` that declares `servlets`.
+/// A registration for `hive_addr` that declares `servlets`, to the gateway
+/// that presents the certificate of `gateway`.
 pub fn registration_request_serving(
+	gateway: &ClusterTestCerts,
 	hive_addr: impl AsRef<[u8]>,
 	servlets: impl IntoIterator<Item = ServletInfo>,
 ) -> ClusterRequest {
@@ -694,20 +702,23 @@ pub fn registration_request_serving(
 		hive_addr: hive_addr.to_vec(),
 		servlet_addresses: servlets.into_iter().collect(),
 		metadata: None,
+		gateway: signer_of(&gateway.cert),
 	})
 }
 
 /// An address update of the hive at `hive_addr` that adds `added` and removes
-/// `removed`.
+/// `removed`, to the gateway that presents the certificate of `gateway`.
 pub fn servlet_address_update(
+	gateway: &ClusterTestCerts,
 	hive_addr: impl AsRef<[u8]>,
 	added: impl IntoIterator<Item = ServletInfo>,
 	removed: impl IntoIterator<Item = Urn<'static>>,
 ) -> ClusterRequest {
-	let hive_addr = hive_addr.as_ref();
+	let hive_id = hive_urn(hive_addr.as_ref());
 	let added: Vec<ServletInfo> = added.into_iter().collect();
 	let removed: Vec<Urn<'static>> = removed.into_iter().collect();
-	ClusterRequest::ServletAddressUpdate(ServletAddressUpdate { hive_id: hive_urn(hive_addr), added, removed })
+	let gateway = signer_of(&gateway.cert);
+	ClusterRequest::ServletAddressUpdate(ServletAddressUpdate { hive_id, added, removed, gateway })
 }
 
 /// A registration entry for servlet type `servlet_name` at `address`, served
@@ -973,8 +984,9 @@ pub async fn submit_ping(certs: &ClusterTestCerts, cluster: &ClusterGateway) -> 
 	servlet_frame.decode_message()
 }
 
-/// Registers the hive at `addr` with an empty servlet list through `client`,
-/// signed by `key`, and returns the answer of the gateway.
+/// Registers the hive at `addr` with an empty servlet list through `client`
+/// to the gateway that presents the certificate of `gateway`, signed by
+/// `key`, and returns the answer of the gateway.
 ///
 /// # Errors
 ///
@@ -983,23 +995,27 @@ pub async fn submit_ping(certs: &ClusterTestCerts, cluster: &ClusterGateway) -> 
 /// - The errors of [`Frame::decode_message`] -- the reply does not decode as a [`RegisterHiveResponse`].
 pub async fn register_signed_hive(
 	client: &mut GenericClient<TokioListener>,
+	gateway: &ClusterTestCerts,
 	key: &Secp256k1SigningKey,
 	id: impl AsRef<[u8]>,
 	addr: impl AsRef<[u8]>,
 ) -> Result<RegisterHiveResponse, TightBeamError> {
-	register_signed_hive_serving(client, key, id, addr, []).await
+	register_signed_hive_serving(client, gateway, key, id, addr, []).await
 }
 
-/// Registers a hive that declares `servlets`, signed by `key`.
+/// Registers a hive that declares `servlets` to the gateway that presents the
+/// certificate of `gateway`, signed by `key`.
 pub async fn register_signed_hive_serving(
 	client: &mut GenericClient<TokioListener>,
+	gateway: &ClusterTestCerts,
 	key: &Secp256k1SigningKey,
 	id: impl AsRef<[u8]>,
 	addr: impl AsRef<[u8]>,
 	servlets: impl IntoIterator<Item = ServletInfo>,
 ) -> Result<RegisterHiveResponse, TightBeamError> {
 	let id = id.as_ref();
-	let frame = signed_control_frame_with(key, id, registration_request_serving(addr, servlets)).await?;
+	let request = registration_request_serving(gateway, addr, servlets);
+	let frame = signed_control_frame_with(key, id, request).await?;
 	emit_frame(client, frame).await?.decode_message()
 }
 

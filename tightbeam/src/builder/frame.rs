@@ -23,6 +23,10 @@ use crate::{DigestInfo, Frame, Message, Metadata, Version};
 use crate::asn1::{AuthEnvelopedData, WireDer};
 #[cfg(host_clock)]
 use crate::clock::UnixMillis;
+#[cfg(feature = "aead")]
+use crate::cms::cert::x509::attr::Attribute;
+#[cfg(all(feature = "aead", feature = "signature"))]
+use crate::cms::signed_data::SignerIdentifier;
 #[cfg(feature = "compress")]
 use crate::compress::Compressor;
 #[cfg(feature = "aead")]
@@ -40,30 +44,103 @@ use crate::crypto::sign::SignatureEncoding;
 #[cfg(feature = "signature")]
 use crate::crypto::sign::{
 	CanonicalForm, CertifiedKey, CmsSigner, PrehashSigner, SignatureAlgorithmIdentifier, Signed, SignedContent,
+	SigningIdentity,
 };
 #[cfg(any(feature = "digest", feature = "aead"))]
 use crate::der::oid::AssociatedOid;
 #[cfg(any(feature = "aead", feature = "digest", feature = "signature"))]
 use crate::error::ReceivedExpectedError;
+#[cfg(all(feature = "aead", feature = "signature"))]
+use crate::frame::Sealer;
 #[cfg(all(feature = "compress", feature = "zeroize"))]
 use crate::zeroize::Zeroizing;
 
 #[cfg(feature = "aead")]
 type EncryptorFn = Box<dyn FnOnce(Vec<u8>) -> Result<AuthEnvelopedData>>;
 
-/// The seal of an encryptor, which takes the content type and the random
-/// source the build hands it.
+/// The seal of an encryptor, which takes the content type, the attribute
+/// that names the signer of the frame, and the random source the build hands
+/// it.
 #[cfg(feature = "aead")]
 type SealFn = Box<
 	dyn FnOnce(
 		Vec<u8>,
 		Option<ObjectIdentifier>,
+		Option<Attribute>,
 		Option<&mut dyn rand_core::CryptoRngCore>,
 	) -> Result<AuthEnvelopedData>,
 >;
 
+/// The signer of a build, which the envelope of a sealed frame names.
 #[cfg(feature = "signature")]
-type SignerFn = Box<dyn FnOnce(&[u8]) -> Result<Signed<crate::SignerInfo>>>;
+enum BuildSigner {
+	/// A key that signs the frame as the last stage of the build.
+	Key(Box<dyn TbsSigner>),
+	/// An identity whose key provider signs the frame after the build.
+	Provider {
+		/// The attribute that names the identity in the envelope of a sealed
+		/// frame.
+		#[cfg(feature = "aead")]
+		sealer: Attribute,
+	},
+}
+
+#[cfg(feature = "signature")]
+impl BuildSigner {
+	/// The attribute that names this signer in the envelope of a sealed frame,
+	/// and the key that signs the frame in the build.
+	///
+	/// # Errors
+	///
+	/// - [`TightBeamError::SerializationError`] -- the `SignerIdentifier` of the key fails to encode.
+	#[cfg(feature = "aead")]
+	fn into_parts(self) -> Result<(Attribute, Option<Box<dyn TbsSigner>>)> {
+		match self {
+			Self::Key(key) => Ok((Sealer::new(key.sid()).attribute()?, Some(key))),
+			Self::Provider { sealer } => Ok((sealer, None)),
+		}
+	}
+
+	/// The key that signs the frame in the build, or `None` for a provider
+	/// that signs it after the build.
+	#[cfg(not(feature = "aead"))]
+	fn into_key(self) -> Option<Box<dyn TbsSigner>> {
+		match self {
+			Self::Key(key) => Some(key),
+			Self::Provider { .. } => None,
+		}
+	}
+}
+
+/// A key that signs the TBS of a frame in the build.
+#[cfg(feature = "signature")]
+trait TbsSigner {
+	/// The `SignerIdentifier` of the certificate of the key.
+	#[cfg(feature = "aead")]
+	fn sid(&self) -> &SignerIdentifier;
+
+	/// The `SignerInfo` of the signature over `tbs`.
+	fn sign(self: Box<Self>, tbs: &[u8]) -> Result<Signed<crate::SignerInfo>>;
+}
+
+/// A certified key beside the signature step of its signature type.
+#[cfg(feature = "signature")]
+struct KeySigner<X> {
+	key: CertifiedKey<X>,
+	sign: fn(&CertifiedKey<X>, &[u8]) -> Result<Signed<crate::SignerInfo>>,
+}
+
+#[cfg(feature = "signature")]
+impl<X> TbsSigner for KeySigner<X> {
+	#[cfg(feature = "aead")]
+	fn sid(&self) -> &SignerIdentifier {
+		self.key.signer_identifier()
+	}
+
+	fn sign(self: Box<Self>, tbs: &[u8]) -> Result<Signed<crate::SignerInfo>> {
+		(self.sign)(&self.key, tbs)
+	}
+}
 
 /// A message type that admits digest `D`.
 ///
@@ -195,7 +272,7 @@ pub struct FrameBuilder<T: Message> {
 	#[cfg(feature = "digest")]
 	witness: Option<Digestor>,
 	#[cfg(feature = "signature")]
-	signer: Option<SignerFn>,
+	signer: Option<BuildSigner>,
 }
 
 impl<T: Message> From<Version> for FrameBuilder<T> {
@@ -391,8 +468,9 @@ impl<T: Message> FrameBuilder<T> {
 		self.encryptor = Some(Box::new(
 			move |content: Vec<u8>,
 			      content_type: Option<ObjectIdentifier>,
+			      sealer: Option<Attribute>,
 			      rng: Option<&mut dyn rand_core::CryptoRngCore>| {
-				encryptor.encrypt_content(content, content_type, rng)
+				encryptor.encrypt_content(content, content_type, sealer, rng)
 			},
 		));
 
@@ -493,11 +571,39 @@ impl<T: Message> FrameBuilder<T> {
 			return self;
 		}
 
-		self.signer = Some(Box::new(move |tbs: &[u8]| {
+		let sign = |key: &CertifiedKey<X>, tbs: &[u8]| -> Result<Signed<crate::SignerInfo>> {
 			let content = SignedContent::data(tbs);
-			Ok(CmsSigner::sign_with::<S, X>(&signer, content)?)
-		}));
+			Ok(CmsSigner::sign_with::<S, X>(key, content)?)
+		};
+
+		self.signer = Some(BuildSigner::Key(Box::new(KeySigner { key: signer, sign })));
 		self
+	}
+
+	/// Build the frame, then sign it under `identity`, whose key provider may
+	/// be an HSM or a KMS, as [`Frame::sign_with_provider`] signs.
+	///
+	/// - The envelope of a sealed frame names `identity` as its signer.
+	/// - `identity` signs in place of the key of [`Self::with_signer`].
+	/// - The signature meets the requirement of a message type that requires one.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`FrameBuilder::build`].
+	/// - The errors of [`Frame::sign_with_provider`].
+	/// - [`TightBeamError::SerializationError`] -- the `SignerIdentifier` of `identity` fails to encode.
+	pub async fn build_and_sign_with_provider(mut self, identity: &SigningIdentity) -> Result<Frame> {
+		self.signer = Some(BuildSigner::Provider {
+			#[cfg(feature = "aead")]
+			sealer: Sealer::new(identity.signer_identifier()).attribute()?,
+		});
+
+		let mut frame = self.build_stages()?;
+		frame.sign_with_provider(identity).await?;
+		// 6. Hold the signed frame to the requirements of the message type.
+		frame.validate_for::<T>()?;
+
+		Ok(frame)
 	}
 }
 
@@ -524,13 +630,28 @@ impl<T: Message> TypeBuilder<Frame> for FrameBuilder<T> {
 	///   digest, or the signature is gated above the version.
 	/// - [`TightBeamError::InvalidMetadata`] -- the compressor describes its
 	///   output at a version other than 0, or with an `eContent`.
+	/// - [`TightBeamError::SerializationError`] -- the `SignerIdentifier` of
+	///   the signer that the envelope names fails to encode.
 	/// - The error of the configured signer, when the signature fails.
 	/// - [`TightBeamError::Requirement`] -- the built frame fails a
 	///   requirement of the message type, such as a key wrap outside its
 	///   profile ([`Frame::validate_for`]).
 	///
 	/// [`RequirementError::Version`]: crate::core::RequirementError::Version
-	fn build(mut self) -> Result<Frame> {
+	fn build(self) -> Result<Frame> {
+		let frame = self.build_stages()?;
+		// 6. Hold the frame to the requirements of the message type, as a
+		// receiver holds it. The envelope alone names the key wrap of its
+		// recipients, so this stage compares the wrap with the profile.
+		frame.validate_for::<T>()?;
+		Ok(frame)
+	}
+}
+
+impl<T: Message> FrameBuilder<T> {
+	/// Run the stages of [`FrameBuilder::build`] that come before the hold of
+	/// the frame to the requirements of `T`.
+	fn build_stages(mut self) -> Result<Frame> {
 		if let Some(error) = core::mem::take(&mut self.errors).into_error() {
 			return Err(error);
 		}
@@ -538,12 +659,24 @@ impl<T: Message> TypeBuilder<Frame> for FrameBuilder<T> {
 		// 0. Validate the message restrictions.
 		self.validate()?;
 
+		// The envelope names the signer, so a sealed frame names the party
+		// that signs it.
+		#[cfg(all(feature = "aead", feature = "signature"))]
+		let (sealer, key) = match self.signer {
+			Some(signer) => signer.into_parts().map(|(sealer, key)| (Some(sealer), key))?,
+			None => (None, None),
+		};
+		#[cfg(all(feature = "aead", not(feature = "signature")))]
+		let sealer = None;
+		#[cfg(all(not(feature = "aead"), feature = "signature"))]
+		let key = self.signer.and_then(BuildSigner::into_key);
+
 		let version = self.version;
 		let message = self.message.ok_or(TightBeamError::InvalidBody)?;
 		let metadata_builder = Self::ensure_order_set(self.metadata_builder)?;
 
-		// The content type and the random source bind at the build, so each
-		// applies whatever its order against the encryptor.
+		// The content type, the signer, and the random source bind at the
+		// build, so each applies whatever its order against the encryptor.
 		#[cfg(feature = "aead")]
 		let message_oid = self.message_oid;
 		#[cfg(feature = "aead")]
@@ -552,7 +685,7 @@ impl<T: Message> TypeBuilder<Frame> for FrameBuilder<T> {
 		let encryptor = self.encryptor.map(|seal| -> EncryptorFn {
 			Box::new(move |content: Vec<u8>| {
 				let rng = rng.as_deref_mut().map(|rng| rng as &mut dyn rand_core::CryptoRngCore);
-				seal(content, message_oid, rng)
+				seal(content, message_oid, sealer, rng)
 			})
 		});
 
@@ -568,26 +701,17 @@ impl<T: Message> TypeBuilder<Frame> for FrameBuilder<T> {
 			encryptor,
 		)?;
 
-		let frame = Self::build_impl(
+		Self::build_impl(
 			version,
 			message_bytes,
 			metadata_builder,
 			#[cfg(feature = "digest")]
 			self.witness,
 			#[cfg(feature = "signature")]
-			self.signer,
-		)?;
-
-		// 6. Hold the frame to the requirements of the message type, as a
-		// receiver holds it. The envelope alone names the key wrap of its
-		// recipients, so this stage compares the wrap with the profile.
-		frame.validate_for::<T>()?;
-
-		Ok(frame)
+			key,
+		)
 	}
-}
 
-impl<T: Message> FrameBuilder<T> {
 	/// Run the build stages that follow the message bytes, in order, after
 	/// [`FrameBuilder::build`] validates the message and builds its bytes.
 	fn build_impl(
@@ -595,7 +719,7 @@ impl<T: Message> FrameBuilder<T> {
 		message_bytes: Vec<u8>,
 		metadata_builder: MetadataBuilder,
 		#[cfg(feature = "digest")] witness: Option<Digestor>,
-		#[cfg(feature = "signature")] signer: Option<SignerFn>,
+		#[cfg(feature = "signature")] signer: Option<Box<dyn TbsSigner>>,
 	) -> Result<Frame> {
 		// 4. Build the optional witness. FI covers only the version and the
 		// metadata, so the message stays outside it.
@@ -629,6 +753,7 @@ impl<T: Message> FrameBuilder<T> {
 		if !metadata_builder.has_order() {
 			let now = UnixMillis::now();
 			let seconds = Duration::from_millis(now.get()).as_secs();
+
 			metadata_builder = metadata_builder.with_order(seconds);
 		}
 
@@ -726,13 +851,13 @@ impl<T: Message> FrameBuilder<T> {
 
 	/// Build the signature (nonrepudiation) when a signer is set.
 	#[cfg(feature = "signature")]
-	fn build_signature(mut tbs: Frame, signer: Option<SignerFn>) -> Result<Frame> {
+	fn build_signature(mut tbs: Frame, signer: Option<Box<dyn TbsSigner>>) -> Result<Frame> {
 		let Some(signer) = signer else {
 			return Ok(tbs);
 		};
 
 		let tbs_der = tbs.to_tbs()?;
-		let signer_info = signer(&tbs_der)?;
+		let signer_info = signer.sign(&tbs_der)?;
 
 		tbs.attach_signer_info(signer_info)?;
 
@@ -910,6 +1035,7 @@ mod tests {
 
 		let metadata = frame.metadata();
 		let digest = metadata.integrity().map(|integrity| integrity.algorithm.oid);
+
 		let named = (frame.version(), metadata.id(), metadata.order(), digest);
 		let expected = (
 			Version::V1,

@@ -1233,8 +1233,9 @@ pub const CLUSTER_GOSSIP_REFUSED: Urn<'static> = crate::urn!(TIGHTBEAM_NID, "eve
 /// ```
 pub const CLUSTER_GOSSIP_RELAY_WEAKENED: Urn<'static> =
 	crate::urn!(TIGHTBEAM_NID, "event:cluster/gossip-relay-weakened");
-/// Marks a reflood whose outer relay frame this gateway could not build or
-/// sign, so no peer received the rumor. It fires under `colony`.
+/// Marks a reflood in which this gateway could not build or sign the relay
+/// frame of a member, so that member received no rumor. It fires under
+/// `colony`.
 ///
 /// ```
 /// use tightbeam::instrumentation::events::CLUSTER_GOSSIP_REFLOOD_FAILED;

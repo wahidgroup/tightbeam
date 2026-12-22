@@ -102,6 +102,8 @@ use crate::ZeroizingBytes;
 #[cfg(all(feature = "x509", feature = "signature", feature = "ecdh"))]
 use crate::asn1::{AuthEnvelopedData, ObjectIdentifier};
 #[cfg(all(feature = "x509", feature = "signature", feature = "ecdh"))]
+use crate::cms::cert::x509::attr::Attribute;
+#[cfg(all(feature = "x509", feature = "signature", feature = "ecdh"))]
 use crate::constants::TIGHTBEAM_FRAME_UKM_LABEL;
 #[cfg(all(feature = "x509", feature = "signature", feature = "ecdh"))]
 use crate::crypto::aead::{AeadAlgorithm, CheckedContent, Decryptor, Encryptor};
@@ -1284,7 +1286,7 @@ impl From<&crate::crypto::k256::SecretKey> for SecretSlice<u8> {
 /// let recipient = KemRecipient::bare(backend.to_public_key_bytes()?)?;
 ///
 /// let encryptor = HpkeEncryptor::<DefaultCryptoProvider>::new(recipient);
-/// let mut envelope = encryptor.encrypt_content(b"hello".to_vec(), None, None)?;
+/// let mut envelope = encryptor.encrypt_content(b"hello".to_vec(), None, [], None)?;
 /// let mut content = envelope.take_content()?;
 /// let sealed = WireDer::new(envelope)?;
 ///
@@ -1321,11 +1323,12 @@ where
 		&self,
 		content: impl Into<Vec<u8>>,
 		content_type: Option<ObjectIdentifier>,
+		auth_attrs: impl IntoIterator<Item = Attribute>,
 		rng: Option<&mut dyn CryptoRngCore>,
 	) -> crate::error::Result<AuthEnvelopedData> {
 		let recipient = Recipient::Kem { recipient: &self.recipient, ukm_label: TIGHTBEAM_FRAME_UKM_LABEL };
 		let content_type = content_type.unwrap_or(DATA);
-		Ok(AuthEnvelopedData::seal::<P>(recipient, content_type, content, [], rng)?)
+		Ok(AuthEnvelopedData::seal::<P>(recipient, content_type, content, auth_attrs, rng)?)
 	}
 }
 
@@ -2300,7 +2303,7 @@ mod tests {
 		/// beside the DER it arrives as.
 		fn sealed_to(recipient: KemRecipient<DhKemSecp256k1>) -> (AuthEnvelopedData, Vec<u8>) {
 			let encryptor = HpkeEncryptor::<House>::new(recipient);
-			let sealed = encryptor.encrypt_content(FRAMED, None, None).expect("the frame seals");
+			let sealed = encryptor.encrypt_content(FRAMED, None, [], None).expect("the frame seals");
 			let arrived = sealed.to_der().expect("the frame encodes");
 			(sealed, arrived)
 		}
@@ -2316,7 +2319,7 @@ mod tests {
 		/// the bare recipient of [`TestKey::fixed`] [`RECIPIENT`].
 		fn signed_data_sealed() -> AuthEnvelopedData {
 			let encryptor = HpkeEncryptor::<House>::new(TestAgreement::recipient(&TestKey::fixed(RECIPIENT)));
-			let sealed = encryptor.encrypt_content(FRAMED, Some(ID_SIGNED_DATA), None);
+			let sealed = encryptor.encrypt_content(FRAMED, Some(ID_SIGNED_DATA), [], None);
 			sealed.expect("the frame seals")
 		}
 

@@ -700,7 +700,7 @@ tb_scenario! {
 			let mut control = connect_cluster(&certs, cluster.addr()).await?;
 			let hive_addr = b"127.0.0.1:65034";
 			let servlets = [servlet_info(&certs, "stream-echo", impostor.addr().to_string())];
-			register_signed_hive_serving(&mut control, &certs.key, b"impostor", hive_addr, servlets).await?;
+			register_signed_hive_serving(&mut control, &certs, &certs.key, b"impostor", hive_addr, servlets).await?;
 
 			let client = pooled_cluster_client(&trace, &certs, cluster.addr()).await?;
 

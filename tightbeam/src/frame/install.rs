@@ -208,6 +208,9 @@ impl Frame {
 	/// seals it. The ciphertext travels detached from the envelope (RFC 5652
 	/// §6.1).
 	///
+	/// The envelope of a frame that a party signs names that party through
+	/// the attribute of [`Sealer`], which the signature step checks.
+	///
 	/// # Errors
 	///
 	/// - [`TightBeamError::UnsupportedField`] -- the frame's version predates the field.
@@ -218,6 +221,8 @@ impl Frame {
 	///
 	/// - RFC 5652 (09/2009) § 6.1, EnvelopedData content type:
 	///   <https://datatracker.ietf.org/doc/html/rfc5652#section-6.1>
+	///
+	/// [`Sealer`]: super::Sealer
 	pub fn with_confidentiality(
 		mut self,
 		envelope: WireDer<AuthEnvelopedData>,
@@ -334,11 +339,14 @@ mod tests {
 
 	/// A sealed fixture frame, and its envelope for a frame of the same id.
 	fn sealed_envelope() -> Result<(Frame, WireDer<AuthEnvelopedData>), TightBeamError> {
-		let sealed = TestFrame::sealed("sealed");
+		envelope_of(TestFrame::sealed("sealed"))
+	}
+
+	/// `sealed`, and its envelope for a frame of the same id.
+	fn envelope_of(sealed: Frame) -> Result<(Frame, WireDer<AuthEnvelopedData>), TightBeamError> {
 		let envelope = sealed.metadata().confidentiality();
 		let envelope = envelope.ok_or(TightBeamError::MissingEncryptionInfo)?;
 		let envelope = WireDer::new(envelope.clone())?;
-
 		Ok((sealed, envelope))
 	}
 
@@ -352,13 +360,18 @@ mod tests {
 
 	fn take_compactness(frame: Frame) -> Built {
 		let (compressed, compactness) = ZstdCompression::default().compress(frame.message(), None)?;
-
 		frame.with_compactness(compactness, compressed)
 	}
 
 	fn take_envelope(frame: Frame) -> Built {
 		let (sealed, envelope) = sealed_envelope()?;
+		frame.with_confidentiality(envelope, sealed.message())
+	}
 
+	/// The envelope of a frame that the fixed identity seals and signs, which
+	/// names that identity as its sealer.
+	fn take_named_envelope(frame: Frame) -> Built {
+		let (sealed, envelope) = envelope_of(TestFrame::sealed_signed(Version::V1, "sealed"))?;
 		frame.with_confidentiality(envelope, sealed.message())
 	}
 
@@ -387,7 +400,8 @@ mod tests {
 	}
 
 	fn signature_held() -> Built {
-		Ok(TestFrame::signed_by(witness_held()?, &TestIdentity::insecure_fixed()))
+		let witnessed = take_witness(take_named_envelope(compactness_held()?)?)?;
+		Ok(TestFrame::signed_by(witnessed, &TestIdentity::insecure_fixed()))
 	}
 
 	fn take_compactness_at_version_one(frame: Frame) -> Built {

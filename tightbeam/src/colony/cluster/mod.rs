@@ -82,6 +82,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::clock::Clock;
+use crate::cms::signed_data::SignerIdentifier;
 use crate::constants::{DEFAULT_AD_RUMOR_REFRESH_MS, DEFAULT_MAX_HOPS};
 use crate::crypto::key::SigningKeyProvider;
 use crate::crypto::profiles::CryptoProvider;
@@ -374,6 +375,28 @@ impl ClusterTlsConfig {
 	/// listener, the edge listener, and every outbound hive and peer dial.
 	pub fn identity(&self) -> &SigningIdentity {
 		&self.identity
+	}
+
+	/// The `SignerIdentifier` of the certificate that this gateway presents,
+	/// which a control frame names as its audience.
+	pub(crate) fn audience(&self) -> &SignerIdentifier {
+		self.identity.signer_identifier()
+	}
+
+	/// Refuses a control frame whose `audience` names another gateway than
+	/// this one. A hive or a relaying peer names the [`Self::audience`] of the
+	/// gateway that it dialed, so a frame signed for one gateway applies at
+	/// that gateway alone.
+	///
+	/// # Errors
+	///
+	/// - [`ClusterError::AudienceMismatch`] -- `audience` names another gateway.
+	pub(crate) fn refuse_other_audience(&self, audience: &SignerIdentifier) -> Result<(), ClusterError> {
+		if audience != self.audience() {
+			return Err(ClusterError::AudienceMismatch);
+		}
+
+		Ok(())
 	}
 
 	/// The encryption config the colony and edge listeners share, so an edge
@@ -1229,6 +1252,7 @@ mod tests {
 			hive_id: ColonyNamespace::hive_fixture("[::1]:9000"),
 			added: vec![ServletInfo::fixture("[::1]:9001")],
 			removed: vec![ColonyNamespace::instance_fixture("ping", "[::1]:9002")],
+			gateway: config.tls.audience().clone(),
 		};
 
 		let (slate, removed) = config.parse_address_update(&update)?;

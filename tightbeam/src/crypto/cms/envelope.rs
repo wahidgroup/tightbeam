@@ -241,9 +241,11 @@ impl AuthEnvelopedData {
 	}
 
 	/// Seals `content` in place, of type `content_type`, under the AEAD of `P`
-	/// to the KEK `holder` holds, through a `KEKRecipientInfo` that names the
-	/// holder's `kekid` and algorithm (RFC 5652 §6.2.3). The envelope carries
-	/// the content detached, and the content key and nonce come from `OsRng`.
+	/// to the KEK `holder` holds.
+	///
+	/// - The `KEKRecipientInfo` names the holder's `kekid` and algorithm (RFC 5652 §6.2.3).
+	/// - `auth_attrs` joins the content type among the authenticated attributes.
+	/// - The envelope carries the content detached, and the content key and nonce come from `OsRng`.
 	///
 	/// Every step that can fail runs before the content encrypts, so a refused
 	/// seal leaves `content` unchanged.
@@ -257,6 +259,7 @@ impl AuthEnvelopedData {
 		holder: &(impl EncryptingKeyProvider + ?Sized),
 		content_type: ObjectIdentifier,
 		content: &mut [u8],
+		auth_attrs: impl IntoIterator<Item = Attribute>,
 	) -> Result<Self, EnvelopeError>
 	where
 		P: CryptoProvider<AeadCipher: ContentEncryption>,
@@ -269,7 +272,7 @@ impl AuthEnvelopedData {
 		let recipient_info = kek::kek_info(holder.key_identifier(), holder.algorithm(), encrypted_key)?;
 
 		// 3. Encrypt in place under the authenticated attributes.
-		draw.seal_in_place(recipient_info, content_type, content, [])
+		draw.seal_in_place(recipient_info, content_type, content, auth_attrs)
 	}
 
 	/// Opens the content, which must be of type `content_type`, with `opener`

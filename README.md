@@ -394,6 +394,10 @@ AuthEnvelopedData ::= SEQUENCE {
 - The ciphertext travels in `Frame.message`, detached from the envelope as [RFC 5652][rfc5652] §6.1 permits.
 - The content cipher is the provider's AEAD, AES-256-GCM with `GCMParameters` ([RFC 5084][rfc5084]) in the reference provider, under a fresh content key for each frame.
 - The content type is among the `authAttrs`, and a receiver refuses `authAttrs` that did not arrive as DER ([RFC 5083][rfc5083] §2.1).
+- The `authAttrs` name the signer of a signed frame: one attribute under `1.3.6.1.4.1.64586.1.29`, whose one value is the `SignerIdentifier` of the frame's `SignerInfo`.
+  - The envelope of a frame that carries no signature names no signer.
+  - A receiver MUST refuse a frame whose envelope names another signer than its `sid`, or breaks either rule.
+  - The AEAD tag covers the attribute, so the sealed frame of one party, renamed to a second party and signed by it, fails to open.
 - The one recipient is a `KEKRecipientInfo` named by the key identifier of its key-encryption key, or a `KEMRecipientInfo` ([RFC 9629][rfc9629]) to the recipient's public key.
 
 #### Signer Information ([RFC 5652][rfc5652] CMS)
@@ -3916,7 +3920,11 @@ Implementation: [docs/colony.md](docs/colony.md#clusters)
 
 A cluster gateway has five jobs:
 
-1. **Hive Registry**: Tracks connected hives and the servlet types each one registers. A route belongs to the hive or peer that installed it, and no other party can change it. Only two peer routes may share a socket. While a gateway runs, the registrations and address updates of one hive take effect in the order of the issue times that the hive stamped on them, so a frame that arrives after a newer one changes no route.
+1. **Hive Registry**: Tracks connected hives and the servlet types each one registers.
+   - A route belongs to the hive or peer that installed it, and no other party can change it.
+   - Only two peer routes may share a socket.
+   - Each registration and address update names the gateway that it goes to, and every other gateway refuses it.
+   - While a gateway runs, the registrations and address updates of one hive take effect in the order of the issue times that the hive stamped on them, so a frame that arrives after a newer one changes no route.
 2. **Work Routing**: Forwards each `ClusterWorkRequest` to a local or peer route chosen by the load balancer.
 3. **Health Monitoring**: Sends heartbeats to every hive and evicts hives that stop answering.
 4. **Peer Federation** (optional): Shares servlet types with peer gateways, so work can hop one step to another colony.
@@ -4172,7 +4180,8 @@ let conf = ClusterConfig::builder(tls)
 
 Grant semantics:
 
-- On a relayed request, the grant sees the relaying gateway, not the original caller. A conservative grant checks `!relayed`.
+- On a relayed request, the grant sees the relaying gateway, not the original caller, so a grant trusts its subject for every request that the subject sends.
+- `relayed` is the claim of the caller. A grant that checks `!relayed` refuses what an honest relay forwards, and a dishonest relay can mark a relayed request as its own.
 - A granted type is never advertised. The partner learns its URN out of band.
 - Use a grant, not an exported type with a deny-everyone-else gate. That workaround fails open and advertises the type.
 
@@ -4331,8 +4340,10 @@ let conf = ClusterConfig::builder(tls)
 
 Flow:
 
-1. **Publish**: A hive sends a signed `PublishGossip`. The origin gateway signs the rumor and starts the flood.
-2. **Relay**: Peers forward the rumor unchanged under the origin's signature. A gateway sends rumors only to a flood member, and accepts one only from a member and under an origin it trusts.
+1. **Publish**: A hive sends a signed `PublishGossip` that names the gateway it goes to, and every other gateway refuses it. The origin gateway signs the rumor and starts the flood.
+2. **Relay**: Peers forward the rumor unchanged under the origin's signature.
+   - A gateway sends rumors only to a flood member, and accepts one only from a member and under an origin it trusts.
+   - Each relay frame names the one member that it goes to, which admits it once, and every other member refuses it.
 3. **Admit**: Each gateway checks size, freshness, reach, and sender rate, and drops duplicates.
 4. **Deliver**: The gossip ingress names the local servlet type that receives rumors. The servlet receives the origin-signed rumor frame: its message decodes as `GossipRumor`, and its signature names the gateway that published it. A gateway with no ingress only relays.
 5. **Reflood**: A gateway passes a new rumor on to its peers, and a duplicate ends the flood. The gateway refloods none of a publish with a lifetime of 0, and repair still carries it to each peer that reconciles. The origin signs this reach into the rumor, so no relay can change it.

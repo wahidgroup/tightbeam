@@ -14,6 +14,7 @@
 //! - No hive stays registered at its failure bound.
 //! - A failed beat of a hive past the timeout retires it at once.
 //! - Failures alone retire every hive.
+//! - A registration of a held hive keeps its lease.
 //!
 //! Each control removes the rule that guards one property, and the check
 //! finds the state or the trace that breaks it.
@@ -76,6 +77,15 @@ enum Settle {
 	RegistryAlone,
 }
 
+/// How a registration of a held hive settles in one model.
+#[derive(Debug, Clone, Copy)]
+enum Again {
+	/// Through the membership, which keeps the lease of the held hive.
+	Keeps,
+	/// As a first registration, which grants a fresh lease.
+	Renews,
+}
+
 /// The rules of one model, which a control weakens.
 #[derive(Debug, Clone, Copy)]
 struct Rules {
@@ -85,6 +95,8 @@ struct Rules {
 	max_failures: u32,
 	/// How a failed beat settles.
 	settle: Settle,
+	/// How a registration of a held hive settles.
+	again: Again,
 }
 
 impl Rules {
@@ -93,6 +105,7 @@ impl Rules {
 		timeout: TICK.saturating_mul(TTL_TICKS),
 		max_failures: MAX_FAILURES,
 		settle: Settle::Membership,
+		again: Again::Keeps,
 	};
 }
 
@@ -246,6 +259,11 @@ impl Model for Gateway {
 					return;
 				};
 
+				if matches!(self.rules.again, Again::Renews) {
+					let removed = self.colony.hives.unregister(addr);
+					removed.expect("the model never poisons the registry");
+				}
+
 				admit(&self.colony, addr, "ping").expect("the model admits each hive under its own signer");
 			}
 			Step::Answer(index) => self.answer(index),
@@ -302,6 +320,20 @@ fn kept_past_the_timeout(graph: &Graph<Gateway>) -> Vec<(&Snapshot, usize)> {
 	kept
 }
 
+/// Each registration edge that leaves a state that holds its hive, as that
+/// state beside the index of the hive. A registration that keeps the facts
+/// makes no edge.
+fn renewals(graph: &Graph<Gateway>) -> Vec<(&Snapshot, usize)> {
+	let states = graph.states();
+	let registrations = graph.edges().filter_map(|(from, step, _)| match step {
+		Step::Register(index) => Some((states.get(from)?, index)),
+		_ => None,
+	});
+
+	let held = |(state, index): &(&Snapshot, usize)| state.0.get(*index).is_some_and(|hive| hive.lease.is_some());
+	registrations.filter(held).collect()
+}
+
 /// The search reaches both hives past the timeout at once, and a hive one
 /// failure short of its bound, so no property holds for want of its hazard.
 #[test]
@@ -345,6 +377,23 @@ fn the_lease_model_retires_each_failing_hive() {
 	let graph = graph(Rules::HOUSE);
 	let failing = retires_every_hive(&graph, Step::is_a_failure);
 	assert_eq!(failing, Completion::HOLDS);
+}
+
+/// A registration of a held hive keeps its lease, so only a live answer
+/// renews it.
+#[test]
+fn the_lease_model_keeps_the_lease_of_a_hive_that_registers_again() {
+	let graph = graph(Rules::HOUSE);
+	let renewed = renewals(&graph);
+	assert!(renewed.is_empty(), "{renewed:?}");
+}
+
+/// A control that takes the registration of a held hive as a first
+/// registration renews its lease.
+#[test]
+fn the_control_that_registers_a_held_hive_as_new_renews_its_lease() {
+	let graph = graph(Rules { again: Again::Renews, ..Rules::HOUSE });
+	assert!(!renewals(&graph).is_empty());
 }
 
 /// A bound past every count that the model reaches keeps a failing hive

@@ -244,8 +244,8 @@ impl ClusterCircuitBreaker {
 	}
 }
 
-/// The maximum number of distinct signatures the replay guard remembers per
-/// signer in one freshness window.
+/// The maximum number of distinct signatures that a replay guard of
+/// [`ReplayGuard::new`] remembers per signer in one freshness window.
 ///
 /// A signer's command rate inside one window bounds its legitimate traffic.
 /// Each signer's partition fails closed at capacity, which holds while an
@@ -270,15 +270,19 @@ struct SeenSignatures {
 	/// One lock holds the records and the clock, so each prune and each
 	/// verdict reads one clock.
 	clock: PruneClock,
+	/// The most live records that one partition holds.
+	capacity: usize,
 }
 
 impl SeenSignatures {
-	/// No record, on a clock that keeps each record for `window`.
-	fn new(window: FreshnessWindow) -> Self {
+	/// No record, on a clock that keeps each record for `window`, in
+	/// partitions of `capacity` live records.
+	fn new(window: FreshnessWindow, capacity: usize) -> Self {
 		Self {
 			partitions: HashMap::new(),
 			owner: HashMap::new(),
 			clock: PruneClock::new(window),
+			capacity,
 		}
 	}
 
@@ -323,7 +327,7 @@ impl SeenSignatures {
 	///    `SignerIdentifier` CHOICE arm can name one certificate, so a check of
 	///    one partition would grant one replay per encoding.
 	/// 3. `signer` holds no live record at `order`.
-	/// 4. `signer` holds fewer than [`REPLAY_GUARD_CAPACITY`] live records.
+	/// 4. `signer` holds fewer live records than the capacity of a partition.
 	fn admits(&self, signer: &[u8], signature: &VerifiedSignature, order: UnixMillis, now: UnixMillis) -> bool {
 		if !self.clock.window().admits(order, now) || self.clock.may_have_dropped(order, now) {
 			return false;
@@ -335,7 +339,7 @@ impl SeenSignatures {
 			return false;
 		}
 
-		self.live_len_for(signer, now) < REPLAY_GUARD_CAPACITY
+		self.live_len_for(signer, now) < self.capacity
 	}
 
 	/// Drops `signer`'s records that the clock does not keep at `at`, a
@@ -392,7 +396,7 @@ impl SeenSignatures {
 	/// Returns how many records of `signer` the clock keeps at the reading of
 	/// `now`.
 	///
-	/// The scan reads one partition, which [`REPLAY_GUARD_CAPACITY`] bounds.
+	/// The scan reads one partition, which the capacity bounds.
 	fn live_len_for(&self, signer: impl AsRef<[u8]>, now: UnixMillis) -> usize {
 		let at = self.clock.reading(now);
 		let partition = self.partitions.get(signer.as_ref());
@@ -403,8 +407,8 @@ impl SeenSignatures {
 	/// Returns whether `signer` holds a record whose frame states `order`,
 	/// while the clock keeps that record at the reading of `now`.
 	///
-	/// The scan reads one partition, which [`REPLAY_GUARD_CAPACITY`] bounds,
-	/// as [`Self::expire`] does.
+	/// The scan reads one partition, which the capacity bounds, as
+	/// [`Self::expire`] does.
 	fn holds_order(&self, signer: impl AsRef<[u8]>, order: UnixMillis, now: UnixMillis) -> bool {
 		let partition = self.partitions.get(signer.as_ref());
 		let held = partition.is_some_and(|sigs| sigs.values().any(|recorded| *recorded == order));
@@ -425,7 +429,8 @@ impl SeenSignatures {
 /// - The orders of each signer are one message namespace, so a second frame
 ///   of one signer at one order is a duplicate whatever its signature.
 /// - Each insert prunes that signer's entries more than the window from the
-///   clock, so [`REPLAY_GUARD_CAPACITY`] per trusted signer bounds the memory.
+///   clock, so the capacity of a partition bounds the memory of each trusted
+///   signer.
 /// - Each prune reads the latest clock that any prune read. A clock that
 ///   steps back inside the window refuses each order that a prune may have
 ///   dropped, and a step back past the window reads as a restart (CWE-294).
@@ -435,10 +440,17 @@ pub struct ReplayGuard {
 }
 
 impl ReplayGuard {
-	/// Creates a guard with a freshness `window` around the hive clock.
+	/// Creates a guard with a freshness `window` around the hive clock, whose
+	/// partitions hold [`REPLAY_GUARD_CAPACITY`] records.
 	pub fn new(window: Duration) -> Self {
+		Self::with_capacity(window, REPLAY_GUARD_CAPACITY)
+	}
+
+	/// Creates a guard with a freshness `window` around the clock, whose
+	/// partitions hold `capacity` records.
+	pub(crate) fn with_capacity(window: Duration, capacity: usize) -> Self {
 		let window = FreshnessWindow::new(window);
-		Self { seen: Mutex::new(SeenSignatures::new(window)), window }
+		Self { seen: Mutex::new(SeenSignatures::new(window, capacity)), window }
 	}
 
 	/// Returns whether `order` (`Frame.metadata.order`) is within the freshness
@@ -457,7 +469,7 @@ impl ReplayGuard {
 	///   and no prune may have dropped a record at `order`.
 	/// - No live record holds `signature`, as [`ReplayGuard::is_replay`] answers.
 	/// - `signer` holds no live record at `order`, as [`ReplayGuard::holds_order`] answers.
-	/// - `signer` holds fewer than [`REPLAY_GUARD_CAPACITY`] live records.
+	/// - `signer` holds fewer live records than the capacity of a partition.
 	///
 	/// It is read-only, so a verdict asks it and the admission spends the
 	/// slot. A poisoned lock answers `false`, so a verdict fails closed.

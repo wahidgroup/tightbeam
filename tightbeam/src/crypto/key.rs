@@ -63,6 +63,7 @@ use signing::*;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 mod encryption {
 	pub use crate::asn1::{AuthEnvelopedData, ObjectIdentifier};
+	pub use crate::cms::cert::x509::attr::Attribute;
 	pub use crate::crypto::aead::{AeadAlgorithm, CheckedContent, Decryptor, Encryptor};
 	pub use crate::crypto::cms::ContentEncryption;
 	pub(crate) use crate::crypto::cms::OwnedKek;
@@ -713,11 +714,14 @@ where
 		&self,
 		content: impl Into<Vec<u8>>,
 		content_type: Option<ObjectIdentifier>,
+		auth_attrs: impl IntoIterator<Item = Attribute>,
 		rng: Option<&mut dyn CryptoRngCore>,
 	) -> Result<AuthEnvelopedData, TightBeamError> {
 		let content_type = content_type.unwrap_or(DATA);
 		let kek = self.kek.kek();
-		let sealed = AuthEnvelopedData::seal_kek::<P>(&kek, &self.key_identifier, content_type, content, [], rng);
+		let key_identifier = &self.key_identifier;
+
+		let sealed = AuthEnvelopedData::seal_kek::<P>(&kek, key_identifier, content_type, content, auth_attrs, rng);
 		Ok(sealed?)
 	}
 }

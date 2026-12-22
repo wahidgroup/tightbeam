@@ -10,17 +10,20 @@ use core::time::Duration;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::builder::TypeBuilder;
+use crate::cms::signed_data::SignerIdentifier;
 use crate::colony::hive::{HiveConfig, ServletRegistry};
 use crate::colony::protocol::{
 	ClusterRequest, IssueClock, IssuedOrder, RegisterHiveRequest, RegisterHiveResponse, ServletAddressUpdateResponse,
 	ServletChange,
 };
+use crate::crypto::x509::utils::CertificateExt;
 use crate::instrumentation::events::HIVE_REREGISTERED;
 use crate::policy::TransitStatus;
 use crate::runtime::{rt, TaskGroup};
 use crate::trace::{TraceCollector, TraceHandle};
 use crate::transport::accept::ConnectionTerms;
-use crate::transport::multiplex::MuxCapable;
+use crate::transport::error::TransportError;
+use crate::transport::multiplex::MuxConnector;
 use crate::transport::state::{DialableEncryption, EncryptedProtocolState};
 use crate::transport::{EndpointConfig, MessageEmitter, Protocol, TransportResult};
 use crate::urn::Urn;
@@ -80,13 +83,33 @@ where
 	}
 }
 
+/// One scaling change of a hive at its issue order, which the fan-out names
+/// for each gateway in turn.
+struct ScalingNotice<'a> {
+	/// The identity URN of the hive that the update names.
+	hive_urn: &'a Urn<'static>,
+	/// The change to the slate.
+	change: &'a ServletChange,
+	/// The order of the change.
+	order: IssuedOrder,
+}
+
+impl ScalingNotice<'_> {
+	/// The address update of this change, named for `gateway`.
+	fn request(&self, gateway: SignerIdentifier) -> ClusterRequest {
+		let hive_id = self.hive_urn.clone();
+		let update = self.change.update(hive_id, gateway);
+		ClusterRequest::ServletAddressUpdate(update)
+	}
+}
+
 impl<P, R> ClusterLink<P, R>
 where
 	P: Protocol + Send + Sync + 'static,
 	P::Address: Clone + Copy + Send + Sync + 'static,
 	P::Stream: Send + 'static,
 	P::Error: Send + 'static,
-	P::Transport: MessageEmitter + MuxCapable + EncryptedProtocolState + Send + 'static,
+	P::Transport: MessageEmitter + MuxConnector + EncryptedProtocolState + Send + 'static,
 	R: ServletRegistry + 'static,
 	TightBeamError: From<P::Error>,
 {
@@ -143,15 +166,18 @@ where
 	}
 
 	/// Sends one registration of the current slate to `gateway`, signed when
-	/// hive TLS is configured.
+	/// hive TLS is configured, and named for the gateway that the dial
+	/// authenticated.
 	///
 	/// # Errors
 	///
 	/// - [`TightBeamError::MissingResponse`] -- the gateway answers with no frame.
-	/// - [`TightBeamError`] -- the dial, the frame's build or signature, the
-	///   exchange, or the decode of the answer fails.
+	/// - [`TransportError::MissingEncryption`] -- the dial authenticated no gateway.
+	/// - [`TightBeamError`] -- the dial, the handshake, the frame's build or
+	///   signature, the exchange, or the decode of the answer fails.
 	pub async fn register(&self, gateway: P::Address) -> Result<RegisterHiveResponse, TightBeamError> {
 		let mut transport = self.dial(gateway).await?;
+		let audience = Self::audience(&mut transport).await?;
 
 		// The order comes before the read of the slate, so a scaling change
 		// that the read misses takes a later order, and the gateway applies
@@ -161,6 +187,7 @@ where
 			hive_addr: self.hive_addr.into(),
 			servlet_addresses,
 			metadata: Some(b"hive".to_vec()),
+			gateway: audience,
 		});
 
 		let frame = self.control_frame(b"hive-registration", order, request).await?;
@@ -288,13 +315,8 @@ where
 				return;
 			}
 
-			let update = ClusterRequest::ServletAddressUpdate(change.into_update(hive_urn.as_ref().clone()));
-			let any_failed = match link.control_frame(b"scaling-update", order, update).await {
-				Ok(frame) => link.fanout_scaling_update(&gateways, &frame).await,
-				// A frame that fails to build reaches no gateway, so the slate
-				// announcement takes its place.
-				Err(_unbuilt) => true,
-			};
+			let notice = ScalingNotice { hive_urn: &hive_urn, change: &change, order };
+			let any_failed = link.fanout_scaling_update(&gateways, &notice).await;
 			if !any_failed {
 				return;
 			}
@@ -323,6 +345,21 @@ where
 		let endpoint = self.endpoint()?;
 		let transport = self.connect(gateway, endpoint).await?;
 		Ok(transport)
+	}
+
+	/// Completes the handshake of `transport`, and returns the
+	/// `SignerIdentifier` of the certificate that the gateway presented in it,
+	/// which a control frame names as its audience.
+	///
+	/// # Errors
+	///
+	/// - [`TransportError::MissingEncryption`] -- the dial authenticated no gateway.
+	/// - [`TightBeamError`] -- the handshake fails, or the certificate names no signer.
+	async fn audience(transport: &mut P::Transport) -> Result<SignerIdentifier, TightBeamError> {
+		transport.complete_client_handshake().await?;
+		let presented = transport.session_state().peer_certificate();
+		let presented = presented.ok_or(TransportError::MissingEncryption)?;
+		Ok(presented.signer_identifier()?)
 	}
 
 	/// Connects to `gateway` under `endpoint`, within its operation timeout,
@@ -373,14 +410,14 @@ where
 		}
 	}
 
-	/// Sends `frame` to every gateway and returns whether any gateway failed
+	/// Sends `notice` to every gateway and returns whether any gateway failed
 	/// to accept it.
-	async fn fanout_scaling_update(&self, gateways: impl AsRef<[P::Address]>, frame: &Frame) -> bool {
+	async fn fanout_scaling_update(&self, gateways: impl AsRef<[P::Address]>, notice: &ScalingNotice<'_>) -> bool {
 		let mut any_failed = false;
 
 		let gateways = gateways.as_ref();
 		for gateway in gateways.iter().copied() {
-			let accepted = self.emit_scaling_update_with_retry(gateway, frame).await;
+			let accepted = self.emit_scaling_update_with_retry(gateway, notice).await;
 			if !accepted {
 				any_failed = true;
 			}
@@ -389,9 +426,12 @@ where
 		any_failed
 	}
 
-	/// Sends `frame` to `gateway` under the notify retry policy and returns
+	/// Sends `notice` to `gateway` under the notify retry policy and returns
 	/// whether the gateway accepted it.
-	async fn emit_scaling_update_with_retry(&self, gateway: P::Address, frame: &Frame) -> bool {
+	///
+	/// Each attempt names the gateway that its own handshake authenticated,
+	/// so each frame is signed for the gateway that reads it.
+	async fn emit_scaling_update_with_retry(&self, gateway: P::Address, notice: &ScalingNotice<'_>) -> bool {
 		// The provisioning holds across attempts, so a refused endpoint is a
 		// configuration fault that no retry of this loop repairs.
 		let Ok(endpoint) = self.endpoint() else {
@@ -405,9 +445,21 @@ where
 				continue;
 			};
 
+			let Ok(audience) = Self::audience(&mut transport).await else {
+				self.retry_delay(attempt).await;
+				continue;
+			};
+
+			// A frame that fails to build reaches no gateway, so the slate
+			// announcement of the caller takes its place.
+			let request = notice.request(audience);
+			let Ok(frame) = self.control_frame(b"scaling-update", notice.order, request).await else {
+				return false;
+			};
+
 			// A transport-level answer is not acceptance, so the body MUST
 			// carry `TransitStatus::Ok`.
-			match transport.emit(frame.clone(), None).await {
+			match transport.emit(frame, None).await {
 				Ok(Some(response)) => {
 					let decoded = response.decode_message::<ServletAddressUpdateResponse>();
 					if matches!(decoded, Ok(body) if body.status == TransitStatus::Ok) {
@@ -442,9 +494,15 @@ mod tests {
 	use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 
 	use super::*;
-	use crate::colony::hive::HashMapRegistry;
+	use crate::colony::cluster::{Cluster, ClusterConfig, ClusterGateway, ClusterTlsConfig};
+	use crate::colony::hive::{HashMapRegistry, HiveTlsConfig};
+	use crate::colony::protocol::ServletInfo;
 	use crate::colony::urn::ColonyNamespace;
-	use crate::testing::fixtures::TestClock;
+	use crate::crypto::x509::store::CertificateTrust;
+	use crate::crypto::x509::KeyPurposes;
+	use crate::testing::fixtures::{TestClock, TestIdentity, TestStore};
+	use crate::testing::{TestCertificate, TestKey, TestResult};
+	use crate::transport::handshake::PeerAuthentication;
 	use crate::transport::policy::RestartExponentialBackoff;
 	use crate::transport::tcp::TightBeamSocketAddr;
 	use crate::transport::TokioListener;
@@ -481,6 +539,51 @@ mod tests {
 
 		let after = issue_clock.issue().instant();
 		assert_eq!(after, made.saturating_add(Duration::from_millis(1)));
+	}
+
+	/// A hive names the gateway that the handshake of each dial
+	/// authenticated, so a gateway of another identity than the hive applies
+	/// the registration and the scaling update that follows it.
+	#[tokio::test]
+	async fn a_hive_names_the_gateway_its_handshake_authenticated() -> TestResult {
+		let hive_key = TestKey::fixed(0x03);
+		let hive_certificate = TestCertificate::self_signed(&hive_key);
+		let gateway_key = TestKey::fixed(0x02);
+		let gateway_certificate = TestCertificate::self_signed(&gateway_key);
+
+		let hive_trust: Arc<dyn CertificateTrust> = Arc::new(TestStore::holding([hive_certificate.clone()]));
+		let tls = ClusterTlsConfig::fixture_of(gateway_certificate.clone(), gateway_key).with_hive_trust(hive_trust);
+		let gateway = ClusterGateway::<TokioListener>::started(ClusterConfig::new(tls), Arc::default()).await;
+
+		let identity = TestIdentity::presenting(hive_certificate, &hive_key);
+		let hive_tls = HiveTlsConfig::from_identity(identity, PeerAuthentication::Anonymous, KeyPurposes::HOUSE)?;
+		let gateway_trust: Arc<dyn CertificateTrust> = Arc::new(TestStore::holding([gateway_certificate]));
+		let config = HiveConfig {
+			hive_tls: Some(Arc::new(hive_tls)),
+			trust_store: Some(gateway_trust),
+			..no_retry_config()
+		};
+
+		let issue_clock = Arc::new(IssueClock::new(Arc::clone(&config.clock)));
+		let hive_addr = TightBeamSocketAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 7020)));
+		let link = ClusterLink::<TokioListener, HashMapRegistry>::new(
+			Arc::new(HashMapRegistry::default()),
+			Arc::default(),
+			hive_addr,
+			Arc::new(config),
+			Arc::new(TraceCollector::default()),
+			Arc::clone(&issue_clock),
+		);
+
+		let registered = link.register(*gateway.addr()).await?.status;
+
+		let hive_urn = ColonyNamespace::hive_fixture("127.0.0.1:7020");
+		let added = ServletChange::Added(ServletInfo::fixture("127.0.0.1:7021"));
+		let notice = ScalingNotice { hive_urn: &hive_urn, change: &added, order: issue_clock.issue() };
+		let any_failed = link.fanout_scaling_update([*gateway.addr()], &notice).await;
+
+		assert_eq!((registered, any_failed), (TransitStatus::Ok, false));
+		Ok(())
 	}
 
 	/// A hive configuration whose notify policy sends each frame once.

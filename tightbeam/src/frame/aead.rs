@@ -12,13 +12,17 @@ use crate::{Frame, TightBeamError};
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 use crate::asn1::WireDer;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+use crate::cms::cert::x509::attr::Attribute;
+#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 use crate::crypto::cms::ContentEncryption;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 use crate::crypto::key::EncryptingKeyProvider;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 use crate::crypto::profiles::CryptoProvider;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
-use crate::frame::InstallStep;
+use crate::crypto::sign::SigningIdentity;
+#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+use crate::frame::{InstallStep, Sealer};
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 use crate::oids::DATA;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
@@ -167,8 +171,55 @@ impl Frame {
 	/// - [`TightBeamError::UnsupportedField`] -- the frame version predates confidentiality.
 	/// - [`TightBeamError::InstallOutOfOrder`] -- the frame holds an envelope, an FI digest, or a signature.
 	/// - [`TightBeamError::EnvelopeError`] -- the provider or the envelope refuses to seal.
+	///
+	/// # See also
+	///
+	/// - [`Frame::encrypt_and_sign_with_provider`]: the seal of a frame that a party signs, which names it
 	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 	pub async fn encrypt_with_provider<P>(&mut self, provider: &(impl EncryptingKeyProvider + ?Sized)) -> Result<()>
+	where
+		P: CryptoProvider<AeadCipher: ContentEncryption>,
+	{
+		self.seal_with_provider::<P>(provider, None).await
+	}
+
+	/// Encrypt the message body as [`Frame::encrypt_with_provider`] does, then
+	/// sign the frame under `identity` as [`Frame::sign_with_provider`] does.
+	///
+	/// The envelope names `identity` as the signer of the frame, so the frame
+	/// takes the signature of `identity` alone. The method takes the frame and
+	/// returns it sealed and signed, so on any error the frame drops, and no
+	/// frame stays sealed for a signature that it lacks.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Frame::encrypt_with_provider`].
+	/// - The errors of [`Frame::sign_with_provider`].
+	/// - [`TightBeamError::SerializationError`] -- the `SignerIdentifier` of `identity` fails to encode.
+	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+	pub async fn encrypt_and_sign_with_provider<P>(
+		mut self,
+		provider: &(impl EncryptingKeyProvider + ?Sized),
+		identity: &SigningIdentity,
+	) -> Result<Self>
+	where
+		P: CryptoProvider<AeadCipher: ContentEncryption>,
+	{
+		let sealer = Sealer::new(identity.signer_identifier()).attribute()?;
+		self.seal_with_provider::<P>(provider, Some(sealer)).await?;
+		self.sign_with_provider(identity).await?;
+
+		Ok(self)
+	}
+
+	/// The seal of [`Frame::encrypt_with_provider`], whose envelope carries
+	/// `sealer` among its authenticated attributes.
+	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
+	async fn seal_with_provider<P>(
+		&mut self,
+		provider: &(impl EncryptingKeyProvider + ?Sized),
+		sealer: Option<Attribute>,
+	) -> Result<()>
 	where
 		P: CryptoProvider<AeadCipher: ContentEncryption>,
 	{
@@ -178,7 +229,7 @@ impl Frame {
 		// Each step of the seal that can fail runs before the body encrypts in
 		// place, so a refused seal leaves the frame unchanged. The DER length
 		// check is one, so the envelope that the seal returns encodes.
-		let envelope = AuthEnvelopedData::seal_to_holder::<P>(provider, DATA, &mut self.message).await?;
+		let envelope = AuthEnvelopedData::seal_to_holder::<P>(provider, DATA, &mut self.message, sealer).await?;
 		self.metadata.confidentiality = Some(WireDer::new(envelope)?);
 
 		Ok(())
@@ -581,6 +632,11 @@ mod tests {
 		use crate::version::GatedField;
 		use crate::Version;
 
+		#[cfg(feature = "signature")]
+		use crate::der::{Decode, Encode};
+		#[cfg(feature = "signature")]
+		use crate::testing::TestIdentity;
+
 		/// The key identifier of [`provider`].
 		const KEY_IDENTIFIER: &[u8] = b"tb/test/frame/kek/v1";
 
@@ -611,6 +667,21 @@ mod tests {
 
 			assert!(frame.metadata.confidentiality.is_some());
 			assert_ne!(frame.message, cleartext);
+			Ok(())
+		}
+
+		/// A frame that one call seals and signs through providers names its
+		/// signer in its envelope, so it decodes.
+		#[cfg(feature = "signature")]
+		#[tokio::test]
+		async fn a_frame_that_a_provider_seals_and_signs_decodes() -> TestResult {
+			let identity = TestIdentity::insecure_fixed();
+			let frame = TestFrame::v1(None, Some("test-encrypt"));
+			let frame = frame
+				.encrypt_and_sign_with_provider::<DefaultCryptoProvider>(&provider(), &identity)
+				.await?;
+
+			assert_eq!(Frame::from_der(&frame.to_der()?)?, frame);
 			Ok(())
 		}
 
@@ -895,10 +966,9 @@ mod tests {
 			let body = Opaque::new(*b"sealed last")?;
 			let composed = Version::V1.compose::<Opaque>().with_id(b"id").with_order(7).with_message(body);
 			let hashed = composed.with_message_hasher::<Sha3_256>([0x5A; 16]);
+
 			let mut frame = hashed.with_compression(ZstdCompression::default()).build()?;
-
 			frame.encrypt_with_provider::<DefaultCryptoProvider>(&cipher).await?;
-
 			assert!(frame.metadata().confidentiality().is_some());
 			Ok(())
 		}

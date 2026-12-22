@@ -1,0 +1,215 @@
+theory TightbeamFrame
+begin
+
+/*
+ * The frame seal of frame/install.rs, which builder/frame.rs runs, and the
+ * open of frame/aead.rs.
+ *
+ * The envelope wraps the content key under a KEM to one recipient or under a
+ * key that a group shares. Its authenticated attributes name the signer, so
+ * the tag of the body binds the party that sealed it. Each signing key, each
+ * recipient key, and each shared key leaks on its own.
+ *
+ * An identity is a name and a key in a registry, so certificate paths, the
+ * key identifier of a signer, byte encodings, and compression sit outside the
+ * model. The group of the model has prime order, and the KEM is the
+ * Diffie-Hellman KEM of RFC 9180 in base mode. Replay sits in the colony, and
+ * colony.spthy holds it.
+ *
+ * The commitment is the plain one of crypto/commitment.rs, and the hiding one
+ * adds a secret salt. Neither the open nor the colony checks the commitment,
+ * so it carries no claim here. Each body is a fresh value, so the guess of a
+ * body of low entropy against the commitment sits outside the model, and
+ * README.md states that limit.
+ *
+ * Each control removes one protection, and each must give an attack:
+ *
+ *   NO_KEM_SECRET       the key-encryption key takes the KEM ciphertext in
+ *                       place of the shared secret
+ *   UNWRAPPED_KEY       the envelope carries the content key in clear
+ *   UNSIGNED_ENVELOPE   the signature covers the id, the order, and the
+ *                       commitment, and leaves out the envelope and the
+ *                       ciphertext
+ *   UNBOUND_SIGNER      the authenticated attributes name no signer, so a
+ *                       signer can take a sealed frame of another party and
+ *                       sign it as its own
+ *
+ * Labels of constants.rs:
+ *
+ *   TIGHTBEAM_FRAME_UKM_LABEL   'frame_ukm'
+ *
+ * Fields of Frame in frame/mod.rs:
+ *
+ *   version          'v1'
+ *   metadata         meta
+ *   message          c
+ *   integrity        fi
+ *   nonrepudiation   sigma
+ *
+ * Fields of Metadata in frame/mod.rs:
+ *
+ *   id                $id
+ *   order             $order
+ *   compactness       $rest
+ *   integrity         mi
+ *   confidentiality   env
+ *   priority          $rest
+ *   lifetime          $rest
+ *   previous_frame    $rest
+ *   matrix            $rest
+ */
+
+builtins: diffie-hellman, signing, hashing, symmetric-encryption
+
+functions: kdf/2, aead/4, adec/4
+
+equations: adec(k, n, a, aead(k, n, a, m)) = m
+
+#ifdef NO_KEM_SECRET
+macros: kem_input(ss, kemct) = kemct
+#else
+macros: kem_input(ss, kemct) = ss
+#endif
+
+#ifdef UNWRAPPED_KEY
+macros: wrap(k, kek) = k, unwrap(wrapped, kek) = wrapped
+#else
+macros: wrap(k, kek) = senc(k, kek), unwrap(wrapped, kek) = sdec(wrapped, kek)
+#endif
+
+#ifdef UNSIGNED_ENVELOPE
+macros: signed(meta, c, fi) = <'v1', fst(meta), fst(snd(meta)), fst(snd(snd(meta)))>
+#else
+macros: signed(meta, c, fi) = <'v1', meta, c, fi>
+#endif
+
+#ifdef UNBOUND_SIGNER
+macros: attributes(signer) = 'id_data'
+#else
+macros: attributes(signer) = <'id_data', signer>
+#endif
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction OneKeyPerName:
+  "All A #i #j. Once(A) @ i & Once(A) @ j ==> #i = #j"
+
+restriction OneKeyPerGroup:
+  "All G #i #j. Group(G) @ i & Group(G) @ j ==> #i = #j"
+
+rule Register_Honest:
+    [ Fr(~ltk), Fr(~dk) ]
+  --[ Once($A) ]->
+    [ !Ltk($A, ~ltk), !Pk($A, pk(~ltk)), !KemSk($A, ~dk), !KemPk($A, 'g'^~dk), Out(pk(~ltk)), Out('g'^~dk) ]
+
+rule Register_Attacker:
+    [ In(pkE), In(kemE) ]
+  --[ Once($E), Compromised($E), Exposed($E) ]->
+    [ !Pk($E, pkE), !KemPk($E, kemE) ]
+
+rule Compromise_Signer:
+    [ !Ltk(A, ltk) ]
+  --[ Compromised(A) ]->
+    [ Out(ltk) ]
+
+rule Compromise_Recipient:
+    [ !KemSk(A, dk) ]
+  --[ Exposed(A) ]->
+    [ Out(dk) ]
+
+rule Share_Key:
+    [ Fr(~kek) ]
+  --[ Group($G) ]->
+    [ !Kek($G, ~kek) ]
+
+rule Reveal_Shared_Key:
+    [ !Kek(G, kek) ]
+  --[ Exposed(G) ]->
+    [ Out(kek) ]
+
+rule Seal_To_Recipient:
+  let ss = pkR^~e
+      kemct = 'g'^~e
+      ukm = <'frame_ukm', ~u>
+      kek = kdf(kem_input(ss, kemct), ukm)
+      env = <'kem', $R, kemct, ukm, wrap(~k, kek), ~n>
+      c = aead(~k, ~n, attributes($A), ~b)
+      mi = h(<'plain', ~b>)
+      meta = <$id, $order, mi, env, $rest>
+      fi = h(<'v1', meta>)
+      sigma = sign(signed(meta, c, fi), ltk)
+  in
+    [ !Ltk($A, ltk), !KemPk($R, pkR), Fr(~e), Fr(~u), Fr(~k), Fr(~n), Fr(~b) ]
+  --[ Sealed($A, $R, $id, ~b) ]->
+    [ Out(<'v1', meta, c, fi, $A, sigma>) ]
+
+rule Seal_To_Group:
+  let env = <'kek', $G, wrap(~k, kek), ~n>
+      c = aead(~k, ~n, attributes($A), ~b)
+      mi = h(<'plain', ~b>)
+      meta = <$id, $order, mi, env, $rest>
+      fi = h(<'v1', meta>)
+      sigma = sign(signed(meta, c, fi), ltk)
+  in
+    [ !Ltk($A, ltk), !Kek($G, kek), Fr(~k), Fr(~n), Fr(~b) ]
+  --[ Sealed($A, $G, $id, ~b) ]->
+    [ Out(<'v1', meta, c, fi, $A, sigma>) ]
+
+rule Open_As_Recipient:
+  let env = <'kem', $R, kemct, <'frame_ukm', u>, wrapped, n>
+      meta = <id, order, mi, env, rest>
+      kek = kdf(kem_input(kemct^~dk, kemct), <'frame_ukm', u>)
+      k = unwrap(wrapped, kek)
+      b = adec(k, n, attributes(B), c)
+  in
+    [ In(<'v1', meta, c, fi, B, sigma>), !KemSk($R, ~dk), !Pk(B, pkB) ]
+  --[ Eq(verify(sigma, signed(meta, c, fi), pkB), true),
+      Eq(aead(k, n, attributes(B), b), c),
+      Accepted($R, B, id, b) ]->
+    [ ]
+
+rule Open_In_Group:
+  let env = <'kek', $G, wrapped, n>
+      meta = <id, order, mi, env, rest>
+      k = unwrap(wrapped, kek)
+      b = adec(k, n, attributes(B), c)
+  in
+    [ In(<'v1', meta, c, fi, B, sigma>), !Kek($G, kek), !Pk(B, pkB) ]
+  --[ Eq(verify(sigma, signed(meta, c, fi), pkB), true),
+      Eq(aead(k, n, attributes(B), b), c),
+      Accepted($G, B, id, b) ]->
+    [ ]
+
+// A recipient and a group each open a frame, with no leak.
+lemma executable: exists-trace
+  "Ex A R G i1 i2 b1 b2 #i #j.
+     Accepted(R, A, i1, b1) @ i & Accepted(G, A, i2, b2) @ j
+     & (Ex #k. Sealed(A, R, i1, b1) @ k) & (Ex #l. Sealed(A, G, i2, b2) @ l)
+     & not (Ex X #r. Compromised(X) @ r)
+     & not (Ex X #r. Exposed(X) @ r)"
+
+// The body stays secret until the key of its recipient or its group leaks.
+// The signing key of the sender reads nothing.
+lemma body_secret:
+  "All A D id b #i #j.
+     Sealed(A, D, id, b) @ i & K(b) @ j
+     ==> Ex #r. Exposed(D) @ r"
+
+// A frame that opens names the signer that sealed it for this recipient or
+// group, under its id, unless the signing key of that signer leaked.
+lemma signer_sealed_for_receiver:
+  "All D B id b #i.
+     Accepted(D, B, id, b) @ i
+     ==> (Ex #j. Sealed(B, D, id, b) @ j & #j < #i)
+       | (Ex #r. Compromised(B) @ r)"
+
+// A signer claims no body that it cannot read: a body that a party sealed
+// opens under the signature of that party alone, until the key of its
+// recipient or its group leaks.
+lemma signer_knew_body:
+  "All A B D D2 id id2 b #i #j.
+     Sealed(A, D, id, b) @ j & Accepted(D2, B, id2, b) @ i
+     ==> A = B | (Ex #r. Exposed(D) @ r)"
+
+end

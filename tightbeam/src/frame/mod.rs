@@ -26,6 +26,7 @@ use crate::zeroize::Zeroize;
 
 mod compress;
 mod install;
+mod sealer;
 mod signed;
 
 #[cfg(feature = "aead")]
@@ -40,6 +41,7 @@ mod signature;
 pub use install::InstallStep;
 #[cfg(feature = "digest")]
 pub(crate) use scaffold::FrameIntegrityScaffold;
+pub use sealer::Sealer;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 pub(crate) use signed::ArrivedCertificates;
 pub use signed::Signed;
@@ -291,7 +293,7 @@ wire_sequence!(Frame {
 	message: octets,
 	integrity: ctx(TagNumber::N0),
 	nonrepudiation: ctx(TagNumber::N1),
-} where Frame::refuse_forbidden);
+} where Frame::refuse_inadmissible);
 
 /// The frame's identity for error strings and logs: its version and its
 /// message id as hex bytes.
@@ -600,12 +602,14 @@ impl Frame {
 	}
 
 	/// The decoder check that rejects a frame that carries a forbidden field,
-	/// as [`GatedField`] requires.
-	fn refuse_forbidden(&self) -> crate::der::Result<()> {
-		match self.forbidden_field() {
-			Some(_) => Err(Tag::Sequence.value_error()),
-			None => Ok(()),
+	/// as [`GatedField`] requires, or whose envelope breaks the sealer rule of
+	/// [`Frame::refuse_other_sealer`].
+	fn refuse_inadmissible(&self) -> crate::der::Result<()> {
+		if self.forbidden_field().is_some() {
+			return Err(Tag::Sequence.value_error());
 		}
+
+		self.refuse_other_sealer()
 	}
 }
 

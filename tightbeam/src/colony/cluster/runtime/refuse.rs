@@ -3,6 +3,8 @@
 //! [`Refusal`] binds one inbound frame to the audit of its request, so the
 //! reply and its record name the same frame.
 
+use std::borrow::Cow;
+
 use crate::colony::cluster::runtime::freshness::GatewayReplayGuard;
 use crate::colony::cluster::runtime::verify::RequestAudit;
 use crate::colony::cluster::runtime::{LoopFault, VerifiedSignerId};
@@ -49,8 +51,9 @@ impl<'f> Refusal<'f> {
 	/// Answers a gossip rumor with the status of `cause`, and records the
 	/// refusal under its label.
 	fn gossip_for(self, cause: Cause) -> Result<Option<Frame>, TightBeamError> {
+		let status = cause.status;
 		self.trace_gossip(cause)?;
-		ReplyForm::Plain.reply(self.frame.metadata().id(), GossipResponse { status: cause.status })
+		ReplyForm::Plain.reply(self.frame.metadata().id(), GossipResponse { status })
 	}
 
 	/// Answers a gossip rumor after the gateway scores its relay, a step that
@@ -103,6 +106,16 @@ impl<'f> Refusal<'f> {
 	/// - The record of the refusal names the fault by its [`ClusterError::unavailable_label`].
 	pub(crate) fn gossip_error(self, error: &ClusterError) -> Result<Option<Frame>, TightBeamError> {
 		self.gossip_for(Cause::fault(error))
+	}
+
+	/// Answers a gossip frame that breaks the rule that `error` names, with
+	/// the status of `error`.
+	///
+	/// The record of the refusal names the rule by its
+	/// [`ClusterError::refusal_label`], so the trail tells one rule from
+	/// another (CWE-778).
+	pub(crate) fn gossip_refused(self, error: &ClusterError) -> Result<Option<Frame>, TightBeamError> {
+		self.gossip_for(Cause::refused(error))
 	}
 
 	/// Answers a reconcile request with an empty want set and an empty
@@ -191,11 +204,10 @@ impl<'f> Refusal<'f> {
 }
 
 /// What a refusal answers and what its record names: the status of the reply
-/// and the label of the record, which the two constructors pair.
-#[derive(Clone, Copy)]
+/// and the label of the record, which the constructors pair.
 struct Cause {
 	/// The label of the record of the refusal.
-	label: &'static str,
+	label: Cow<'static, str>,
 	/// The status that the reply carries.
 	status: TransitStatus,
 }
@@ -204,14 +216,22 @@ impl Cause {
 	/// The cause of a refusal with `status`, whose record takes the name of
 	/// that status.
 	fn status(status: TransitStatus) -> Self {
-		Self { label: status.as_str(), status }
+		Self { label: Cow::Borrowed(status.as_str()), status }
 	}
 
 	/// The cause of a refusal that `error`, a fault of this gateway's own,
 	/// draws: the reply answers [`TransitStatus::Unavailable`], and the record
 	/// names the fault by its [`ClusterError::unavailable_label`].
 	fn fault(error: &ClusterError) -> Self {
-		Self { label: error.unavailable_label(), status: TransitStatus::Unavailable }
+		let label = Cow::Borrowed(error.unavailable_label());
+		Self { label, status: TransitStatus::Unavailable }
+	}
+
+	/// The cause of a refusal that `error`, the rule that a frame breaks,
+	/// draws: the reply answers the status of `error`, and the record names
+	/// the rule by its [`ClusterError::refusal_label`].
+	fn refused(error: &ClusterError) -> Self {
+		Self { label: Cow::Owned(error.refusal_label()), status: error.transit_status() }
 	}
 }
 

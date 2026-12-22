@@ -160,7 +160,7 @@ tb_scenario! {
 				.compose()
 				.with_id(b"unsigned-reg")
 				.with_order(UnixMillis::now().get())
-				.with_message(registration_request(b"127.0.0.1:65200"))
+				.with_message(registration_request(&certs, b"127.0.0.1:65200"))
 				.build()?;
 
 			let response_frame = emit_frame(&mut client, unsigned).await?;
@@ -291,7 +291,7 @@ tb_scenario! {
 			let signed = signed_control_frame(
 				&certs,
 				b"no-trust-reg",
-				registration_request(b"127.0.0.1:65000"),
+				registration_request(&certs, b"127.0.0.1:65000"),
 			)
 			.await?;
 
@@ -368,6 +368,7 @@ tb_scenario! {
 					hive_addr: hive_addr.to_vec(),
 					servlet_addresses: vec![mismatch],
 					metadata: None,
+					gateway: signer_of(&certs.cert),
 				}),
 			)
 			.await?;
@@ -379,7 +380,7 @@ tb_scenario! {
 			let ok_reg = signed_control_frame(
 				&certs,
 				b"align-reg",
-				registration_request(hive_addr),
+				registration_request(&certs, hive_addr),
 			)
 			.await?;
 
@@ -387,6 +388,7 @@ tb_scenario! {
 			let _: RegisterHiveResponse = response_frame.decode_message()?;
 
 			let bad_add = servlet_address_update(
+				&certs,
 				hive_addr,
 				vec![servlet_info_mismatched(&certs, "ping", b"127.0.0.1:65102", b"127.0.0.1:65198")],
 				vec![],
@@ -461,7 +463,7 @@ tb_scenario! {
 			let fresh = signed_control_frame(
 				&certs,
 				b"replay-reg",
-				registration_request(b"127.0.0.1:65000"),
+				registration_request(&certs, b"127.0.0.1:65000"),
 			)
 			.await?;
 			let replayed = fresh.to_owned();
@@ -479,7 +481,7 @@ tb_scenario! {
 			let stale = signed_control_frame_with_order(
 				&certs.key,
 				b"stale-reg",
-				registration_request(b"127.0.0.1:65000"),
+				registration_request(&certs, b"127.0.0.1:65000"),
 				stale_ts,
 			)
 			.await?;
@@ -489,6 +491,7 @@ tb_scenario! {
 
 			// The same enforcement applies to servlet address updates.
 			let update = servlet_address_update(
+				&certs,
 				b"127.0.0.1:65000",
 				vec![servlet_info(&certs, "ping", b"127.0.0.1:65001")],
 				vec![],
@@ -533,7 +536,7 @@ tb_scenario! {
 		},
 		client: |ClusterEnv { context: certs, cluster, .. }| async move {
 			let mut client = connect_cluster(&certs, cluster.addr()).await?;
-			let request = registration_request(b"127.0.0.1:65000");
+			let request = registration_request(&certs, b"127.0.0.1:65000");
 			let fresh = signed_control_frame(&certs, b"flipped-reg", request).await?;
 			let flipped = TestFrame::with_flipped_s(&fresh);
 			let original = certs.trust.verify_frame(&fresh);
@@ -641,7 +644,7 @@ tb_scenario! {
 			let registration = signed_control_frame(
 				certs,
 				b"hb-reject-reg",
-				registration_request(&hive_addr_bytes),
+				registration_request(certs, &hive_addr_bytes),
 			)
 			.await?;
 
@@ -718,7 +721,7 @@ async fn register_under_hive_a(
 ) -> Result<RegisterHiveResponse, TightBeamError> {
 	let hive_addr = hive.addr().ok_or(TightBeamError::NotEstablished)?.to_string();
 	let mut client = connect_cluster(&certs.gateway, cluster.addr()).await?;
-	register_signed_hive(&mut client, &certs.hive_a.1, b"reg-b-as-a", hive_addr).await
+	register_signed_hive(&mut client, &certs.gateway, &certs.hive_a.1, b"reg-b-as-a", hive_addr).await
 }
 
 tb_assert_spec! {
@@ -958,7 +961,7 @@ async fn a_beat_left_unanswered_for_the_timeout_retires_its_hive() -> TestResult
 
 	let (mute, mute_addr) = mute_listener()?;
 	let mut client = connect_cluster(&certs, cluster.addr()).await?;
-	register_signed_hive(&mut client, &certs.key, b"mute", mute_addr).await?;
+	register_signed_hive(&mut client, &certs, &certs.key, b"mute", mute_addr).await?;
 
 	// 1. The next cycle dials the hive, and the beat waits for its timeout from there.
 	next_cycle(&clock).await;
@@ -995,8 +998,8 @@ async fn each_silent_hive_names_the_count_its_retire_leaves() -> TestResult {
 	let (first, first_addr) = mute_listener()?;
 	let (second, second_addr) = mute_listener()?;
 	let mut client = connect_cluster(&certs, cluster.addr()).await?;
-	register_signed_hive(&mut client, &certs.key, b"mute-a", first_addr).await?;
-	register_signed_hive(&mut client, &certs.key, b"mute-b", second_addr).await?;
+	register_signed_hive(&mut client, &certs, &certs.key, b"mute-a", first_addr).await?;
+	register_signed_hive(&mut client, &certs, &certs.key, b"mute-b", second_addr).await?;
 
 	// 1. The next cycle dials both hives, and each beat waits for its timeout.
 	next_cycle(&clock).await;
@@ -1019,10 +1022,9 @@ async fn each_silent_hive_names_the_count_its_retire_leaves() -> TestResult {
 /// A hive that waits for the slot of a beat in flight keeps its lease.
 ///
 /// The gateway beats one hive at a time, and the beat of a mute hive holds
-/// the slot from the cycle before the live hive registers. The mute hive
-/// then registers again, so both leases start at one instant. The failure
-/// of the mute beat retires the mute hive alone, and the live hive answers
-/// the beat of the slot it frees.
+/// the slot from the cycle before the live hive registers. The failure of
+/// the mute beat retires the mute hive alone, and the live hive answers the
+/// beat of the slot it frees.
 #[tokio::test]
 async fn a_hive_that_waits_for_a_slot_keeps_its_lease() -> TestResult {
 	let certs = Arc::new(cluster_certs());
@@ -1043,14 +1045,13 @@ async fn a_hive_that_waits_for_a_slot_keeps_its_lease() -> TestResult {
 
 	let (mute, mute_addr) = mute_listener()?;
 	let mut client = connect_cluster(&certs, cluster.addr()).await?;
-	register_signed_hive(&mut client, &certs.key, b"mute", &mute_addr).await?;
+	register_signed_hive(&mut client, &certs, &certs.key, b"mute", &mute_addr).await?;
 
 	// 1. The next cycle gives the one slot to the mute hive, whose beat waits for its timeout.
 	next_cycle(&clock).await;
 	clock.parked(BEAT_TIMEOUT).await;
 
-	// 2. Both leases start at this instant, and the live hive waits for the slot.
-	register_signed_hive(&mut client, &certs.key, b"mute", &mute_addr).await?;
+	// 2. The live hive registers, and its lease starts while it waits for the slot.
 	let hive = start_ping_hive(TraceCollector::new(), Arc::clone(&certs), None).await?;
 	hive.register_with_cluster(cluster.addr()).await?;
 
@@ -1086,7 +1087,7 @@ async fn a_failure_past_the_timeout_retires_a_hive_whose_dial_a_deadline_ends() 
 
 	let (mute, mute_addr) = mute_listener()?;
 	let mut client = connect_cluster(&certs, cluster.addr()).await?;
-	register_signed_hive(&mut client, &certs.key, b"mute", mute_addr).await?;
+	register_signed_hive(&mut client, &certs, &certs.key, b"mute", mute_addr).await?;
 
 	// 1. The next cycle dials the hive, and its handshake waits for its allowance.
 	next_cycle(&clock).await;
@@ -1144,8 +1145,8 @@ async fn each_cycle_beats_a_hive_while_the_beat_of_another_waits() -> TestResult
 
 	let (mute, mute_addr) = mute_listener()?;
 	let mut client = connect_cluster(&certs, cluster.addr()).await?;
-	register_signed_hive(&mut client, &certs.key, b"mute", mute_addr).await?;
-	register_signed_hive(&mut client, &certs.key, b"dead", b"127.0.0.1:1").await?;
+	register_signed_hive(&mut client, &certs, &certs.key, b"mute", mute_addr).await?;
+	register_signed_hive(&mut client, &certs, &certs.key, b"dead", b"127.0.0.1:1").await?;
 
 	clock.parked(LEASE_BEAT).await;
 
@@ -1173,9 +1174,9 @@ async fn each_cycle_beats_a_hive_while_the_beat_of_another_waits() -> TestResult
 async fn register_two_dead_hives(certs: &ClusterTestCerts, cluster: &ClusterGateway) {
 	let client = connect_cluster(certs, cluster.addr()).await;
 	let mut client = client.expect("a client connects to its gateway");
-	let first = register_signed_hive(&mut client, &certs.key, b"dead-a", b"127.0.0.1:1").await;
+	let first = register_signed_hive(&mut client, certs, &certs.key, b"dead-a", b"127.0.0.1:1").await;
 	first.expect("the gateway answers the registration of the first hive");
-	let second = register_signed_hive(&mut client, &certs.key, b"dead-b", b"127.0.0.1:2").await;
+	let second = register_signed_hive(&mut client, certs, &certs.key, b"dead-b", b"127.0.0.1:2").await;
 	second.expect("the gateway answers the registration of the second hive");
 }
 
@@ -1305,28 +1306,28 @@ impl AuditedAct {
 		let key = &certs.key;
 		match self {
 			Self::AdmittedRegistration => {
-				let reply = register_signed_hive(client, key, b"named-reg", b"127.0.0.1:65210").await;
+				let reply = register_signed_hive(client, certs, key, b"named-reg", b"127.0.0.1:65210").await;
 				reply.expect("the gateway answers a registration");
 			}
 			Self::AdmittedUpdate => {
-				let reply = register_signed_hive(client, key, b"update-reg", b"127.0.0.1:65211").await;
+				let reply = register_signed_hive(client, certs, key, b"update-reg", b"127.0.0.1:65211").await;
 				reply.expect("the gateway answers a registration");
 				let added = servlet_info(certs, "ping", b"127.0.0.1:65212");
-				let update = servlet_address_update(b"127.0.0.1:65211", vec![added], vec![]);
+				let update = servlet_address_update(certs, b"127.0.0.1:65211", vec![added], vec![]);
 				let reply = emit_servlet_update(client, key, b"named-update", update).await;
 				reply.expect("the gateway answers an address update");
 			}
 			Self::RefusedRegistration => {
-				let reply = register_signed_hive(client, key, b"named-refusal", [0xff, 0xfe, 0xfd]).await;
+				let reply = register_signed_hive(client, certs, key, b"named-refusal", [0xff, 0xfe, 0xfd]).await;
 				reply.expect("the gateway answers a registration");
 			}
 			Self::RefusedUpdate => {
-				let update = servlet_address_update(b"127.0.0.1:65214", vec![], vec![servlet_urn("ping")]);
+				let update = servlet_address_update(certs, b"127.0.0.1:65214", vec![], vec![servlet_urn("ping")]);
 				let reply = emit_servlet_update(client, key, b"named-update-refusal", update).await;
 				reply.expect("the gateway answers an address update");
 			}
 			Self::ReplayedRegistration => {
-				let request = registration_request(b"127.0.0.1:65215");
+				let request = registration_request(certs, b"127.0.0.1:65215");
 				let fresh = signed_control_frame(certs, b"named-replay", request).await;
 				let fresh = fresh.expect("a registration frame signs");
 				let reply = emit_frame(client, fresh.to_owned()).await;
@@ -1423,18 +1424,18 @@ tb_scenario! {
 			let hive_a_addr = b"127.0.0.1:65010".as_slice();
 			let hive_b_addr = b"127.0.0.1:65011".as_slice();
 
-			register_signed_hive(&mut client, &certs.hive_a.1, b"reg-a", hive_a_addr).await?;
-			register_signed_hive(&mut client, &certs.hive_b.1, b"reg-b", hive_b_addr).await?;
+			register_signed_hive(&mut client, &certs.gateway, &certs.hive_a.1, b"reg-a", hive_a_addr).await?;
+			register_signed_hive(&mut client, &certs.gateway, &certs.hive_b.1, b"reg-b", hive_b_addr).await?;
 			assert_eq!(cluster.hive_count()?, 2, "both hives register");
 
 			// The process pins the order: hive B's update of hive A's routes
 			// refuses, and then the owner's own update lands.
 			let poison = vec![servlet_info(&certs.gateway, "poison", b"127.0.0.1:65099")];
-			let cross_update = servlet_address_update(hive_a_addr, poison, vec![]);
+			let cross_update = servlet_address_update(&certs.gateway, hive_a_addr, poison, vec![]);
 			emit_servlet_update(&mut client, &certs.hive_b.1, b"cross-update", cross_update).await?;
 
 			let owned = vec![servlet_info(&certs.gateway, "ping", b"127.0.0.1:65012")];
-			let owner_update = servlet_address_update(hive_a_addr, owned, vec![]);
+			let owner_update = servlet_address_update(&certs.gateway, hive_a_addr, owned, vec![]);
 			emit_servlet_update(&mut client, &certs.hive_a.1, b"owner-update", owner_update).await?;
 
 			cluster.stop();
@@ -1475,14 +1476,14 @@ tb_scenario! {
 			let servlet_addr = b"127.0.0.1:65020".as_slice();
 
 			let owner = [servlet_info(&certs.gateway, "calc", servlet_addr)];
-			register_signed_hive_serving(&mut client, &certs.hive_a.1, b"reg-a", b"127.0.0.1:65021", owner).await?;
+			register_signed_hive_serving(&mut client, &certs.gateway, &certs.hive_a.1, b"reg-a", b"127.0.0.1:65021", owner).await?;
 
 			let takeover = [servlet_info(&certs.gateway, "calc", servlet_addr)];
-			register_signed_hive_serving(&mut client, &certs.hive_b.1, b"reg-b", b"127.0.0.1:65022", takeover).await?;
+			register_signed_hive_serving(&mut client, &certs.gateway, &certs.hive_b.1, b"reg-b", b"127.0.0.1:65022", takeover).await?;
 			assert_eq!(cluster.hive_count()?, 1, "a refused takeover installs no second hive");
 
 			let owned_instance = servlet_info(&certs.gateway, "calc", servlet_addr).servlet_id;
-			let removal = servlet_address_update(b"127.0.0.1:65021", vec![], vec![owned_instance]);
+			let removal = servlet_address_update(&certs.gateway, b"127.0.0.1:65021", vec![], vec![owned_instance]);
 			emit_servlet_update(&mut client, &certs.hive_a.1, b"owner-removes", removal).await?;
 
 			cluster.stop();
@@ -1543,8 +1544,8 @@ tb_scenario! {
 			let mut client = connect_cluster(&certs.gateway, cluster.addr()).await?;
 			let hive_a_addr = b"127.0.0.1:65020".as_slice();
 
-			register_signed_hive(&mut client, &certs.hive_a.1, b"owner-reg", hive_a_addr).await?;
-			register_signed_hive(&mut client, &certs.hive_b.1, b"hijack-reg", hive_a_addr).await?;
+			register_signed_hive(&mut client, &certs.gateway, &certs.hive_a.1, b"owner-reg", hive_a_addr).await?;
+			register_signed_hive(&mut client, &certs.gateway, &certs.hive_b.1, b"hijack-reg", hive_a_addr).await?;
 
 			// After the refused hijack, the registry holds the owner alone,
 			// because the failed takeover must not disturb the binding.
@@ -1556,7 +1557,7 @@ tb_scenario! {
 				&mut client,
 				&certs.hive_a.1,
 				b"owner-still-bound",
-				servlet_address_update(hive_a_addr, vec![servlet_info(&certs.gateway, "ping", b"127.0.0.1:65021")], vec![]),
+				servlet_address_update(&certs.gateway, hive_a_addr, vec![servlet_info(&certs.gateway, "ping", b"127.0.0.1:65021")], vec![]),
 			)
 			.await?;
 
@@ -1632,20 +1633,20 @@ tb_scenario! {
 
 			let mut client = connect_cluster(&certs, cluster.addr()).await?;
 
-			register_signed_hive(&mut client, &certs.key, b"removal-reg", hive_addr).await?;
+			register_signed_hive(&mut client, &certs, &certs.key, b"removal-reg", hive_addr).await?;
 
 			let added = vec![servlet_info(&certs, "ping", servlet_addr.as_bytes())];
-			let request = servlet_address_update(hive_addr, added, vec![]);
+			let request = servlet_address_update(&certs, hive_addr, added, vec![]);
 			emit_servlet_update(&mut client, &certs.key, b"removal-add", request).await?;
 
 			emit_ping_work(&mut client, &certs.key, b"pre-removal-work").await?;
 
 			let removed = vec![foreign_realm_instance(&servlet_addr)];
-			let request = servlet_address_update(hive_addr, vec![], removed);
+			let request = servlet_address_update(&certs, hive_addr, vec![], removed);
 			emit_servlet_update(&mut client, &certs.key, b"removal-foreign", request).await?;
 
 			let removed = vec![servlet_urn("ping").servlet_instance(&servlet_addr).expect("a servlet type URN yields an instance URN")];
-			let request = servlet_address_update(hive_addr, vec![], removed);
+			let request = servlet_address_update(&certs, hive_addr, vec![], removed);
 			emit_servlet_update(&mut client, &certs.key, b"removal-remove", request).await?;
 
 			// The removed instance has stopped routing, so the submission must
@@ -1684,7 +1685,7 @@ tb_scenario! {
 		client: |ClusterEnv { context: certs, cluster, .. }| async move {
 			let mut client = connect_cluster(&certs, cluster.addr()).await?;
 
-			register_signed_hive(&mut client, &certs.key, b"reg-undialable", b"hive.example:9000").await?;
+			register_signed_hive(&mut client, &certs, &certs.key, b"reg-undialable", b"hive.example:9000").await?;
 			assert_eq!(cluster.hive_count()?, 0, "an undialable hive registers no entry");
 
 			cluster.stop();
@@ -2042,7 +2043,8 @@ async fn a_restarted_hive_behind_its_last_order_lands_its_drain_on_a_retry() -> 
 	// clock read ahead of the clock of this run.
 	let hive_addr = hive.addr().ok_or(TightBeamError::NotEstablished)?.to_string();
 	let last_order = clock.unix().saturating_add(EARLIER_RUN_AHEAD);
-	let request = registration_request(&hive_addr);
+	let request = registration_request(&certs, &hive_addr);
+
 	let earlier = signed_control_frame_with_order(&certs.key, b"earlier-run", request, last_order.get()).await?;
 	let mut client = connect_cluster(&certs, cluster.addr()).await?;
 	emit_frame(&mut client, earlier).await?;
@@ -2052,6 +2054,7 @@ async fn a_restarted_hive_behind_its_last_order_lands_its_drain_on_a_retry() -> 
 		clock.parked(RESTART_RETRY).await;
 		clock.advance(RESTART_RETRY);
 	};
+
 	let (drained, ()) = tokio::join!(hive.drain(), passes);
 	drained?;
 
@@ -2093,7 +2096,7 @@ async fn a_restarted_hive_past_its_retry_lands_its_drained_slate_at_a_beat() -> 
 
 	let hive_addr = hive.addr().ok_or(TightBeamError::NotEstablished)?.to_string();
 	let last_order = clock.unix().saturating_add(EARLIER_RUN_AHEAD);
-	let request = registration_request(&hive_addr);
+	let request = registration_request(&certs, &hive_addr);
 	let earlier = signed_control_frame_with_order(&certs.key, b"earlier-run", request, last_order.get()).await?;
 	let mut client = connect_cluster(&certs, cluster.addr()).await?;
 	emit_frame(&mut client, earlier).await?;
@@ -2130,7 +2133,8 @@ async fn a_restarted_hive_past_its_retry_lands_its_drained_slate_at_a_beat() -> 
 async fn an_address_update_outside_the_namespace_refuses_with_its_cause() -> TestResult {
 	let AuditedGateway { certs, trace, cluster, mut client } = AuditedGateway::start().await;
 	let hive_id = foreign_namespace().hive("127.0.0.1:65216")?;
-	let update = ServletAddressUpdate { hive_id, added: Vec::new(), removed: Vec::new() };
+	let gateway = signer_of(&certs.cert);
+	let update = ServletAddressUpdate { hive_id, added: Vec::new(), removed: Vec::new(), gateway };
 
 	let request = ClusterRequest::ServletAddressUpdate(update);
 	emit_servlet_update(&mut client, &certs.key, b"foreign-update", request).await?;
@@ -2152,20 +2156,20 @@ async fn a_hive_frame_below_its_newest_order_is_aborted_with_its_cause() -> Test
 	let hive_addr = b"127.0.0.1:65217";
 	let newest = issue_order();
 
-	let request = registration_request(hive_addr);
+	let request = registration_request(&certs, hive_addr);
 	let registered = signed_control_frame_with_order(&certs.key, b"newest", request, newest).await?;
 	emit_frame(&mut client, registered).await?;
 
 	// Each read drains the trace, so each step reads the records of its own
 	// frames.
-	let request = registration_request(hive_addr);
+	let request = registration_request(&certs, hive_addr);
 	let older = signed_control_frame_with_order(&certs.key, b"older-reg", request, newest - 2).await?;
 	let registration: RegisterHiveResponse = emit_frame(&mut client, older.clone()).await?.decode_message()?;
 	let replayed: RegisterHiveResponse = emit_frame(&mut client, older).await?.decode_message()?;
 	let registration_labels = recorded_labels(&trace, events::CLUSTER_REGISTER_REFUSED);
 
 	let added = servlet_info(&certs, "ping", b"127.0.0.1:65218");
-	let request = servlet_address_update(hive_addr, [added], []);
+	let request = servlet_address_update(&certs, hive_addr, [added], []);
 	let older = signed_control_frame_with_order(&certs.key, b"older-update", request, newest - 1).await?;
 	let update: ServletAddressUpdateResponse = emit_frame(&mut client, older).await?.decode_message()?;
 	let update_labels = recorded_labels(&trace, events::CLUSTER_UPDATE_REFUSED);

@@ -487,6 +487,9 @@ A gateway applies the registrations and address updates of one hive in the order
 - Each frame states its issue time in `metadata.order`, and the issue times of one run of a hive increase strictly.
 - The gateway refuses a frame at or below the issue time of the newest frame that it applied for the hive, with `ClusterError::StaleHiveControl`, and answers `Aborted`. A refused frame changes no route, and its signature stays recorded, so a capture of it refuses as a replay.
 - A hive issues the order of a registration before it reads its slate, and the order of a scaling update after the change lands, so a change that a slate misses takes a later order.
+- Each registration and address update names its gateway in `gateway`: the `SignerIdentifier` of the certificate that the gateway presented on the dial (CWE-294).
+  - A gateway refuses a frame that names another gateway with `ClusterError::AudienceMismatch`, before the frame spends a replay slot, and answers `PermissionDenied`.
+  - A hive signs one scaling update for each gateway.
 - A hive that a gateway answers `Aborted` keeps that gateway, and each slate announcement stamps the slate again under the notify retry policy. A hive that restarts with its clock behind its last issue time is answered `Aborted` until its clock passes that time.
 - The gateway keeps the newest issue time of a hive whose lease ends for one control freshness window, one for each signer that leaves an address, so a frame that the hive sent before it left cannot register it again. A frame older than that window fails the freshness check.
 
@@ -502,10 +505,11 @@ A gateway applies the registrations and address updates of one hive in the order
 
 A registered hive holds a `Lease`:
 
-- A registration grants the lease, and a live heartbeat renews it and clears its failure count.
+- A registration of a hive that the gateway does not hold grants the lease, and a live heartbeat renews it and clears its failure count.
+- A registration of a held hive keeps its lease and the utilization of its last live heartbeat, so a hive that registers between failed heartbeats still leaves at `max_failures`.
 - Each heartbeat waits `timeout` for its answer, and fails as `DeadlineExceeded` past it.
 - A failed heartbeat ends the lease at `max_failures` in a row, or once the hive gave no live answer for longer than `timeout`.
-- Only a registration or the end of a heartbeat moves a lease, so a hive keeps its lease while it waits for a slot.
+- Only the registration of a hive that the gateway does not hold, or the end of a heartbeat, moves a lease, so a hive keeps its lease while it waits for a slot.
 - Each hive with no heartbeat in flight waits for one of `max_concurrent` slots, and keeps its place across cycles until it takes one.
 - A heartbeat frees its slot when it ends, so a hive that never answers holds its slot for `timeout` at most. Behind such hives, a hive waits up to `timeout` for each round of `max_concurrent` slots.
 - A heartbeat settles only a registration of its address under the signer it dialed.
@@ -548,6 +552,15 @@ A spliced stream or duplex scores its route by how the route ends: an answer rei
 | `ingress`            | `None`                                                               | The servlet type that receives admitted rumors. `None` only journals and refloods                                                                                                                                                                                                                                                                            |
 | `journal`            | `MemoryGossipJournal`, 120 s retention                               | Deduplicates and retains rumors. `MemoryGossipJournal` holds its digests in memory, so a gateway that restarts admits again a rumor that it applied before, while the rumor's issue time lies inside `seen_ttl`. So does a gateway whose clock steps back by more than the retention. A durable `GossipJournal` keeps the digests across a restart (CWE-294) |
 | `admission`          | `TokenBucketAdmission`, a burst of 128 and one token back per 250 ms | The per-signer rate admission before record and reflood                                                                                                                                                                                                                                                                                                      |
+
+A publisher asks its gateway for a flood in a `GossipPublish`: the rumor, and the `SignerIdentifier` of the certificate that the gateway presented on the dial. The gateway signs the rumor as its origin, so it refuses a publish that names another gateway with `ClusterError::AudienceMismatch` and answers `PermissionDenied`. A holder of the publish then cannot make a second gateway flood the payload again under a second origin (CWE-294).
+
+A gateway relays a rumor to each flood member in a `GossipRelay`: the rumor, and the `SignerIdentifier` of the certificate that the member presented on the dial. The gateway signs one relay frame for each member. The relay frames of one flood of a rumor share one issue order of the relay clock, which is apart from the issue clock of control frames. A member checks a relay frame in this order:
+
+1. The relay frame verifies on the peer trust plane, and its signer is a flood member.
+2. The relay names this member, or the member refuses it with `ClusterError::AudienceMismatch` and answers `PermissionDenied`.
+3. The replay guard admits the frame once inside the control freshness window, in a ledger apart from the one of control frames (CWE-294).
+4. The rumor verifies under its origin. A rumor of an origin outside the trust of the member costs the relaying gateway one token of `admission`, and any other failure of the origin weakens the score of the relay.
 
 ### Work submission
 

@@ -6,7 +6,8 @@
 //! - a frame and a record under the outside AEAD and key wrap, and a refused frame that keeps its ciphertext,
 //! - a key-encryption key an outside crate holds, as an
 //!   [`EncryptingKeyProvider`] that keeps the provided `decrypt_into`,
-//! - a frame cipher an outside crate writes, as an [`Encryptor`] and a [`Decryptor`],
+//! - a frame cipher an outside crate writes, as an [`Encryptor`] and a
+//!   [`Decryptor`], which names the signer of a frame through a [`Sealer`],
 //! - a frame decryptor an outside crate writes, which opens the parts of a
 //!   [`CheckedContent`] itself and refuses a frame whose envelope carries
 //!   `unauthAttrs`,
@@ -18,7 +19,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tightbeam::asn1::GcmParameters;
+use tightbeam::asn1::{GcmParameters, Sealer, WireDer};
 use tightbeam::cms::compressed_data::CompressedData;
 use tightbeam::cms::content_info::CmsVersion;
 use tightbeam::cms::enveloped_data::{KekRecipientInfo, RecipientInfo};
@@ -51,7 +52,7 @@ use tightbeam::error::{CompressionResult, ReceivedExpectedError};
 use tightbeam::marker::MaybeSendFuture;
 use tightbeam::oids::{AES_128_GCM, AES_128_WRAP, AES_256_WRAP, DATA, ORI_KEM};
 use tightbeam::random::CryptoRngCore;
-use tightbeam::testing::{unhex, SeededStream, TestMessage};
+use tightbeam::testing::{unhex, SeededStream, TestIdentity, TestMessage};
 use tightbeam::x509::attr::Attribute;
 use tightbeam::zeroize::Zeroizing;
 use tightbeam::{compose, Frame, TightBeamError, ZeroizingBytes};
@@ -279,6 +280,7 @@ async fn a_frame_sealed_through_an_outside_kek_holder_opens_through_it() -> Test
 	let mut frame = compose! { V1: id: "outside-holder", order: 1u64, message: message.clone() }?;
 
 	frame.encrypt_with_provider::<OutsideProvider>(&holder).await?;
+
 	// The open leaves the message in the frame, which the test reads, so its
 	// record drops here.
 	let _opened = frame.decrypt_with_provider::<OutsideProvider>(&holder).await?;
@@ -356,13 +358,14 @@ impl Encryptor<Aes128GcmOid> for OutsideFrameCipher {
 		&self,
 		content: impl Into<Vec<u8>>,
 		content_type: Option<ObjectIdentifier>,
+		auth_attrs: impl IntoIterator<Item = Attribute>,
 		rng: Option<&mut dyn CryptoRngCore>,
 	) -> Result<AuthEnvelopedData, TightBeamError> {
 		let kek = Kek::from(&self.kek);
 		let recipient = Recipient::Kek { kek, key_identifier: OUTSIDE_KEY_IDENTIFIER };
 		let content_type = content_type.unwrap_or(DATA);
 
-		let sealed = AuthEnvelopedData::seal::<OutsideProvider>(recipient, content_type, content, [], rng);
+		let sealed = AuthEnvelopedData::seal::<OutsideProvider>(recipient, content_type, content, auth_attrs, rng);
 		Ok(sealed?)
 	}
 }
@@ -458,6 +461,31 @@ tightbeam::tb_cases! {
 	}
 }
 
+/// A frame that the outside cipher seals through the install steps names the
+/// party that signs it through [`Sealer`], so the signature of that party
+/// attaches, and the frame decodes and opens.
+#[tokio::test]
+async fn an_outside_cipher_names_the_signer_of_a_frame_that_it_seals() -> TestResult {
+	let identity = TestIdentity::insecure_fixed();
+	let plain = compose! { V1: id: "outside-sealer", order: 1u64, message: outside_message() }?;
+
+	// 1. Seal the body with the attribute that names the signer.
+	let sealer = Sealer::new(identity.signer_identifier()).attribute()?;
+	let cipher = OutsideFrameCipher::fixed();
+	let mut envelope = cipher.encrypt_content(plain.message(), None, [sealer], None)?;
+	let ciphertext = envelope.auth_encrypted_content_info.encrypted_content.take();
+	let ciphertext = ciphertext.ok_or(TightBeamError::MissingEncryptionInfo)?;
+
+	// 2. Install the envelope, then sign.
+	let mut sealed = plain.with_confidentiality(WireDer::new(envelope)?, ciphertext.as_bytes())?;
+	sealed.sign_with_provider(&identity).await?;
+
+	let decoded = Frame::from_der(&sealed.to_der()?)?;
+	let opened: TestMessage = decoded.decrypt(&cipher, None).await?;
+	assert_eq!(opened, outside_message());
+	Ok(())
+}
+
 /// The attribute that [`UnauthenticatedAttributeCipher`] attaches, under an
 /// arc of the outside crate.
 const OUTSIDE_UNAUTHENTICATED_ATTRIBUTE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.3.14");
@@ -472,9 +500,10 @@ impl Encryptor<Aes128GcmOid> for UnauthenticatedAttributeCipher {
 		&self,
 		content: impl Into<Vec<u8>>,
 		content_type: Option<ObjectIdentifier>,
+		auth_attrs: impl IntoIterator<Item = Attribute>,
 		rng: Option<&mut dyn CryptoRngCore>,
 	) -> Result<AuthEnvelopedData, TightBeamError> {
-		let mut sealed = self.0.encrypt_content(content, content_type, rng)?;
+		let mut sealed = self.0.encrypt_content(content, content_type, auth_attrs, rng)?;
 		let values = SetOfVec::try_from(vec![Any::encode_from(&Null)?])?;
 		let attribute = Attribute { oid: OUTSIDE_UNAUTHENTICATED_ATTRIBUTE, values };
 		sealed.unauth_attrs = Some(SetOfVec::try_from(vec![attribute])?);
