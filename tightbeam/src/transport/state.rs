@@ -59,14 +59,14 @@ use crate::transport::handshake::negotiation::TransportOffer;
 	any(feature = "transport-cms", feature = "transport-hpke")
 ))]
 use crate::transport::handshake::receipt::{ReceiptApprover, SessionObserver};
+#[cfg(mux_rekey)]
+use crate::transport::handshake::EpochMaterials;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::transport::handshake::{
-	BoxedServerHandshake, HandshakeMessage, HandshakeProvider, ServerIdentity, ValidatorChain,
+	BoxedServerHandshake, HandshakeError, HandshakeMessage, HandshakeProvider, ServerIdentity, ValidatorChain,
 };
 #[cfg(feature = "transport-cms")]
 use crate::transport::handshake::{CmsIdentityPair, ProvisionedTrust};
-#[cfg(mux_rekey)]
-use crate::transport::handshake::{EpochMaterials, HandshakeError};
 #[cfg(mux_rekey)]
 use crate::transport::rekey::{RekeyDriver, Renewal};
 
@@ -999,8 +999,7 @@ impl<P: CryptoProvider> SessionState<P> {
 			return Ok(None);
 		};
 
-		let reference = receipt.receipt().clone();
-		let driver = admitted.driver(epoch, reference);
+		let driver = admitted.driver(epoch, Arc::clone(&receipt));
 		Ok(Some((driver, receipt)))
 	}
 }
@@ -1243,9 +1242,28 @@ impl<P: CryptoProvider> EncryptionConfig<P> {
 		policy && !self.trusts_a_server()
 	}
 
+	/// Checks this provisioning against the dialer rule, and each identity it
+	/// presents against the key purpose of its role.
+	///
+	/// [`DialableEncryption::new`] runs it, and a pool that keeps a refused
+	/// provisioning runs it by borrow on each dial to return the refusal.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::check_dial_permitted`].
+	/// - [`TransportError::HandshakeError`] -- an identity names a key purpose
+	///   other than its role's, or its extended key usage fails to decode.
+	pub(crate) fn check_dialable(&self) -> TransportResult<()> {
+		self.check_dial_permitted()?;
+		#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+		self.admit_own_identities().map_err(HandshakeError::from)?;
+
+		Ok(())
+	}
+
 	/// Refuses this provisioning when an identity it presents names a key
-	/// purpose other than its role's (RFC 5280 §4.2.1.12). It runs once, in
-	/// [`DialableEncryption::new`].
+	/// purpose other than its role's (RFC 5280 §4.2.1.12). It runs in
+	/// [`Self::check_dialable`].
 	///
 	/// # Errors
 	///

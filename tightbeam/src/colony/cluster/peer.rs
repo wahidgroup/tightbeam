@@ -10,7 +10,7 @@ use super::{
 };
 use crate::clock::UnixMillis;
 use crate::colony::protocol::IssuedAt;
-use crate::colony::protocol::PeerAdvertisement;
+use crate::colony::protocol::PeerAdvertisementRef;
 use crate::colony::urn::ColonyNamespace;
 use crate::colony::urn::ColonyResource;
 use crate::colony::work::LentWork;
@@ -237,7 +237,7 @@ impl AdmittedPeerAd {
 	/// [`TrustPlanes::peer_identity`]: super::TrustPlanes::peer_identity
 	pub(crate) fn admit(
 		verified: &VerifiedControlFrame<'_>,
-		ad: &PeerAdvertisement,
+		ad: &PeerAdvertisementRef<'_>,
 		conf: &ClusterConfig,
 	) -> Result<Self, TransitStatus> {
 		if !matches!(verified.party(), Party::Peer) {
@@ -258,7 +258,8 @@ impl AdmittedPeerAd {
 		};
 		flood.member(signer_cert)?;
 
-		let dial = peer_advertisement_wire_ok(&ad.gateway_addr, &ad.advertised_types, &conf.namespace, &conf.peer)?;
+		let dial =
+			peer_advertisement_wire_ok(ad.gateway_addr.as_bytes(), &ad.advertised_types, &conf.namespace, &conf.peer)?;
 
 		// Routes carry the admitted socket itself, so a later lookup by
 		// address finds them whatever the peer wrote on the wire.

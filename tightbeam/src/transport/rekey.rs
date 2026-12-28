@@ -59,10 +59,9 @@ use std::sync::Arc;
 
 use futures::lock::Mutex as FuturesMutex;
 
-use crate::cms::signed_data::SignedData;
 use crate::crypto::aead::{RecvCipher, SendCipher, SessionKeys};
 use crate::crypto::exchange::{KeyExchange, KeyShare};
-use crate::crypto::sign::{Signed, SigningIdentity};
+use crate::crypto::sign::SigningIdentity;
 use crate::crypto::x509::{PeerCertificate, Signing};
 use crate::der::asn1::{ObjectIdentifier, OctetString};
 use crate::der::Encode;
@@ -70,10 +69,11 @@ use crate::marker::{MaybeSend, MaybeSendFuture};
 use crate::random::{generate_nonce, OsRng};
 use crate::transport::envelopes::{MuxRekeyAckPackage, MuxRekeyRequestPackage, MuxRekeyResponsePackage};
 use crate::transport::handshake::negotiation::TransportAuthorizer;
+use crate::transport::handshake::primitives::transcript::Transcript;
 use crate::transport::handshake::primitives::RandomsSalt;
 use crate::transport::handshake::receipt::ReceiptArtifact;
 use crate::transport::handshake::receipt::{
-	ReceiptApprover, ReceiptRole, SessionObserver, SessionOutcome, SessionReceipt, StoredReceipt,
+	IssuedReceipt, ReceiptApprover, ReceiptRole, SessionObserver, SessionOutcome, SessionReceipt, StoredReceipt,
 };
 use crate::transport::handshake::{
 	ClientShare, Distinct, EpochMaterials, EpochSecret, Exchange, HandshakeError, HandshakeOctets, HandshakeProvider,
@@ -85,7 +85,7 @@ use crate::transport::handshake::{
 /// Both roles hold one, and it carries:
 ///
 /// - the epoch secret chain,
-/// - the initial receipt terms, which are the credit-match reference,
+/// - the dual-signed receipt of the session, whose terms are the credit-match reference,
 /// - the local signing identity, and
 /// - the [`RekeyPeer`] the session recorded, whose signing key verifies the peer's receipt signatures.
 ///
@@ -96,7 +96,7 @@ where
 	P: HandshakeProvider,
 {
 	epoch: EpochMaterials,
-	reference: SessionReceipt,
+	reference: Arc<StoredReceipt>,
 	identity: SigningIdentity,
 	peer: RekeyPeer<P>,
 }
@@ -185,7 +185,7 @@ where
 	/// Materials for a session whose recorded peer is `peer`.
 	pub(crate) fn new(
 		epoch: EpochMaterials,
-		reference: SessionReceipt,
+		reference: Arc<StoredReceipt>,
 		identity: SigningIdentity,
 		peer: RekeyPeer<P>,
 	) -> Self {
@@ -198,14 +198,17 @@ where
 	}
 }
 
-/// The client randomness, the request DER, and the client's rekey ephemeral,
-/// held between the request and the server's response.
+/// The client randomness, the running digest of the exchange, and the
+/// client's rekey ephemeral, held between the request and the server's
+/// response.
 struct PendingRenewal<P>
 where
 	P: HandshakeProvider,
 {
 	client_random: [u8; 32],
-	request_der: Vec<u8>,
+	/// The running digest of the exchange, open over the chain hash and the
+	/// request as it was sent.
+	exchange: Transcript<P::Digest>,
 	/// The pending half of the exchange of this renewal. It is boxed, so a
 	/// move copies a pointer, and it wipes in place where the box drops.
 	ephemeral: Box<<Exchange<P> as KeyExchange>::Pending>,
@@ -264,8 +267,10 @@ where
 		let ephemeral = Box::new(pending);
 
 		let request = MuxRekeyRequestPackage::new(client_random, client_share.to_octets())?;
-		let request_der = request.to_der()?;
-		self.pending = Some(PendingRenewal { client_random, request_der, ephemeral });
+		let mut exchange = self.materials.epoch.exchange::<P::Digest>();
+		exchange.append_der(&request)?;
+
+		self.pending = Some(PendingRenewal { client_random, exchange, ephemeral });
 		Ok(request)
 	}
 
@@ -289,7 +294,7 @@ where
 		response: MuxRekeyResponsePackage,
 	) -> Result<(MuxRekeyAckPackage, EpochInstall), HandshakeError> {
 		let pending = self.pending.take().ok_or(HandshakeError::InvalidState)?;
-		let PendingRenewal { client_random, request_der, ephemeral } = pending;
+		let PendingRenewal { client_random, mut exchange, ephemeral } = pending;
 		let response_der = response.to_der()?;
 		let MuxRekeyResponsePackage { server_random, server_ephemeral: server_octets, epoch_receipt } = response;
 		let server_random = server_random.to_32_byte_array()?;
@@ -297,14 +302,15 @@ where
 		let artifact = *epoch_receipt;
 
 		let receipt = artifact.receipt()?;
+		let body = artifact.body()?;
 		let server_role = ReceiptRole::Server;
 		let server_signer = artifact.signer_for_role(server_role)?.ok_or(HandshakeError::ReceiptMissing)?;
-		receipt.verify_signer::<P>(server_signer, server_role, &self.materials.peer.signing)?;
+		body.verify_signer::<P>(server_signer, server_role, &self.materials.peer.signing)?;
 
 		let epoch = &self.materials.epoch;
-		let challenge_hash = epoch.exchange_pin::<P::Digest>(&request_der, &server_random, server_octets.as_bytes())?;
-		let reference_budgets = self.materials.reference.budgets;
-		let reference_unit = self.materials.reference.credit_unit;
+		let challenge_hash = exchange.exchange_pin(&server_random, server_octets.as_bytes())?;
+		let reference_budgets = self.materials.reference.receipt().budgets;
+		let reference_unit = self.materials.reference.receipt().credit_unit;
 
 		receipt.verify_terms(&challenge_hash, reference_budgets, reference_unit)?;
 
@@ -324,7 +330,7 @@ where
 		let answer = receipt.approve(self.approver.as_deref()).await?;
 		let answer_bytes = answer.as_ref().map(OctetString::as_bytes);
 		let identity = &self.materials.identity;
-		let countersignature = receipt.countersign(answer_bytes, identity).await?;
+		let countersignature = body.countersign(answer_bytes, identity).await?;
 
 		// The countersignature has two owners: the retained artifact and the
 		// ack DER. The artifact holds its own copy of the client's certificate,
@@ -334,10 +340,12 @@ where
 		let stored = StoredReceipt::try_from(completed)?;
 
 		let ack = MuxRekeyAckPackage::new(Some(signer));
-		let ack_der = ack.to_der()?;
-		let epoch = &mut self.materials.epoch;
-		let next_hash = epoch.advanced::<P::Digest>(&request_der, &response_der, &ack_der)?;
 
+		exchange.append(&response_der)?;
+		exchange.append_der(&ack)?;
+
+		let epoch = &mut self.materials.epoch;
+		let next_hash = exchange.seal()?;
 		let rotated = epoch.install::<P>(next_secret, salt.as_kdf_salt()?, next_hash)?;
 		let (send_cipher, recv_cipher) = SessionKeys::for_client(rotated).into_parts();
 
@@ -346,16 +354,20 @@ where
 	}
 }
 
-/// The receipt, the artifact, the randoms, the exchange DERs, and the next
-/// epoch secret, held between the response and the client's acknowledgement.
+/// The issued receipt, the randoms, the running digest of the exchange, and
+/// the next epoch secret, held between the response and the client's
+/// acknowledgement.
 ///
 /// The server answers the exchange on the request, which spends its private
 /// half there, so the derived secret waits here.
-struct PendingSettlement {
-	receipt: SessionReceipt,
-	artifact: Signed<SignedData>,
-	request_der: Vec<u8>,
-	response_der: Vec<u8>,
+struct PendingSettlement<P>
+where
+	P: HandshakeProvider,
+{
+	issued: IssuedReceipt,
+	/// The running digest of the exchange, open over the chain hash, the
+	/// request as it arrived, and the response as it was sent.
+	exchange: Transcript<P::Digest>,
 	client_random: [u8; 32],
 	server_random: [u8; 32],
 	/// The secret the acknowledgement installs, once the client's
@@ -376,7 +388,7 @@ where
 	materials: RekeyMaterials<P>,
 	authorizer: Option<Arc<dyn TransportAuthorizer>>,
 	observer: Option<Arc<dyn SessionObserver>>,
-	pending: Option<PendingSettlement>,
+	pending: Option<PendingSettlement<P>>,
 }
 
 impl<P> ServerRekey<P>
@@ -445,20 +457,22 @@ where
 
 		// The pin covers the leg as the response carries it.
 		let server_octets = response.server_ephemeral.as_bytes();
-		let challenge_hash = epoch.exchange_pin::<P::Digest>(&request_der, &server_random, server_octets)?;
+		let mut exchange = epoch.exchange::<P::Digest>();
+		exchange.append(&request_der)?;
 
+		let challenge_hash = exchange.exchange_pin(&server_random, server_octets)?;
 		let challenge = match self.authorizer.as_deref() {
 			Some(authorizer) => {
-				let renewal = authorizer.challenge_renewal(&self.materials.reference).await;
+				let renewal = authorizer.challenge_renewal(self.materials.reference.receipt()).await;
 				renewal.map_err(|refusal| HandshakeError::SettlementRejected { code: refusal.code })?
 			}
 			None => None,
 		};
 
-		let (receipt, artifact) = SessionReceipt::issue(
+		let issued = SessionReceipt::issue(
 			challenge_hash,
-			self.materials.reference.budgets,
-			self.materials.reference.credit_unit,
+			self.materials.reference.receipt().budgets,
+			self.materials.reference.receipt().credit_unit,
 			challenge,
 			&self.materials.identity,
 		)
@@ -467,18 +481,10 @@ where
 		// The artifact has two owners by design. The response encodes this copy
 		// in DER and drops it, and the retained artifact absorbs the client
 		// SignerInfo at settlement.
-		response.epoch_receipt = Some(Box::new(artifact.clone()));
-		let response_der = response.to_der()?;
-		let pending = PendingSettlement {
-			receipt,
-			artifact,
-			request_der,
-			response_der,
-			client_random,
-			server_random,
-			next_secret,
-		};
+		response.epoch_receipt = Some(Box::new(issued.artifact().clone()));
+		exchange.append_der(&response)?;
 
+		let pending = PendingSettlement { issued, exchange, client_random, server_random, next_secret };
 		self.pending = Some(pending);
 		Ok(RequestAnswer::Issued(response))
 	}
@@ -511,22 +517,23 @@ where
 		let countersignature_der = countersignature.as_ref().map(Encode::to_der).transpose()?;
 
 		let (verdict, ancillary_response, countersigner) = pending
-			.receipt
+			.issued
 			.settle_ack::<P>(countersignature, &self.materials.peer.signing, self.authorizer.as_deref())
 			.await?;
 
 		// A verified countersignature completes the artifact, beside the
 		// client's certificate it verified under. A failed one leaves the
 		// artifact as it is, and its DER remains in the outcome as evidence.
+		let (receipt, artifact) = pending.issued.into_parts();
 		let artifact = match countersigner {
-			Some(countersigner) => pending.artifact.with_certified_signer(countersigner)?,
-			None => pending.artifact,
+			Some(countersigner) => artifact.with_certified_signer(countersigner)?,
+			None => artifact,
 		};
 
 		let countersignature_octet = countersignature_der.map(OctetString::new).transpose()?;
 		let client_certificate = Some(Arc::clone(self.materials.peer.signing.certificate()));
 		let outcome = SessionOutcome {
-			receipt: pending.receipt,
+			receipt,
 			artifact,
 			countersignature: countersignature_octet,
 			ancillary_response,
@@ -538,7 +545,10 @@ where
 		let (stored, rejection) = settled.installable();
 
 		let epoch = &mut self.materials.epoch;
-		let next_hash = epoch.advanced::<P::Digest>(&pending.request_der, &pending.response_der, &ack_der)?;
+		let mut exchange = pending.exchange;
+		exchange.append(&ack_der)?;
+
+		let next_hash = exchange.seal()?;
 		let salt = RandomsSalt::new(&pending.client_random, &pending.server_random);
 		let rotated = epoch.install::<P>(pending.next_secret, salt.as_kdf_salt()?, next_hash)?;
 		let (send_cipher, recv_cipher) = SessionKeys::for_server(rotated).into_parts();
@@ -823,7 +833,7 @@ impl<P: HandshakeProvider> Renewal<P> {
 impl<P: HandshakeProvider> AdmittedRenewal<P> {
 	/// The rekey driver of this role over the session's `epoch` and the terms
 	/// of its `reference` receipt.
-	pub(crate) fn driver(self, epoch: EpochMaterials, reference: SessionReceipt) -> RekeyDriver {
+	pub(crate) fn driver(self, epoch: EpochMaterials, reference: Arc<StoredReceipt>) -> RekeyDriver {
 		let Self { identity, peer, hooks } = self;
 		let materials = RekeyMaterials::new(epoch, reference, identity, peer);
 		hooks.driver(materials)
@@ -1025,10 +1035,13 @@ mod tests {
 		signer: &SigningIdentity,
 	) -> MuxRekeyResponsePackage {
 		let request_der = request.to_der().expect("a rekey request encodes");
-		let pin = sample_epoch().exchange_pin::<Sha3_256>(request_der, &SAMPLE_SERVER_RANDOM, &point);
+		let mut exchange = sample_epoch().exchange::<Sha3_256>();
+		exchange.append(request_der).expect("an open exchange takes the request");
+
+		let pin = exchange.exchange_pin(&SAMPLE_SERVER_RANDOM, &point);
 		let pin = pin.expect("the sample epoch pins a request and a share");
 		let issuing = SessionReceipt::issue(pin, SAMPLE_BUDGETS, SAMPLE_CREDIT_UNIT, None, signer);
-		let (_receipt, artifact) = issuing.await.expect("the server signs the receipt");
+		let (_receipt, artifact) = issuing.await.expect("the server signs the receipt").into_parts();
 
 		let response = MuxRekeyResponsePackage::new(SAMPLE_SERVER_RANDOM, point, Some(artifact));
 		response.expect("a response of a share of the house width forms")
@@ -1306,10 +1319,11 @@ mod tests {
 		client.process_response(response).await.map(|_| ())?;
 
 		// A replay targets the advanced chain, where the pin fails to match.
-		let request_der = request.to_der()?;
-		let ephemeral = Box::new(ephemeral(0x51));
+		let mut exchange = client.materials.epoch.exchange();
+		exchange.append_der(&request)?;
 
-		client.pending = Some(PendingRenewal { client_random: [3u8; 32], request_der, ephemeral });
+		let ephemeral = Box::new(ephemeral(0x51));
+		client.pending = Some(PendingRenewal { client_random: [3u8; 32], exchange, ephemeral });
 
 		let replayed = client.process_response(replay).await;
 		assert!(matches!(replayed, Err(HandshakeError::ReceiptMismatch)));
@@ -1327,7 +1341,7 @@ mod tests {
 
 		let signer = &server_identity.signing;
 		let issue = SessionReceipt::issue(sample_chain_root(), SAMPLE_BUDGETS, SAMPLE_CREDIT_UNIT, None, signer);
-		let (_, handshake_receipt) = issue.await?;
+		let (_, handshake_receipt) = issue.await?.into_parts();
 		let swapped = MuxRekeyResponsePackage { epoch_receipt: Some(Box::new(handshake_receipt)), ..response };
 
 		let refused = client.process_response(swapped).await;
@@ -1350,12 +1364,11 @@ mod tests {
 	async fn foreign_countersignature_fails_closed() -> TestResult {
 		let Renewal { mut client, mut server, response, .. } = renewal().await;
 		let epoch_receipt = response.epoch_receipt().ok_or(HandshakeError::ReceiptMissing)?;
-		let receipt = epoch_receipt.receipt()?;
+		let intruder = test_identity(0x23);
+		let forged = epoch_receipt.body()?.countersign(None, &intruder.signing).await?;
 
 		client.process_response(response).await.map(|_| ())?;
 
-		let intruder = test_identity(0x23);
-		let forged = receipt.countersign(None, &intruder.signing).await?;
 		let foreign_ack = MuxRekeyAckPackage::new(Some(forged.signer().to_owned()));
 		let foreign = server.process_ack(foreign_ack).await;
 		assert!(matches!(foreign, Err(HandshakeError::SignatureVerificationFailed)));
@@ -1721,8 +1734,9 @@ mod tests {
 	/// on any thread.
 	fn dual_signed_receipt(server: &SigningIdentity, client: &SigningIdentity) -> StoredReceipt {
 		let issuing = SessionReceipt::issue(sample_chain_root(), SAMPLE_BUDGETS, SAMPLE_CREDIT_UNIT, None, server);
-		let (receipt, artifact) = rt::block_on(issuing).expect("the server signs the receipt");
-		let countersignature = rt::block_on(receipt.countersign(None, client)).expect("the client countersigns");
+		let (_, artifact) = rt::block_on(issuing).expect("the server signs the receipt").into_parts();
+		let body = artifact.body().expect("the artifact carries the receipt body");
+		let countersignature = rt::block_on(body.countersign(None, client)).expect("the client countersigns");
 
 		let completed = artifact.with_certified_signer(countersignature);
 		StoredReceipt::try_from(completed.expect("the receipt joins")).expect("the receipt is complete")

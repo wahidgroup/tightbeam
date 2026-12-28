@@ -14,7 +14,7 @@ use crate::basis_points::BasisPoints;
 use crate::clock::{Clock, MonotonicInstant, UnixMillis};
 use crate::colony::cluster::{FreshnessWindow, PruneClock};
 use crate::colony::hive::runtime::{InsertRefusal, RemoveRefusal};
-use crate::colony::protocol::{AcceptedRecord, ClusterCommand, ClusterCommandResponse, IssuedAt, ReplyShape};
+use crate::colony::protocol::{AcceptedRecord, ClusterCommand, CommandAnswer, IssuedAt, ReplyShape};
 use crate::crypto::sign::VerifiedSignature;
 use crate::crypto::x509::store::{CertificateTrust, TrustVerification};
 use crate::crypto::x509::{CanonicalKey, KeyCurves, KeyList, KeyListError};
@@ -271,7 +271,7 @@ pub const REPLAY_GUARD_CAPACITY: usize = 1024;
 
 /// The recorded signatures of each signer, each with the instant its frame
 /// states.
-type SignerPartitions = HashMap<Arc<[u8]>, HashMap<VerifiedSignature, UnixMillis>>;
+type SignerPartitions = HashMap<Arc<[u8]>, HashMap<Arc<VerifiedSignature>, UnixMillis>>;
 
 /// The recorded signatures, partitioned by signer and indexed by signature,
 /// beside the clock that they expire on.
@@ -283,7 +283,7 @@ type SignerPartitions = HashMap<Arc<[u8]>, HashMap<VerifiedSignature, UnixMillis
 #[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
 struct SeenSignatures {
 	partitions: SignerPartitions,
-	owner: HashMap<VerifiedSignature, Arc<[u8]>>,
+	owner: HashMap<Arc<VerifiedSignature>, Arc<[u8]>>,
 	/// The clock that the records expire on, by the rules of [`PruneClock`].
 	/// One lock holds the records and the clock, so each prune and each
 	/// verdict reads one clock.
@@ -386,15 +386,17 @@ impl SeenSignatures {
 
 	/// Records `signature` of `signer`, whose frame states `order`. The
 	/// partition and the owner index share one allocation of the signer,
-	/// which is the key of its partition once the signer holds one.
+	/// which is the key of its partition once the signer holds one, and one
+	/// allocation of the signature.
 	fn record(&mut self, signer: impl AsRef<[u8]>, signature: &VerifiedSignature, order: UnixMillis) {
 		let signer = signer.as_ref();
 		let held = self.partitions.get_key_value(signer).map(|(held, _)| Arc::clone(held));
 		let shared = held.unwrap_or_else(|| Arc::from(signer));
+		let signature = Arc::new(signature.clone());
 		let partition = self.partitions.entry(Arc::clone(&shared)).or_default();
-		partition.insert(signature.clone(), order);
+		partition.insert(Arc::clone(&signature), order);
 
-		self.owner.insert(signature.clone(), shared);
+		self.owner.insert(signature, shared);
 	}
 
 	fn forget(&mut self, signature: &VerifiedSignature) {
@@ -472,7 +474,7 @@ impl ReplayGuard {
 impl SeenSignatures {
 	/// The admitted signatures of `signer` and the order of each, which the
 	/// replay guard model reads.
-	pub fn partition(&self, signer: impl AsRef<[u8]>) -> Option<&HashMap<VerifiedSignature, UnixMillis>> {
+	pub fn partition(&self, signer: impl AsRef<[u8]>) -> Option<&HashMap<Arc<VerifiedSignature>, UnixMillis>> {
 		self.partitions.get(signer.as_ref())
 	}
 }
@@ -781,8 +783,8 @@ impl AdmittedCommand {
 		&self.frame
 	}
 
-	/// Answers this command, which the hive carried out, with `response` in
-	/// the shape its body names.
+	/// Answers this command, which the hive carried out, with `answer` in the
+	/// shape its body names.
 	///
 	/// A spawn or a stop changes a servlet, so its record goes on `audit`
 	/// ahead of the reply, as [`ClusterCommand::accepted`] names it.
@@ -794,14 +796,14 @@ impl AdmittedCommand {
 	/// - [`TightBeamError`] -- the runtime fault model injects a fault at the acceptance event.
 	pub(crate) fn reply(
 		&self,
-		response: ClusterCommandResponse,
+		answer: impl CommandAnswer,
 		audit: &CommandAudit<'_>,
 	) -> Result<Option<Frame>, TightBeamError> {
-		if let Some(record) = self.body.accepted(&response) {
+		if let Some(record) = self.body.accepted(&answer) {
 			audit.accepted(&record)?;
 		}
 
-		self.body.reply_shape().reply(self.frame.metadata().id(), response)
+		self.body.reply_shape().lent_reply(self.frame.metadata().id(), &answer)
 	}
 
 	/// Refuses this command in the shape its body names, and records the

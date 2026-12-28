@@ -81,7 +81,7 @@ use crate::crypto::secret::SecretSlice;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::crypto::sign::SignedDataSigners;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use crate::crypto::subtle::ConstantTimeEq;
+use crate::crypto::subtle::{Choice, ConstantTimeEq};
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::der::asn1::{ObjectIdentifier, OctetStringRef};
 #[cfg(mux_rekey)]
@@ -106,10 +106,10 @@ use crate::transport::handshake::negotiation::{MuxSettings, RunnableProfile};
 use crate::transport::handshake::peer::PeerIdentity;
 #[cfg(mux_rekey)]
 use crate::transport::handshake::primitives::multi_input_kdf;
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use crate::transport::handshake::primitives::transcript::DigestOutput;
 #[cfg(mux_rekey)]
 use crate::transport::handshake::primitives::transcript::Transcript;
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+use crate::transport::handshake::primitives::transcript::{DigestOutput, MAX_DIGEST_OUTPUT_LEN};
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::transport::handshake::primitives::KdfInfo;
 #[cfg(feature = "transport-hpke")]
@@ -559,23 +559,31 @@ impl SecretSeal {
 	/// - [`HandshakeError::SealedFrame`] -- the length runs past the end of the
 	///   frame, a padding byte is non-zero, or the frame length differs from
 	///   the padded length of its plaintext.
-	fn unframe(self, framed: &[u8]) -> Result<SecretSlice<u8>, HandshakeError> {
+	fn unframe(self, mut framed: SecretSlice<u8>) -> Result<SecretSlice<u8>, HandshakeError> {
 		let Some(padding) = self.padding() else {
-			return Ok(SecretSlice::from(framed.to_vec()));
+			return Ok(framed);
 		};
 
-		let prefixed = framed.split_first_chunk::<FRAME_LENGTH_SIZE>();
-		let (prefix, rest) = prefixed.ok_or(HandshakeError::SealedFrame)?;
-		let length = usize::from(u16::from_be_bytes(*prefix));
-		let (plaintext, pad) = rest.split_at_checked(length).ok_or(HandshakeError::SealedFrame)?;
+		framed.with_mut(|framed| -> Result<(), HandshakeError> {
+			let prefixed = framed.split_first_chunk::<FRAME_LENGTH_SIZE>();
+			let (prefix, rest) = prefixed.ok_or(HandshakeError::SealedFrame)?;
+			let length = usize::from(u16::from_be_bytes(*prefix));
+			let pad = rest.get(length..).ok_or(HandshakeError::SealedFrame)?;
 
-		let padded = pad.iter().all(|byte| *byte == 0);
-		let conforming = padding.padded_len(length) == Some(framed.len());
-		if !padded || !conforming {
-			return Err(HandshakeError::SealedFrame);
-		}
+			let padded = pad.iter().all(|byte| *byte == 0);
+			let conforming = padding.padded_len(length) == Some(framed.len());
+			if !padded || !conforming {
+				return Err(HandshakeError::SealedFrame);
+			}
 
-		Ok(SecretSlice::from(plaintext.to_vec()))
+			// The plaintext moves to the front of the buffer it opened in, and
+			// the wipe of that buffer on drop covers the bytes past its end.
+			framed.copy_within(FRAME_LENGTH_SIZE.., 0);
+			framed.truncate(length);
+			Ok(())
+		})?;
+
+		Ok(framed)
 	}
 }
 
@@ -608,6 +616,56 @@ impl Padding {
 		let step = self.step.get();
 		let stepped = framed.div_ceil(step).checked_mul(step)?;
 		Some(stepped.max(self.floor))
+	}
+}
+
+/// The widest `kekid` of a seal: the longer purpose domain, then the widest
+/// transcript hash.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+const KEY_IDENTIFIER_CAPACITY: usize = {
+	let ack = SecretSeal::Ack.domain().len();
+	let closing = SecretSeal::Closing.domain().len();
+	let domain = if ack > closing {
+		ack
+	} else {
+		closing
+	};
+
+	domain + MAX_DIGEST_OUTPUT_LEN
+};
+
+/// The `kekid` of one seal on the stack: the domain of its purpose, then the
+/// transcript hash.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+struct KeyIdentifier {
+	octets: [u8; KEY_IDENTIFIER_CAPACITY],
+	len: usize,
+}
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl KeyIdentifier {
+	/// Lays the domain of `purpose` ahead of `transcript_hash`.
+	fn new(purpose: SecretSeal, transcript_hash: &TranscriptHash) -> Self {
+		let domain = purpose.domain();
+		let hash = transcript_hash.as_bytes();
+		let mut octets = [0u8; KEY_IDENTIFIER_CAPACITY];
+		for (slot, octet) in octets.iter_mut().zip(domain.iter().chain(hash)) {
+			*slot = *octet;
+		}
+
+		// The capacity holds the longer domain and the widest hash, so every
+		// octet lands and the sum is the length.
+		let len = domain.len().saturating_add(hash.len());
+		Self { octets, len }
+	}
+
+	/// The identifier octets.
+	#[expect(
+		clippy::indexing_slicing,
+		reason = "`new` holds `len` within the capacity of `octets`"
+	)]
+	fn as_bytes(&self) -> &[u8] {
+		&self.octets[..self.len]
 	}
 }
 
@@ -667,7 +725,7 @@ impl<P: HandshakeProvider> Sealer<P> {
 		let mut framed = self.purpose.frame(plaintext)?;
 		let transcript = self.transcript_hash.attribute()?;
 		let key_identifier = self.key_identifier();
-		let recipient = Recipient::Kek { kek: self.kek.kek(), key_identifier: &key_identifier };
+		let recipient = Recipient::Kek { kek: self.kek.kek(), key_identifier: key_identifier.as_bytes() };
 
 		let content = core::mem::take(&mut *framed);
 		let sealed = AuthEnvelopedData::seal::<P>(recipient, content_type, content, [transcript], None);
@@ -699,12 +757,12 @@ impl<P: HandshakeProvider> Sealer<P> {
 		// 1. Refuse another transcript before the content decrypts.
 		self.refuse_unbound(envelope.auth_attrs.as_ref())?;
 		let key_identifier = self.key_identifier();
-		let opener = Opener::Kek { kek: self.kek.kek(), key_identifier: &key_identifier };
+		let opener = Opener::Kek { kek: self.kek.kek(), key_identifier: key_identifier.as_bytes() };
 
 		// 2. Open the content under the tag, which covers the attributes.
 		let opened = envelope.open::<P>(&der, &opener, content_type).await;
 		let opened = opened.map_err(|error| self.purpose.refusal(error))?;
-		opened.with(|framed| self.purpose.unframe(framed))
+		self.purpose.unframe(opened)
 	}
 
 	/// What an outside CMS reader opens the seal of `plaintext` with: the
@@ -714,13 +772,13 @@ impl<P: HandshakeProvider> Sealer<P> {
 	pub(crate) fn kek_opening(&self, plaintext: &[u8]) -> crate::testing::fixtures::KekOpening {
 		let framed = self.purpose.frame(plaintext).expect("the plaintext fits its frame");
 		let kek = self.kek.kek().as_array().to_vec();
-		crate::testing::fixtures::KekOpening::new(kek, self.key_identifier(), framed.to_vec())
+		crate::testing::fixtures::KekOpening::new(kek, self.key_identifier().as_bytes(), framed.to_vec())
 	}
 
 	/// The `kekid` of this seal: the purpose's domain, then the transcript
 	/// hash.
-	fn key_identifier(&self) -> Vec<u8> {
-		[self.purpose.domain(), self.transcript_hash.as_bytes()].concat()
+	fn key_identifier(&self) -> KeyIdentifier {
+		KeyIdentifier::new(self.purpose, &self.transcript_hash)
 	}
 
 	/// Refuses `auth_attrs` unless it carries the transcript hash attribute of
@@ -874,6 +932,43 @@ impl FinishedRole {
 				Ok([self.domain(), transcript_hash.as_bytes(), certificate.as_bytes()].concat())
 			}
 		}
+	}
+
+	/// Whether `content` is the content [`Self::content`] builds over
+	/// `transcript_hash` and `certificate`, read in place.
+	///
+	/// Each segment compares in constant time and the choices combine, so the
+	/// time of the compare tells no segment that differs.
+	///
+	/// # Errors
+	///
+	/// - [`HandshakeError::DerError`] -- `certificate` fails to encode.
+	/// - [`HandshakeError::TranscriptDigestLength`] -- the output of `D` is not 32 to 64 bytes wide.
+	pub(crate) fn is_content<D: Digest>(
+		self,
+		content: &[u8],
+		transcript_hash: &TranscriptHash,
+		certificate: &Certificate,
+	) -> Result<bool, HandshakeError> {
+		let digest = match self {
+			Self::Server => None,
+			Self::Client => Some(DigestOutput::of_der::<D>(certificate)?),
+		};
+
+		let bound = [self.domain(), transcript_hash.as_bytes()];
+		let segments = bound.into_iter().chain(digest.as_ref().map(DigestOutput::as_bytes));
+		let mut rest = content;
+		let mut matches = Choice::from(1);
+		for segment in segments {
+			let Some((arrived, tail)) = rest.split_at_checked(segment.len()) else {
+				return Ok(false);
+			};
+
+			matches &= arrived.ct_eq(segment);
+			rest = tail;
+		}
+
+		Ok(bool::from(matches) && rest.is_empty())
 	}
 }
 
@@ -1086,52 +1181,14 @@ impl EpochMaterials {
 		&self.secret
 	}
 
-	/// The pin an epoch receipt commits to:
-	/// `H(hash || request_der || server_random || server_share)`.
+	/// The running digest of one exchange under `D`, open over the chain hash.
 	///
-	/// The pin is computable before the receipt exists, so the receipt's
-	/// `transcript_hash` commits to the exchange without circularity. It covers
-	/// both rekey shares:
-	///
-	/// - the client's share, inside `request_der`, and
-	/// - the server's share, as the last leg, so the concatenation frames it at any width.
-	///
-	/// # Errors
-	///
-	/// - [`HandshakeError::TranscriptDigestLength`] -- the output of `D` is not 32 to 64 bytes.
-	pub(crate) fn exchange_pin<D: Digest + AssociatedOid>(
-		&self,
-		request_der: impl AsRef<[u8]>,
-		server_random: &[u8; 32],
-		server_share: impl AsRef<[u8]>,
-	) -> Result<TranscriptHash, HandshakeError> {
-		let hash = self.transcript_hash.as_bytes();
-		let legs: [&[u8]; 4] = [hash, request_der.as_ref(), server_random, server_share.as_ref()];
-		Transcript::digest::<D>(legs.concat())
-	}
-
-	/// The chain hash after a completed exchange:
+	/// Each leg goes in as it is sent or as it arrives: the request, then the
+	/// response, then the acknowledgement. [`Transcript::exchange_pin`] pins
+	/// the exchange after the request. The seal is the next chain hash,
 	/// `H(hash || request_der || response_der || ack_der)`.
-	///
-	/// Every epoch receipt then commits to the whole session history back to
-	/// the handshake transcript.
-	///
-	/// # Errors
-	///
-	/// - [`HandshakeError::TranscriptDigestLength`] -- the output of `D` is not 32 to 64 bytes.
-	pub(crate) fn advanced<D: Digest + AssociatedOid>(
-		&self,
-		request_der: impl AsRef<[u8]>,
-		response_der: impl AsRef<[u8]>,
-		ack_der: impl AsRef<[u8]>,
-	) -> Result<TranscriptHash, HandshakeError> {
-		let legs: [&[u8]; 4] = [
-			self.transcript_hash.as_bytes(),
-			request_der.as_ref(),
-			response_der.as_ref(),
-			ack_der.as_ref(),
-		];
-		Transcript::digest::<D>(legs.concat())
+	pub(crate) fn exchange<D: Digest + AssociatedOid>(&self) -> Transcript<D> {
+		Transcript::over(self.transcript_hash.as_bytes())
 	}
 }
 
@@ -1581,10 +1638,12 @@ mod tests {
 	/// `transcript_hash`, over a request, the server random `0x21` × 32, and
 	/// [`pin_ephemeral_leg`].
 	#[cfg(mux_rekey)]
-	fn exchange_pin<D: Digest + AssociatedOid>(
+	fn exchange_pin<D: Digest + AssociatedOid + Clone>(
 		transcript_hash: TranscriptHash,
 	) -> Result<TranscriptHash, HandshakeError> {
-		epoch_materials(transcript_hash).exchange_pin::<D>(b"request der", &[0x21u8; 32], pin_ephemeral_leg())
+		let mut exchange = epoch_materials(transcript_hash).exchange::<D>();
+		exchange.append(b"request der")?;
+		exchange.exchange_pin(&[0x21u8; 32], pin_ephemeral_leg())
 	}
 
 	// The rekey pin is the digest over the chain hash, the request, the server
@@ -1624,9 +1683,12 @@ mod tests {
 	#[cfg(mux_rekey)]
 	#[test]
 	fn a_sha3_512_chain_link_matches_its_known_answer() -> TestResult {
-		let materials = epoch_materials(wide_transcript_hash());
+		let mut exchange = epoch_materials(wide_transcript_hash()).exchange::<Sha3_512>();
+		for leg in [b"request der".as_slice(), b"response der", b"ack der"] {
+			exchange.append(leg)?;
+		}
 
-		let link = materials.advanced::<Sha3_512>(b"request der", b"response der", b"ack der")?;
+		let link = exchange.seal()?;
 		let expected = unhex(
 			"e47710156894cf9bc29a2b6893ca28f4bd8f83a799cb6cb884403c1679505932\
 				e51fb1ef03d2051192cfaad670dc395a540675e1a205786293aa0d4d55175057",
@@ -1740,6 +1802,30 @@ mod tests {
 		let expected = [domain, &[0x07u8; 32], certificate_digest.as_slice()].concat();
 		assert_eq!(content, expected);
 		Ok(())
+	}
+
+	/// A change to the content of a Finished.
+	type Edit = fn(&mut Vec<u8>);
+
+	// The check of a client Finished admits the content that `content`
+	// builds, and no content of another length: (the change to the built
+	// content, whether the check admits it).
+	crate::tb_cases! {
+		fn the_finished_check_admits_the_built_content_alone((edit, admitted): (Edit, bool)) -> TestResult {
+			let certificate = TestCertificate::self_signed(&TestKey::insecure_fixed_signing());
+			let transcript_hash = fixture_transcript_hash();
+			let mut content = FinishedRole::Client.content::<Sha3_256>(&transcript_hash, &certificate)?;
+			edit(&mut content);
+
+			let checked = FinishedRole::Client.is_content::<Sha3_256>(&content, &transcript_hash, &certificate)?;
+			assert_eq!(checked, admitted);
+			Ok(())
+		}
+		cases {
+			built => (|_| {}, true),
+			with_one_octet_appended => (|content| content.push(0x00), false),
+			with_its_last_octet_removed => (|content| content.truncate(content.len().saturating_sub(1)), false),
+		}
 	}
 
 	/// The server Finished that [`fixed_secret`] derives under the provider `P`
@@ -2168,7 +2254,7 @@ mod tests {
 	// refuses each frame below.
 	crate::tb_cases! {
 		fn the_closing_unframe_refuses_a_frame(framed: Vec<u8>) {
-			let refused = SecretSeal::Closing.unframe(&framed);
+			let refused = SecretSeal::Closing.unframe(SecretSlice::from(framed));
 			assert!(matches!(refused, Err(HandshakeError::SealedFrame)));
 		}
 		cases {

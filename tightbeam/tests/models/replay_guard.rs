@@ -211,7 +211,12 @@ impl GuardModel {
 		let partition = seen.partition(SIGNER);
 		let frame = |held: &VerifiedSignature| (0..FRAMES).find(|&index| signed(index) == *held);
 
-		let mut records: Vec<usize> = partition.into_iter().flat_map(|sigs| sigs.keys()).filter_map(frame).collect();
+		let mut records: Vec<usize> = partition
+			.into_iter()
+			.flat_map(|sigs| sigs.keys())
+			.map(|held| &**held)
+			.filter_map(frame)
+			.collect();
 		records.sort_unstable();
 		records
 	}
@@ -225,7 +230,6 @@ impl Model for GuardModel {
 	fn steps() -> Vec<Step> {
 		let spends = (0..FRAMES).map(Step::Spend);
 		let releases = (0..FRAMES).map(Step::Release);
-
 		spends.chain(releases).chain([Step::Forward, Step::Back]).collect()
 	}
 

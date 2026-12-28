@@ -7,9 +7,9 @@ use crate::colony::cluster::runtime::bounds::{ColonyDialProtocol, GatewayRuntime
 use crate::colony::cluster::runtime::hop::{HivePlane, Hop, PeerPlane};
 use crate::colony::cluster::servlet_registry::RoutePlane;
 use crate::colony::cluster::{ClusterConfig, ClusterError, DialTarget, HopBudget, ServletEntry, ServletRegistry};
-use crate::colony::protocol::ReplyForm;
+use crate::colony::protocol::{ArrivedMessage, ReplyForm};
 use crate::colony::urn::ServletTypeKey;
-use crate::colony::work::{ClusterWorkRequest, ClusterWorkResponse};
+use crate::colony::work::{ClusterWorkRequestRef, ClusterWorkResponse, ClusterWorkResponseRef, LentWorkResponse};
 use crate::decode;
 use crate::encode;
 use crate::instrumentation::events::{
@@ -110,21 +110,27 @@ impl RoutePlane {
 
 	/// Classifies one forward this plane answered with `reply`.
 	///
-	/// - A local servlet's reply returns encoded whole, so the client verifies
-	///   the servlet's envelope end to end.
-	/// - A peer gateway's reply is its work response, which the reply carries
-	///   ([`Frame::decode_message`]), or a garbled answer.
+	/// - A local servlet's reply encodes whole into the work response, so the
+	///   client verifies the servlet's envelope end to end.
+	/// - A peer gateway's reply carries its work response, which the gateway
+	///   reads in place by the rule of [`Frame::decode_message`] and relays as
+	///   it arrived, or a garbled answer.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError::Frame`] -- a local servlet's reply frame does not encode.
 	fn classify(&self, reply: Frame) -> Result<ForwardOutcome, ClusterError> {
 		let outcome = match self {
-			Self::Hive { .. } => ForwardOutcome::Local(encode(&reply)?),
-			Self::Peer { .. } => match reply.decode_message::<ClusterWorkResponse>() {
-				Ok(peer_response) => ForwardOutcome::Peer(peer_response),
-				Err(_) => ForwardOutcome::PeerGarbled,
-			},
+			Self::Hive { .. } => ForwardOutcome::Local(encode(&LentWorkResponse::served(&reply))?),
+			Self::Peer { .. } => {
+				// A reply that fails the read is garbled whatever its fault, so
+				// the fault goes unread.
+				let status = ClusterWorkResponseRef::read(&reply).map(|response| response.status);
+				match status {
+					Ok(status) => ForwardOutcome::Peer { status, message: reply.into_message() },
+					Err(_) => ForwardOutcome::PeerGarbled,
+				}
+			}
 		};
 
 		Ok(outcome)
@@ -187,10 +193,16 @@ impl ForwardFault for ClusterError {
 /// The response decodes once, so the failover check and the settle share one
 /// parse.
 enum ForwardOutcome {
-	/// A local servlet answered. The bytes are its encoded reply frame.
+	/// A local servlet answered. The bytes are the encoded work response that
+	/// carries its reply frame.
 	Local(Vec<u8>),
-	/// A peer gateway answered with a decoded work response.
-	Peer(ClusterWorkResponse),
+	/// A peer gateway answered with a work response that reads in place.
+	Peer {
+		/// The status that the work response states.
+		status: TransitStatus,
+		/// The encoded work response, as it arrived.
+		message: Vec<u8>,
+	},
 	/// A peer gateway answered with bytes that do not decode.
 	PeerGarbled,
 }
@@ -207,7 +219,7 @@ impl ForwardOutcome {
 	fn proves_undelivered(&self) -> bool {
 		match self {
 			Self::Local(_) | Self::PeerGarbled => false,
-			Self::Peer(peer_response) => peer_response.status == TransitStatus::Unavailable,
+			Self::Peer { status, .. } => *status == TransitStatus::Unavailable,
 		}
 	}
 
@@ -219,7 +231,7 @@ impl ForwardOutcome {
 	fn status(&self) -> TransitStatus {
 		match self {
 			Self::Local(_) => TransitStatus::Ok,
-			Self::Peer(peer_response) => peer_response.status,
+			Self::Peer { status, .. } => *status,
 			Self::PeerGarbled => TransitStatus::Unknown,
 		}
 	}
@@ -309,11 +321,11 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 	) -> Result<Option<Frame>, TightBeamError> {
 		let status = outcome.status();
 		match outcome {
-			ForwardOutcome::Local(response_payload) => {
+			ForwardOutcome::Local(response) => {
 				self.servlet_registry.work_trail_ok(&choice.route_key, &self.config, trace)?;
-				ReplyForm::Plain.reply(frame.metadata().id(), ClusterWorkResponse::ok(response_payload))
+				Ok(Some(Frame::v0(frame.metadata().id(), response)))
 			}
-			ForwardOutcome::Peer(peer_response) => {
+			ForwardOutcome::Peer { message, .. } => {
 				// The gateway relays the peer's own envelope, so the client
 				// sees one envelope end to end.
 				trace.emit_marker(CLUSTER_WORK_FORWARDED)?;
@@ -325,7 +337,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 					registry.work_trail_weaken(&choice.route_key, status, &self.config, trace)?;
 				}
 
-				ReplyForm::Plain.reply(frame.metadata().id(), peer_response)
+				Ok(Some(Frame::v0(frame.metadata().id(), message)))
 			}
 			ForwardOutcome::PeerGarbled => self.work_trail_fail(&choice.route_key, frame, status, trace),
 		}
@@ -338,8 +350,8 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 	/// routing and the gate read one clamp of one octet.
 	pub(crate) async fn handle_work(
 		self,
-		frame: Frame,
-		request: ClusterWorkRequest,
+		frame: &Frame,
+		request: ClusterWorkRequestRef<'_>,
 		budget: HopBudget,
 		trace: &TraceCollector,
 	) -> Result<Option<Frame>, TightBeamError> {
@@ -354,7 +366,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 		// A payload that is not the client's frame is a permanent caller fault,
 		// so it never weakens a healthy trail, spends the failover retry, or
 		// reads as a retryable infrastructure fault.
-		let client_frame: Frame = match decode(&request.payload) {
+		let client_frame: Frame = match decode(request.payload.as_bytes()) {
 			Ok(client_frame) => client_frame,
 			Err(_) => {
 				let status = self.refuse_work(TransitStatus::InvalidArgument, trace)?;
@@ -365,7 +377,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 
 		let mut frame_cache = Some(client_frame);
 		let servlet_type = request.servlet_type;
-		let payload = request.payload;
+		let payload = request.payload.as_bytes();
 		let mut selection = Selection::First;
 		let mut excluded: Option<Arc<[u8]>> = None;
 
@@ -388,7 +400,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 			// Each attempt lends the payload, so a retry sends the bytes of the
 			// first attempt.
 			let forward_result = self
-				.forward_attempt(&choice, &servlet_type, &payload, budget, &mut frame_cache)
+				.forward_attempt(&choice, &servlet_type, payload, budget, &mut frame_cache)
 				.await;
 			let next = selection.after(&forward_result);
 
@@ -409,7 +421,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 						continue;
 					}
 
-					return self.settle_forward(&frame, &choice, outcome, trace);
+					return self.settle_forward(frame, &choice, outcome, trace);
 				}
 				Err(error) => {
 					let status = error.forward_status();
@@ -425,7 +437,7 @@ impl<P: ColonyDialProtocol> GatewayRuntimeCtx<P> {
 						continue;
 					}
 
-					return self.work_trail_fail(&choice.route_key, &frame, status, trace);
+					return self.work_trail_fail(&choice.route_key, frame, status, trace);
 				}
 			}
 		}
@@ -526,11 +538,17 @@ impl ServletRegistry {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::asn1::DigestInfo;
 	use crate::colony::cluster::SharedId;
 	use crate::colony::protocol::ServletInfo;
 	use crate::colony::urn::ColonyNamespace;
+	use crate::crypto::hash::Sha3_256;
+	use crate::der::asn1::{Any, OctetString};
+	use crate::der::oid::AssociatedOid;
+	use crate::der::Tag;
+	use crate::spki::AlgorithmIdentifier;
 	use crate::tb_cases;
-	use crate::testing::TestResult;
+	use crate::testing::{TestFrame, TestResult};
 
 	fn ping_type() -> Urn<'static> {
 		ColonyNamespace::servlet_fixture("ping")
@@ -582,16 +600,49 @@ mod tests {
 		relay_entry().plane()
 	}
 
-	/// A local servlet's reply returns encoded whole, so the client verifies
-	/// the servlet's envelope.
+	/// A local servlet's reply returns encoded whole in the `Ok` work
+	/// response, so the client verifies the servlet's envelope.
 	#[test]
 	fn forward_outcome_local_reply_never_fails_over() -> TestResult {
 		let reply = Frame::v0(b"pong", b"pong".to_vec());
-		let encoded = encode(&reply)?;
+		let encoded = encode(&ClusterWorkResponse::ok(encode(&reply)?))?;
 
 		let outcome = local_plane().classify(reply)?;
 		assert!(!outcome.proves_undelivered());
 		assert!(matches!(outcome, ForwardOutcome::Local(payload) if payload == encoded));
+		Ok(())
+	}
+
+	/// A local servlet's reply that holds a SET out of DER order returns in
+	/// the encoding that [`crate::encode`] writes for it, which the client
+	/// decodes.
+	#[test]
+	fn a_local_reply_returns_in_its_arranged_encoding() -> TestResult {
+		// The SET holds two one-octet OCTET STRINGs, the greater first.
+		let descending = Any::new(Tag::Set, [0x04, 0x01, 0x02, 0x04, 0x01, 0x01])?;
+		let algorithm = AlgorithmIdentifier { oid: Sha3_256::OID, parameters: Some(descending) };
+		let commitment = DigestInfo { algorithm, digest: OctetString::new([0u8; 32])? };
+		let reply = TestFrame::v1(None, Some("pong")).with_message_integrity(commitment)?;
+		let arranged: Frame = decode(&encode(&reply)?)?;
+
+		let served = match local_plane().classify(reply)? {
+			ForwardOutcome::Local(response) => decode::<ClusterWorkResponse>(&response)?.served().ok(),
+			_ => None,
+		};
+		assert_eq!(served, Some(arranged));
+		Ok(())
+	}
+
+	/// A peer's work response relays as it arrived, under the status that it
+	/// states, so the client reads the envelope of the peer.
+	#[test]
+	fn a_peer_reply_relays_its_response_as_it_arrived() -> TestResult {
+		let response = ClusterWorkResponse::ok(b"served".to_vec());
+		let encoded = encode(&response)?;
+
+		let outcome = peer_plane().classify(work_reply(&response))?;
+		let relayed = matches!(outcome, ForwardOutcome::Peer { status, message } if status == TransitStatus::Ok && message == encoded);
+		assert!(relayed);
 		Ok(())
 	}
 
@@ -718,13 +769,15 @@ mod proofs {
 	/// - A fault proves it when its decider answers so.
 	fn any_answer() -> (Answer, bool) {
 		let status: TransitStatus = kani::any();
-		let response = ClusterWorkResponse { status, payload: None };
 		let undelivered: bool = kani::any();
 
 		match kani::any::<u8>() {
 			0 => (Ok(ForwardOutcome::Local(Vec::new())), false),
 			1 => (Ok(ForwardOutcome::PeerGarbled), false),
-			2 => (Ok(ForwardOutcome::Peer(response)), status == TransitStatus::Unavailable),
+			2 => (
+				Ok(ForwardOutcome::Peer { status, message: Vec::new() }),
+				status == TransitStatus::Unavailable,
+			),
 			_ => (Err(Fault { undelivered }), undelivered),
 		}
 	}
@@ -752,7 +805,7 @@ mod proofs {
 			let first = current == Selection::First;
 			let local = matches!(answer, Ok(ForwardOutcome::Local(_)));
 			let garbled = matches!(answer, Ok(ForwardOutcome::PeerGarbled));
-			let peer = matches!(answer, Ok(ForwardOutcome::Peer(_)));
+			let peer = matches!(answer, Ok(ForwardOutcome::Peer { .. }));
 			let fault = answer.is_err();
 
 			kani::cover!(first && never_ran, "a first answer that proves the frame never ran");

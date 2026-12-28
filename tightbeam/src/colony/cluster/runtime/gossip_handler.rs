@@ -11,13 +11,14 @@ use crate::colony::cluster::runtime::gossip_tasks::{GossipOrigin, GossipPipeline
 use crate::colony::cluster::runtime::refuse::Refusal;
 use crate::colony::cluster::runtime::verify::RequestAudit;
 use crate::colony::cluster::{ClusterConfig, ClusterError, PeerCaps, ServletRegistry, VerifiedRumor};
-use crate::colony::cluster::{GossipDigest, RouteKind, WantList};
-use crate::colony::protocol::PeerGossip;
+use crate::colony::cluster::{GossipDigest, RouteKind, ServletEntry, WantList};
 use crate::colony::protocol::{
-	GossipPublish, GossipReconciliation, GossipRelay, GossipWant, PeerAdvertisement, PeerAdvertisementResponse,
-	ReplyForm,
+	GossipPublishRef, GossipReconciliationRef, GossipRelayRef, GossipWant, PeerAdvertisementRef,
+	PeerAdvertisementResponse, ReplyForm,
 };
+use crate::colony::protocol::{LentWant, PeerGossip, PeerGossipRef};
 use crate::constants::{MAX_GOSSIP_LOG, MAX_PEX_SAMPLE};
+use crate::der::asn1::OctetStringRef;
 use crate::instrumentation::events::{CLUSTER_PEER_ADVERTISED, CLUSTER_RECONCILE_ANSWERED};
 use crate::policy::TransitStatus;
 use crate::transport::Protocol;
@@ -31,21 +32,21 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 	/// installs and withdraws, and the admission, each before the reply.
 	pub(crate) async fn handle_peer_ad(
 		&self,
-		frame: Frame,
-		advertisement: PeerAdvertisement,
+		frame: &Frame,
+		advertisement: PeerAdvertisementRef<'_>,
 		audit: &RequestAudit,
 	) -> Result<Option<Frame>, TightBeamError> {
-		let verified = match self.config.verify_peer(&frame) {
+		let verified = match self.config.verify_peer(frame) {
 			Ok(verified) => verified,
 			Err(refusal) => {
-				return Refusal::to(&frame, audit).peer_ad(refusal.into());
+				return Refusal::to(frame, audit).peer_ad(refusal.into());
 			}
 		};
 		let advertiser_id = verified.fingerprint();
-		let refusal = Refusal::to(&frame, audit).by(&advertiser_id);
+		let refusal = Refusal::to(frame, audit).by(&advertiser_id);
 
 		let signature = verified.signature();
-		let freshness_status = self.replay_guard.admits(&frame, signature);
+		let freshness_status = self.replay_guard.admits(frame, signature);
 		if freshness_status != TransitStatus::Ok {
 			return refusal.peer_ad(freshness_status);
 		}
@@ -106,37 +107,37 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 	///    CWE-770).
 	pub(crate) async fn relay(
 		self,
-		frame: Frame,
-		relay: GossipRelay,
+		frame: &Frame,
+		relay: GossipRelayRef<'_>,
 		audit: &RequestAudit,
 	) -> Result<Option<Frame>, TightBeamError> {
-		let GossipRelay { rumor, member } = relay;
+		let GossipRelayRef { rumor, member } = relay;
 		let rumor = *rumor;
 		// The flood is scoped (CWE-668), so the relay peer MUST be a member of
 		// it. A peer outside it is a policy refusal, so the relay's score stays
 		// as it is.
 		let Some(flood) = self.config.flood() else {
-			return Refusal::to(&frame, audit).gossip(TransitStatus::PermissionDenied);
+			return Refusal::to(frame, audit).gossip(TransitStatus::PermissionDenied);
 		};
 
-		let verified = match self.config.verify_peer(&frame) {
+		let verified = match self.config.verify_peer(frame) {
 			Ok(verified) => verified,
 			Err(refusal) => {
-				return Refusal::to(&frame, audit).gossip(refusal.into());
+				return Refusal::to(frame, audit).gossip(refusal.into());
 			}
 		};
 
 		let relay_id = verified.fingerprint();
-		let refusal = Refusal::to(&frame, audit).by(&relay_id);
+		let refusal = Refusal::to(frame, audit).by(&relay_id);
 		if let Err(status) = flood.member(verified.signer_cert()) {
 			return refusal.gossip(status);
 		}
 
-		if let Err(error) = self.config.tls.refuse_other_audience(&member) {
+		if let Err(error) = self.config.refuse_other_audience(member) {
 			return refusal.gossip_refused(&error);
 		}
 
-		let freshness_status = self.replay_guard.admits_relay(&frame, verified.signature());
+		let freshness_status = self.replay_guard.admits_relay(frame, verified.signature());
 		if freshness_status != TransitStatus::Ok {
 			return refusal.gossip(freshness_status);
 		}
@@ -153,7 +154,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 				(verified.fingerprint(), verified.into_signature())
 			}
 			Err(origin_refusal) => {
-				let settled = origin_refusal.settle_origin(&self, &frame, &relay_id);
+				let settled = origin_refusal.settle_origin(&self, frame, &relay_id);
 				return refusal.gossip_settled(settled);
 			}
 		};
@@ -174,18 +175,18 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 	/// make a second gateway flood the payload again under its own signature.
 	pub(crate) async fn publish(
 		self,
-		frame: Frame,
-		publish: GossipPublish,
+		frame: &Frame,
+		publish: GossipPublishRef<'_>,
 		audit: &RequestAudit,
 	) -> Result<Option<Frame>, TightBeamError> {
-		let GossipPublish { rumor: body, gateway } = publish;
-		let publisher = match self.config.verify_hive(&frame) {
+		let GossipPublishRef { rumor: body, gateway } = publish;
+		let publisher = match self.config.verify_hive(frame) {
 			Ok(verified) => verified.fingerprint(),
-			Err(refusal) => return Refusal::to(&frame, audit).gossip(refusal.into()),
+			Err(refusal) => return Refusal::to(frame, audit).gossip(refusal.into()),
 		};
 
-		let refusal = Refusal::to(&frame, audit).by(&publisher);
-		if let Err(error) = self.config.tls.refuse_other_audience(&gateway) {
+		let refusal = Refusal::to(frame, audit).by(&publisher);
+		if let Err(error) = self.config.refuse_other_audience(gateway) {
 			return refusal.gossip_refused(&error);
 		}
 		// An origin rumor travels in this gateway's flood, so a gateway in no
@@ -201,7 +202,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 		// replayed publish rebuilds an identical digest (CWE-294).
 		let kind = body.kind;
 		let (id, order) = (frame.metadata().id(), frame.metadata().order());
-		let rumor = self.config.rumor_frame(id, order, reach, body).build();
+		let rumor = self.config.rumor_frame(id, order, reach, &body).build();
 		let mut rumor = match rumor {
 			Ok(rumor) => rumor,
 			Err(error) => {
@@ -255,39 +256,67 @@ impl ClusterConfig {
 	/// # Errors
 	///
 	/// - [`ClusterError::LockPoisoned`] -- the discovery table or the route registry is poisoned.
-	fn pex_sample(&self, servlet_registry: &ServletRegistry) -> Result<Vec<PeerGossip>, ClusterError> {
+	fn pex_sample(&self, servlet_registry: &ServletRegistry) -> Result<PexSample, ClusterError> {
 		let sampled = self.peer.table.sample_for_pex(MAX_PEX_SAMPLE)?;
 		let verified = sampled.into_iter().map(|record| PeerGossip {
 			peer_id: record.peer_id.unwrap_or_default(),
 			gateway_addr: record.gateway_addr.to_string().into_bytes(),
 		});
+		let verified = verified.collect();
 
-		// The wire message copies each borrowed entry once. Only direct routes
-		// qualify, because a relay trail pairs the origin's identity with the
-		// relay's dial address, a pair that names no dialable peer.
-		let peer_entries = servlet_registry.peer_entries()?;
-		let direct = peer_entries.iter().filter(|entry| entry.route_kind() == RouteKind::Peer);
+		// Only direct routes qualify, because a relay trail pairs the origin's
+		// identity with the relay's dial address, a pair that names no dialable
+		// peer.
+		let mut routes = servlet_registry.peer_entries()?;
+		routes.retain(|entry| entry.route_kind() == RouteKind::Peer);
 
 		// A route outlives an expel, so the table says which advertised sockets
 		// it holds, and the sample shares those alone.
-		let advertised = direct.clone().filter_map(|entry| entry.dial_target().as_socket().copied());
+		let advertised = routes.iter().filter_map(|entry| entry.dial_target().as_socket().copied());
 		let held = self.peer.table.held_among(advertised)?;
-		let routes = direct
-			.filter(|entry| entry.dial_target().as_socket().is_some_and(|socket| held.contains(socket)))
-			.map(|entry| PeerGossip {
-				peer_id: entry.owner_id().to_vec(),
-				gateway_addr: entry.dial_target().as_bytes().to_vec(),
-			});
+		routes.retain(|entry| entry.dial_target().as_socket().is_some_and(|socket| held.contains(socket)));
 
-		// The sample holds at most `MAX_PEX_SAMPLE` entries, so a linear scan
-		// deduplicates by dial address with no set allocation per entry.
-		let mut pex: Vec<PeerGossip> = Vec::new();
-		for candidate in verified.chain(routes) {
+		Ok(PexSample { verified, routes })
+	}
+}
+
+/// The sources of the peer-exchange sample of one reconcile reply, which the
+/// entries of the reply borrow.
+struct PexSample {
+	/// The probe-verified peers of the discovery table, each rendered once.
+	verified: Vec<PeerGossip>,
+	/// The live direct routes whose dial address the discovery table holds.
+	routes: Vec<Arc<ServletEntry>>,
+}
+
+impl PexSample {
+	/// The entries of the sample, the verified peers first, deduplicated by
+	/// dial address, and at most [`MAX_PEX_SAMPLE`] of them.
+	///
+	/// The sample holds at most `MAX_PEX_SAMPLE` entries, so a linear scan
+	/// deduplicates by dial address with no set allocation per entry.
+	///
+	/// # Errors
+	///
+	/// - [`crate::der::Error`] -- an identity or an address is too long for an `OCTET STRING`.
+	fn entries(&self) -> crate::der::Result<Vec<PeerGossipRef<'_>>> {
+		let verified = self
+			.verified
+			.iter()
+			.map(|peer| (peer.peer_id.as_slice(), peer.gateway_addr.as_slice()));
+		let routes = self
+			.routes
+			.iter()
+			.map(|entry| (entry.owner_id().as_ref(), entry.dial_target().as_bytes()));
+
+		let mut pex: Vec<PeerGossipRef<'_>> = Vec::new();
+		for (peer_id, gateway_addr) in verified.chain(routes) {
 			if pex.len() == MAX_PEX_SAMPLE {
 				break;
 			}
-			if !pex.iter().any(|shared| shared.gateway_addr == candidate.gateway_addr) {
-				pex.push(candidate);
+			if !pex.iter().any(|shared| shared.gateway_addr.as_bytes() == gateway_addr) {
+				let (peer_id, gateway_addr) = (OctetStringRef::new(peer_id)?, OctetStringRef::new(gateway_addr)?);
+				pex.push(PeerGossipRef { peer_id, gateway_addr });
 			}
 		}
 
@@ -299,8 +328,12 @@ impl<P: Protocol> ColonyConfig<P> {
 	/// The digests of a peer's `advertised` list that this gateway lacks
 	/// beside its `held` digests, under the colony digest, by the rule of
 	/// [`WantList::against`].
-	fn want_against(&self, advertised: impl AsRef<[Vec<u8>]>, held: impl AsRef<[GossipDigest]>) -> WantList {
-		WantList::against::<ColonyDigest<P>>(advertised, held)
+	fn want_against<'w>(
+		&self,
+		advertised: impl IntoIterator<Item = &'w [u8]>,
+		held: impl AsRef<[GossipDigest]>,
+	) -> WantList {
+		WantList::against_entries::<ColonyDigest<P>>(advertised, held)
 	}
 }
 
@@ -313,27 +346,27 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 	/// with its cause's status.
 	pub(crate) async fn handle_reconcile(
 		&self,
-		frame: Frame,
-		reconciliation: GossipReconciliation,
+		frame: &Frame,
+		reconciliation: GossipReconciliationRef<'_>,
 		audit: &RequestAudit,
 	) -> Result<Option<Frame>, TightBeamError> {
 		// A gateway in no flood has no rumors to reconcile, so it refuses as it
 		// refuses a relay.
 		let Some(flood) = self.config.flood() else {
-			return Refusal::to(&frame, audit).reconcile(TransitStatus::PermissionDenied);
+			return Refusal::to(frame, audit).reconcile(TransitStatus::PermissionDenied);
 		};
-		let verified = match self.config.verify_peer(&frame) {
+		let verified = match self.config.verify_peer(frame) {
 			Ok(verified) => verified,
-			Err(refusal) => return Refusal::to(&frame, audit).reconcile(refusal.into()),
+			Err(refusal) => return Refusal::to(frame, audit).reconcile(refusal.into()),
 		};
 
 		let requester = verified.fingerprint();
-		let refusal = Refusal::to(&frame, audit).by(&requester);
+		let refusal = Refusal::to(frame, audit).by(&requester);
 		if let Err(status) = flood.member(verified.signer_cert()) {
 			return refusal.reconcile(status);
 		}
 
-		let freshness_status = self.replay_guard.admits(&frame, verified.signature());
+		let freshness_status = self.replay_guard.admits(frame, verified.signature());
 		if freshness_status != TransitStatus::Ok {
 			return refusal.reconcile(freshness_status);
 		}
@@ -352,13 +385,14 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 			Err(error) => return refusal.reconcile_fault(&error),
 		};
 
-		let want = self.config.want_against(&reconciliation.held, &held).into_wire();
+		let advertised = reconciliation.held.iter().map(OctetStringRef::as_bytes);
+		let want = self.config.want_against(advertised, &held).into_wire();
 
 		// The reply carries the peer-exchange sample, the GossipSub v1.1 PX
 		// piggyback shape. A seed-bootstrapped requester discovers the
 		// colony graph on the beat it already runs, with no extra round trip.
-		let pex = match self.config.pex_sample(&self.servlet_registry) {
-			Ok(pex) => pex,
+		let sample = match self.config.pex_sample(&self.servlet_registry) {
+			Ok(sample) => sample,
 			Err(error) => return refusal.reconcile_fault(&error),
 		};
 
@@ -367,7 +401,9 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 		self.trace
 			.emit_event_with_value_and_evidence(CLUSTER_RECONCILE_ANSWERED, "", wanted, payload)?;
 
-		ReplyForm::Plain.reply(frame.metadata().id(), GossipWant { want, pex })
+		let pex = sample.entries()?;
+		let reply = LentWant { want: &want, pex: &pex };
+		ReplyForm::Plain.lent_reply::<GossipWant>(frame.metadata().id(), &reply)
 	}
 }
 
@@ -376,7 +412,9 @@ mod tests {
 	use super::*;
 	use crate::cms::signed_data::SignerIdentifier;
 	use crate::colony::cluster::runtime::bounds::fixtures::Audited;
-	use crate::colony::protocol::{ClusterRequest, GossipResponse, GossipRumor};
+	use crate::colony::protocol::{
+		ClusterRequest, GossipPublish, GossipReconciliation, GossipRelay, GossipResponse, GossipRumor,
+	};
 	use crate::colony::urn::ColonyNamespace;
 	use crate::crypto::x509::store::CertificateTrust;
 	use crate::instrumentation::events::{CLUSTER_GOSSIP_REFUSED, CLUSTER_PEER_ADVERTISE_REFUSED};
@@ -395,9 +433,10 @@ mod tests {
 	async fn refused_labels(gateway: &GatewayRuntimeCtx<TokioListener>) -> Result<Vec<Option<String>>, TightBeamError> {
 		let types = vec![ColonyNamespace::servlet_fixture("ping")];
 		let signed = gateway.config.mint_ad_frame(AD_GATEWAY, types.clone()).await?;
-		let advertisement = PeerAdvertisement { gateway_addr: AD_GATEWAY.to_vec(), advertised_types: types };
+		let gateway_addr = OctetStringRef::new(AD_GATEWAY)?;
+		let advertisement = PeerAdvertisementRef { gateway_addr, advertised_types: types };
 		let audit = gateway.audit(&SessionContext::default());
-		gateway.handle_peer_ad(signed.frame().clone(), advertisement, &audit).await?;
+		gateway.handle_peer_ad(signed.frame(), advertisement, &audit).await?;
 
 		Ok(TestTrace::labels(&gateway.trace, CLUSTER_PEER_ADVERTISE_REFUSED))
 	}
@@ -431,10 +470,10 @@ mod tests {
 	) -> Result<Vec<Option<String>>, TightBeamError> {
 		let request = ClusterRequest::ReconcileGossip(GossipReconciliation { held: Vec::new() });
 		let frame = gateway.config.self_signed(b"gossip-reconcile", request);
-		let reconciliation = GossipReconciliation { held: Vec::new() };
+		let reconciliation = GossipReconciliationRef { held: Vec::new() };
 		let audit = gateway.audit(&SessionContext::default());
 
-		gateway.handle_reconcile(frame, reconciliation, &audit).await?;
+		gateway.handle_reconcile(&frame, reconciliation, &audit).await?;
 
 		Ok(TestTrace::labels(&gateway.trace, CLUSTER_GOSSIP_REFUSED))
 	}
@@ -458,7 +497,7 @@ mod tests {
 		let config = &gateway.config;
 		let stranger = TestIdentity::of(&TestKey::fixed(0x09));
 		let body = GossipRumor::application(b"rumor of a stranger".to_vec());
-		let rumor = config.rumor_frame(b"stranger-rumor", config.clock.unix().get(), RumorReach::Local, body);
+		let rumor = config.rumor_frame(b"stranger-rumor", config.clock.unix().get(), RumorReach::Local, &body);
 		let rumor = TestFrame::signed_by(rumor.build().expect("a rumor frame builds"), &stranger);
 
 		let request = ClusterRequest::Gossip(GossipRelay { rumor: Box::new(rumor), member });

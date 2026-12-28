@@ -12,19 +12,22 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use crate::cms::signed_data::{SignedData, SignerInfo};
-use crate::crypto::sign::{CertifiedSigner, Signed, SigningIdentity};
+use crate::cms::cert::CertificateChoices;
+use crate::cms::signed_data::{CertificateSet, SignedData, SignerInfo};
+use crate::crypto::profiles::SigningProvider;
+use crate::crypto::sign::{CertifiedSigner, CmsSigner, Signed, SignedContent, SigningIdentity};
 use crate::crypto::x509::{PeerCertificate, Signing};
-use crate::der::asn1::OctetString;
+use crate::der::asn1::{OctetString, SetOfVec};
 use crate::der::{Decode, Encode};
-use crate::oids::DATA;
+use crate::oids::{DATA, SESSION_RECEIPT_CONTENT};
+use crate::spki::{Error as SpkiError, SubjectPublicKeyInfoRef};
 use crate::transport::handshake::error::HandshakeError;
 use crate::transport::handshake::flow::ServerConfirmed;
-use crate::transport::handshake::negotiation::{TransportAccept, TransportAuthorizer};
+use crate::transport::handshake::negotiation::{MuxBudgets, TransportAccept, TransportAuthorizer};
 use crate::transport::handshake::primitives::TranscriptHash;
 use crate::transport::handshake::receipt::{
-	ReceiptApprover, ReceiptArtifact, ReceiptRole, SessionObserver, SessionOutcome, SessionReceipt, SessionVerdict,
-	StoredReceipt,
+	signer_info_over_receipt, ReceiptApprover, ReceiptArtifact, ReceiptRole, SessionObserver, SessionOutcome,
+	SessionReceipt, SessionVerdict, StoredReceipt,
 };
 use crate::transport::handshake::schedule::{ConfirmedSecret, SecretSeal, Terms};
 use crate::transport::handshake::{AdmittedPeer, Arc, HandshakeProvider, HandshakeSecret};
@@ -46,10 +49,51 @@ pub(crate) struct Settlement<'a, P: HandshakeProvider> {
 }
 
 /// The receipt a server issued and the artifact it signed, held from the
-/// [reply](crate::transport::handshake#legs) to the settlement.
+/// [reply](crate::transport::handshake#legs), or the response of a rekey, to
+/// the settlement.
+///
+/// [`SessionReceipt::issue`] is its one constructor and builds both from one
+/// body, so the terms that [`Self::settle_ack`] settles are the terms that
+/// the countersignature covers.
 pub struct IssuedReceipt {
 	receipt: SessionReceipt,
 	artifact: Signed<SignedData>,
+}
+
+impl SessionReceipt {
+	/// Builds the [`SessionReceipt`] body and the server-signed `SignedData`
+	/// artifact around it.
+	///
+	/// Both handshake carriages and the rekey share this function, so they
+	/// build the body and the signed attributes identically.
+	pub(crate) async fn issue(
+		transcript_hash: TranscriptHash,
+		budgets: MuxBudgets,
+		credit_unit: u32,
+		challenge: Option<OctetString>,
+		identity: &SigningIdentity,
+	) -> Result<IssuedReceipt, HandshakeError> {
+		let receipt = Self {
+			transcript_hash: transcript_hash.digest_info()?,
+			budgets,
+			credit_unit,
+			ancillary: challenge,
+		};
+
+		let receipt_der = receipt.to_der()?;
+		let server_role = ReceiptRole::Server;
+		let server_signer = signer_info_over_receipt(&receipt_der, server_role, None, identity).await?;
+		let content = SignedContent::new(SESSION_RECEIPT_CONTENT, &receipt_der);
+
+		// The artifact carries the server's certificate, so it verifies from
+		// itself alone. A `CertificateSet` owns each certificate it holds, so
+		// the artifact takes its own copy.
+		let certificate = CertificateChoices::Certificate(identity.certificate().clone());
+		let certificates = CertificateSet(SetOfVec::try_from(vec![certificate])?);
+		let artifact = CmsSigner::signed_data(content, server_signer, Some(certificates))?;
+
+		Ok(IssuedReceipt { receipt, artifact })
+	}
 }
 
 impl IssuedReceipt {
@@ -88,14 +132,68 @@ impl IssuedReceipt {
 
 		let credit_unit = accept.credit_unit;
 		let issuing = SessionReceipt::issue(transcript_hash, granted, credit_unit, challenge, identity);
-		let (receipt, artifact) = issuing.await?;
-		Ok(Some(Self { receipt, artifact }))
+		Ok(Some(issuing.await?))
 	}
 
 	/// The server-signed artifact the server's handshake message carries to
 	/// the client.
 	pub(crate) fn artifact(&self) -> &Signed<SignedData> {
 		&self.artifact
+	}
+
+	/// The receipt and its artifact, for the outcome of a settlement.
+	pub(crate) fn into_parts(self) -> (SessionReceipt, Signed<SignedData>) {
+		(self.receipt, self.artifact)
+	}
+
+	/// Verifies the client's countersignature `ack` over the body of the
+	/// artifact under `certificate`, and settles the terms of the receipt into
+	/// a terminal verdict, beside the settlement answer and the
+	/// countersignature that verified.
+	///
+	/// - A countersignature that fails is a verdict instead of an early error,
+	///   so the attempt reaches the observer as evidence.
+	/// - With no authorizer installed, the session activates once the signature verifies.
+	/// - A verified countersignature returns beside `certificate`, which its `sid` names.
+	/// - The authorizer settles with `certificate`, so it reads the client that spends the token.
+	pub(crate) async fn settle_ack<P>(
+		&self,
+		ack: Option<Signed<SignerInfo>>,
+		certificate: &PeerCertificate<Signing<P>>,
+		authorizer: Option<&dyn TransportAuthorizer>,
+	) -> Result<(SessionVerdict, Option<OctetString>, Option<CertifiedSigner>), HandshakeError>
+	where
+		P: SigningProvider,
+		P::VerifyingKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = SpkiError>,
+	{
+		let Some(ack) = ack else {
+			return Ok((SessionVerdict::CountersignatureMissing, None, None));
+		};
+
+		let client_role = ReceiptRole::Client;
+		let verified = self.artifact.body()?.verify_signer::<P>(&ack, client_role, certificate);
+		// A bad signature and a malformed answer attribute are peer faults, so
+		// they settle into a verdict. Any other error is local and propagates.
+		let answer = match verified {
+			Ok(answer) => answer,
+			Err(HandshakeError::SignatureVerificationFailed | HandshakeError::ReceiptMismatch) => {
+				return Ok((SessionVerdict::CountersignatureInvalid, None, None));
+			}
+			Err(local) => return Err(local),
+		};
+
+		let countersigner = Some(CertifiedSigner::new(ack, Arc::clone(certificate.certificate()))?);
+		let Some(authorizer) = authorizer else {
+			return Ok((SessionVerdict::Activated, answer, countersigner));
+		};
+
+		let answer_bytes = answer.as_ref().map(OctetString::as_bytes);
+		let client = certificate.certificate();
+		let settlement = authorizer.settle(&self.receipt, answer_bytes, client).await;
+		match settlement {
+			Ok(()) => Ok((SessionVerdict::Activated, answer, countersigner)),
+			Err(refusal) => Ok((SessionVerdict::SettlementRejected { code: refusal.code }, answer, countersigner)),
+		}
 	}
 
 	/// Open the client's sealed countersignature, verify it, settle with the
@@ -130,7 +228,6 @@ impl IssuedReceipt {
 	where
 		P: HandshakeProvider,
 	{
-		let Self { receipt, artifact } = self;
 		let Settlement { secret, terms, peer, authorizer, observer } = settlement;
 
 		// The acknowledgement is the client's receipt SignerInfo sealed under
@@ -154,7 +251,7 @@ impl IssuedReceipt {
 			None => (SessionVerdict::CountersignatureMissing, None, None),
 			Some(ack) => {
 				let client = peer.proven().ok_or(HandshakeError::MutualAuthRequired)?;
-				let settling = receipt.settle_ack::<P>(Some(ack), client, authorizer);
+				let settling = self.settle_ack::<P>(Some(ack), client, authorizer);
 				settling.await?
 			}
 		};
@@ -162,6 +259,7 @@ impl IssuedReceipt {
 		// A verified countersignature completes the artifact, beside the
 		// certificate it verified under. A failed one stays out of it, but its
 		// DER remains in the outcome as evidence.
+		let (receipt, artifact) = self.into_parts();
 		let proven = peer.proven();
 		let client_certificate = proven.map(|identity| Arc::clone(identity.certificate()));
 		let artifact = match countersigner {
@@ -259,7 +357,7 @@ impl PendingReceipt {
 		let signed = artifact.signer_for_role(role)?;
 		let signer = signed.ok_or(HandshakeError::ReceiptMissing)?;
 
-		receipt.verify_signer::<P>(signer, role, server)?;
+		artifact.body()?.verify_signer::<P>(signer, role, server)?;
 
 		Ok(Some(Self { receipt, artifact }))
 	}
@@ -298,7 +396,7 @@ impl PendingReceipt {
 
 		let response = receipt.approve(approver).await?;
 		let answer = response.as_ref().map(OctetString::as_bytes);
-		let countersignature = receipt.countersign(answer, identity).await?;
+		let countersignature = artifact.body()?.countersign(answer, identity).await?;
 		Ok(CountersignedReceipt { artifact, countersignature })
 	}
 }

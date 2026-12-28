@@ -16,18 +16,23 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(test, tightbeam_loom))]
 use loom::sync::atomic::{AtomicU64, Ordering};
 
-use super::work::ClusterWorkRequest;
-use crate::asn1::Frame;
+use super::work::{ClusterWorkRequest, ClusterWorkRequestRef, FrameOctets};
+use crate::asn1::admission::DerAdmission;
+use crate::asn1::{ArrivedElement, Frame};
 use crate::basis_points::BasisPoints;
-use crate::builder::{LentMessage, TypeBuilder};
+use crate::builder::{FrameBuilder, LentMessage, TypeBuilder};
 use crate::clock::{Clock, UnixMillis};
 use crate::cms::signed_data::SignerIdentifier;
+use crate::colony::cluster::GossipDigest;
 use crate::crypto::x509::utils::SignerIdentifierRef;
-use crate::der::asn1::OctetStringRef;
-use crate::der::{Choice, Encode, EncodeValue, Enumerated, FixedTag, Length, Sequence, Tag, TagNumber, Tagged, Writer};
+use crate::der::asn1::{ContextSpecificRef, OctetStringRef};
+use crate::der::{
+	Choice, Decode, Encode, EncodeValue, Enumerated, FixedTag, Length, Sequence, Tag, TagMode, TagNumber, Tagged,
+	Writer,
+};
 use crate::policy::TransitStatus;
 use crate::urn::Urn;
-use crate::wire::{octets_ref, wire_sequence, SequenceOfRef};
+use crate::wire::{default_field, octets_ref, octets_seq_refs, wire_sequence, SequenceOfRef};
 use crate::{Beamable, Message, MessagePriority, TightBeamError, Version};
 
 /// The inbound message envelope for the cluster gateway, an ASN.1 CHOICE.
@@ -63,6 +68,88 @@ pub enum ClusterRequest {
 	ReconcileGossip(GossipReconciliation),
 }
 
+/// A [`ClusterRequest`] that the gateway reads in place from the body of its
+/// frame. It borrows its octet strings and the audience it names, and it
+/// owns the parts that the gateway keeps.
+///
+/// - Each alternative decodes the DER of the owned alternative, under the same context tag.
+/// - It refuses what the owned request refuses, except an audience that is no [`SignerIdentifier`].
+/// - The request admission of the gateway ([`admit_request`]) is the one refusal of that audience.
+///
+/// `a_read_request_encodes_the_owned_request` and
+/// `a_read_request_refuses_what_the_owned_request_refuses` pin the two decodes.
+///
+/// [`admit_request`]: crate::colony::cluster::runtime::bounds::GatewayRuntimeCtx::admit_request
+#[derive(Debug, Choice, PartialEq)]
+pub(crate) enum ClusterRequestRef<'a> {
+	/// A read [`RegisterHiveRequest`] [context 0].
+	#[asn1(context_specific = "0", constructed = "true")]
+	RegisterHive(RegisterHiveRequestRef<'a>),
+	/// A read [`ServletAddressUpdate`] [context 1].
+	#[asn1(context_specific = "1", constructed = "true")]
+	ServletAddressUpdate(ServletAddressUpdateRef<'a>),
+	/// A read [`ClusterWorkRequest`] [context 2].
+	#[asn1(context_specific = "2", constructed = "true")]
+	Work(ClusterWorkRequestRef<'a>),
+	/// A read [`PeerAdvertisement`] [context 3].
+	#[asn1(context_specific = "3", constructed = "true")]
+	AdvertisePeer(PeerAdvertisementRef<'a>),
+	/// A read [`GossipRelay`] [context 4].
+	#[asn1(context_specific = "4", constructed = "true")]
+	Gossip(GossipRelayRef<'a>),
+	/// A read [`GossipPublish`] [context 5].
+	#[asn1(context_specific = "5", constructed = "true")]
+	PublishGossip(GossipPublishRef<'a>),
+	/// A read [`GossipReconciliation`] [context 6].
+	#[asn1(context_specific = "6", constructed = "true")]
+	ReconcileGossip(GossipReconciliationRef<'a>),
+}
+
+impl<'a> ClusterRequestRef<'a> {
+	/// The audience that this request names, for an alternative that names
+	/// one: the gateway of a hive request or a publish, and the member of a
+	/// relay.
+	pub(crate) fn audience(&self) -> Option<ArrivedElement<'a>> {
+		match self {
+			Self::RegisterHive(request) => Some(request.gateway),
+			Self::ServletAddressUpdate(update) => Some(update.gateway),
+			Self::Gossip(relay) => Some(relay.member),
+			Self::PublishGossip(publish) => Some(publish.gateway),
+			Self::Work(_) | Self::AdvertisePeer(_) | Self::ReconcileGossip(_) => None,
+		}
+	}
+}
+
+impl<'a> ArrivedMessage<'a> for ClusterRequestRef<'a> {
+	type Owned = ClusterRequest;
+}
+
+/// A form of the owned message [`Self::Owned`] that reads its parts in place
+/// from the body of a frame.
+///
+/// [`Self::read`] refuses each frame that [`Frame::decode_message`] refuses
+/// for the owned message, except a [`ClusterRequestRef`] whose audience is no
+/// [`SignerIdentifier`]. The request admission of the gateway
+/// ([`admit_request`]) refuses that one.
+///
+/// [`admit_request`]: crate::colony::cluster::runtime::bounds::GatewayRuntimeCtx::admit_request
+pub(crate) trait ArrivedMessage<'a>: Decode<'a> {
+	/// The owned message whose requirements a carrier of this form meets.
+	type Owned: Message;
+
+	/// Reads the body of `frame` in place, once the frame meets the
+	/// requirements of [`Self::Owned`].
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Frame::decode_message`] for [`Self::Owned`].
+	fn read(frame: &'a Frame) -> Result<Self, TightBeamError> {
+		let arrived = frame.cleartext_shape().map_err(TightBeamError::OpaqueBody)?;
+		arrived.admit::<Self::Owned>()?;
+		Ok(DerAdmission::SetOrder.decode(frame.message())?)
+	}
+}
+
 /// The request that registers a hive with a cluster.
 ///
 /// A hive sends it to a cluster controller to announce its availability and
@@ -83,6 +170,27 @@ pub struct RegisterHiveRequest {
 
 wire_sequence!(RegisterHiveRequest {
 	hive_addr: octets,
+	servlet_addresses: plain,
+	metadata: octets_opt,
+	gateway: plain,
+});
+
+/// A [`RegisterHiveRequest`] that the gateway reads in place. It owns the
+/// servlets and the metadata, which the membership step keeps.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RegisterHiveRequestRef<'a> {
+	/// The address that the cluster reaches the hive on for heartbeats.
+	pub(crate) hive_addr: OctetStringRef<'a>,
+	/// The servlet instances of the hive and their addresses.
+	pub(crate) servlet_addresses: Vec<ServletInfo>,
+	/// Opaque metadata about the hive, when the hive sends any.
+	pub(crate) metadata: Option<Vec<u8>>,
+	/// The gateway that the request names as its audience.
+	pub(crate) gateway: ArrivedElement<'a>,
+}
+
+wire_sequence!(RegisterHiveRequestRef<'a> {
+	hive_addr: plain,
 	servlet_addresses: plain,
 	metadata: octets_opt,
 	gateway: plain,
@@ -130,6 +238,22 @@ pub struct ServletAddressUpdate {
 	pub gateway: SignerIdentifier,
 }
 
+/// A [`ServletAddressUpdate`] that the gateway reads in place. It owns the
+/// changed servlets, which the route write keeps.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ServletAddressUpdateRef<'a> {
+	/// The hive identity URN, which matches the one assigned at registration.
+	pub(crate) hive_id: Urn<'static>,
+	/// The newly spawned servlet instances and their addresses.
+	pub(crate) added: Vec<ServletInfo>,
+	/// The instance URNs of the removed servlets.
+	pub(crate) removed: Vec<Urn<'static>>,
+	/// The gateway that the update names as its audience.
+	pub(crate) gateway: ArrivedElement<'a>,
+}
+
+wire_sequence!(ServletAddressUpdateRef<'a> { hive_id: plain, added: plain, removed: plain, gateway: plain });
+
 /// One servlet instance that enters or leaves a hive's slate.
 ///
 /// The encoded update carries an instance under `added` and a bare URN under
@@ -163,13 +287,20 @@ impl ServletChange {
 ///
 /// Each alternative encodes the alternative of the owned request that holds
 /// the same parts, under the same context tag.
-/// `a_lent_registration_encodes_the_owned_request` and
-/// `a_lent_update_encodes_the_owned_request` pin the two encodings.
+/// `a_lent_registration_encodes_the_owned_request`,
+/// `a_lent_update_encodes_the_owned_request`, and
+/// `a_lent_gossip_request_encodes_the_owned_request` pin the encodings.
 pub(crate) enum LentRequest<'a> {
 	/// A lent [`RegisterHiveRequest`] [context 0].
 	RegisterHive(LentRegistration<'a>),
 	/// A lent [`ServletAddressUpdate`] [context 1].
 	ServletAddressUpdate(LentAddressUpdate<'a>),
+	/// A lent [`PeerAdvertisement`] [context 3].
+	AdvertisePeer(LentAdvertisement<'a>),
+	/// A lent [`GossipRelay`] [context 4].
+	Gossip(LentRelay<'a>),
+	/// A lent [`GossipReconciliation`] [context 6].
+	ReconcileGossip(LentReconciliation<'a>),
 }
 
 impl LentMessage<ClusterRequest> for LentRequest<'_> {}
@@ -181,6 +312,9 @@ impl EncodeValue for LentRequest<'_> {
 		match self {
 			Self::RegisterHive(registration) => registration.encoded_len(),
 			Self::ServletAddressUpdate(update) => update.encoded_len(),
+			Self::AdvertisePeer(advertisement) => advertisement.encoded_len(),
+			Self::Gossip(relay) => relay.encoded_len(),
+			Self::ReconcileGossip(reconciliation) => reconciliation.encoded_len(),
 		}
 	}
 
@@ -188,6 +322,9 @@ impl EncodeValue for LentRequest<'_> {
 		match self {
 			Self::RegisterHive(registration) => registration.encode(writer),
 			Self::ServletAddressUpdate(update) => update.encode(writer),
+			Self::AdvertisePeer(advertisement) => advertisement.encode(writer),
+			Self::Gossip(relay) => relay.encode(writer),
+			Self::ReconcileGossip(reconciliation) => reconciliation.encode(writer),
 		}
 	}
 }
@@ -197,6 +334,9 @@ impl Tagged for LentRequest<'_> {
 		let number = match self {
 			Self::RegisterHive(_) => TagNumber::N0,
 			Self::ServletAddressUpdate(_) => TagNumber::N1,
+			Self::AdvertisePeer(_) => TagNumber::N3,
+			Self::Gossip(_) => TagNumber::N4,
+			Self::ReconcileGossip(_) => TagNumber::N6,
 		};
 
 		Tag::ContextSpecific { constructed: true, number }
@@ -301,6 +441,44 @@ pub struct PeerAdvertisement {
 
 wire_sequence!(PeerAdvertisement { gateway_addr: octets, advertised_types: plain });
 
+/// A [`PeerAdvertisement`] that the gateway reads in place. It owns the
+/// advertised types, which the slate keeps.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PeerAdvertisementRef<'a> {
+	/// The address peers dial to reach the sending gateway.
+	pub(crate) gateway_addr: OctetStringRef<'a>,
+	/// The servlet type URNs that the colony of the sender exports.
+	pub(crate) advertised_types: Vec<Urn<'static>>,
+}
+
+wire_sequence!(PeerAdvertisementRef<'a> { gateway_addr: plain, advertised_types: plain });
+
+/// A [`PeerAdvertisement`] that borrows its parts.
+///
+/// It encodes the layout that `wire_sequence!` gives the owned advertisement.
+pub(crate) struct LentAdvertisement<'a> {
+	/// The address peers dial to reach the sending gateway.
+	pub(crate) gateway_addr: &'a [u8],
+	/// The servlet type URNs that the colony of the sender exports.
+	pub(crate) advertised_types: &'a [Urn<'static>],
+}
+
+impl EncodeValue for LentAdvertisement<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		let gateway_addr = octets_ref(self.gateway_addr)?;
+		gateway_addr.encoded_len()? + SequenceOfRef(self.advertised_types).encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		octets_ref(self.gateway_addr)?.encode(writer)?;
+		SequenceOfRef(self.advertised_types).encode(writer)
+	}
+}
+
+impl FixedTag for LentAdvertisement<'_> {
+	const TAG: Tag = Tag::Sequence;
+}
+
 /// The response to a peer advertisement.
 #[derive(Debug, Beamable, Sequence, Clone, PartialEq)]
 pub struct PeerAdvertisementResponse {
@@ -382,6 +560,62 @@ impl GossipRumor {
 	}
 }
 
+/// The owned rumor lends itself, so a test composes a rumor frame of it.
+#[cfg(test)]
+impl LentMessage<GossipRumor> for GossipRumor {}
+
+/// A [`GossipRumor`] that the gateway reads in place from a publish.
+///
+/// It encodes the layout of the owned rumor, so it lends itself to the
+/// rumor frame that the gateway signs.
+#[derive(Debug, PartialEq)]
+pub(crate) struct GossipRumorRef<'a> {
+	/// The opaque payload, as `kind` names it.
+	pub(crate) payload: OctetStringRef<'a>,
+	/// How the receiver consumes `payload`.
+	pub(crate) kind: GossipRumorKind,
+}
+
+wire_sequence!(GossipRumorRef<'a> { payload: plain, kind: default(GossipRumorKind::Application) });
+
+impl LentMessage<GossipRumor> for GossipRumorRef<'_> {}
+
+/// A [`GossipRumor`] whose payload `P` is lent in place of the bytes that the
+/// owned rumor holds.
+///
+/// It encodes the layout that `wire_sequence!` gives the owned rumor.
+pub(crate) struct LentRumor<P> {
+	payload: P,
+	kind: GossipRumorKind,
+}
+
+impl<'a> LentRumor<FrameOctets<'a>> {
+	/// The advertisement rumor that carries `ad_frame`, an origin-signed ad
+	/// frame, which encodes into the rumor in place.
+	pub(crate) fn peer_advertisement(ad_frame: &'a Frame) -> Self {
+		Self { payload: FrameOctets(ad_frame), kind: GossipRumorKind::PeerAdvertisement }
+	}
+}
+
+impl<P: Encode> LentMessage<GossipRumor> for LentRumor<P> {}
+
+impl<P: Encode> EncodeValue for LentRumor<P> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		let kind = default_field(&self.kind, GossipRumorKind::Application);
+		self.payload.encoded_len()? + kind.encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		let kind = default_field(&self.kind, GossipRumorKind::Application);
+		self.payload.encode(writer)?;
+		kind.encode(writer)
+	}
+}
+
+impl<P> FixedTag for LentRumor<P> {
+	const TAG: Tag = Tag::Sequence;
+}
+
 /// A publisher's request that one gateway flood one rumor.
 ///
 /// The gateway signs the rumor as its origin, so a publish that applied at a
@@ -411,6 +645,56 @@ pub struct GossipRelay {
 	/// The `SignerIdentifier` of the certificate that the member presented on
 	/// the dial. A member refuses a relay that names another member.
 	pub member: SignerIdentifier,
+}
+
+/// A [`GossipPublish`] that the gateway reads in place.
+#[derive(Debug, PartialEq)]
+pub(crate) struct GossipPublishRef<'a> {
+	/// The rumor that the gateway signs and floods.
+	pub(crate) rumor: GossipRumorRef<'a>,
+	/// The gateway that the publish names as its audience.
+	pub(crate) gateway: ArrivedElement<'a>,
+}
+
+wire_sequence!(GossipPublishRef<'a> { rumor: plain, gateway: plain });
+
+/// A [`GossipRelay`] that the member reads in place. It owns the rumor frame,
+/// which the journal keeps.
+#[derive(Debug, PartialEq)]
+pub(crate) struct GossipRelayRef<'a> {
+	/// The rumor frame, under the signature of its origin, boxed as the owned
+	/// relay boxes it.
+	pub(crate) rumor: Box<Frame>,
+	/// The member that the relay names as its audience.
+	pub(crate) member: ArrivedElement<'a>,
+}
+
+wire_sequence!(GossipRelayRef<'a> { rumor: plain, member: plain });
+
+/// A [`GossipRelay`] that borrows the rumor frame, and that reads the member
+/// in place from the certificate the member presented.
+///
+/// It encodes the layout that the `Sequence` derive gives the owned relay.
+pub(crate) struct LentRelay<'a> {
+	/// The rumor frame, under the signature of its origin.
+	pub(crate) rumor: &'a Frame,
+	/// The member that the relay names.
+	pub(crate) member: SignerIdentifierRef<'a>,
+}
+
+impl EncodeValue for LentRelay<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		self.rumor.encoded_len()? + self.member.encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		self.rumor.encode(writer)?;
+		self.member.encode(writer)
+	}
+}
+
+impl FixedTag for LentRelay<'_> {
+	const TAG: Tag = Tag::Sequence;
 }
 
 /// The response to a gossip rumor.
@@ -453,6 +737,58 @@ pub struct GossipReconciliation {
 
 wire_sequence!(GossipReconciliation { held: octets_seq });
 
+/// A [`GossipReconciliation`] that the gateway reads in place.
+#[derive(Debug, PartialEq)]
+pub(crate) struct GossipReconciliationRef<'a> {
+	/// The content digests the sender retains.
+	pub(crate) held: Vec<OctetStringRef<'a>>,
+}
+
+wire_sequence!(GossipReconciliationRef<'a> { held: plain });
+
+/// A [`GossipReconciliation`] that reads each held digest in place.
+///
+/// It encodes the layout that `wire_sequence!` gives the owned summary.
+pub(crate) struct LentReconciliation<'a> {
+	/// The content digests that the sender retains.
+	pub(crate) held: &'a [GossipDigest],
+}
+
+impl EncodeValue for LentReconciliation<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		HeldDigests(self.held).encoded_len()
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		HeldDigests(self.held).encode(writer)
+	}
+}
+
+impl FixedTag for LentReconciliation<'_> {
+	const TAG: Tag = Tag::Sequence;
+}
+
+/// Digests as an encodable `SEQUENCE OF OCTET STRING`, each read in place.
+struct HeldDigests<'a>(&'a [GossipDigest]);
+
+impl EncodeValue for HeldDigests<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		self.0.iter().try_fold(Length::ZERO, |length, digest| {
+			length + octets_ref(digest.as_bytes())?.encoded_len()?
+		})
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		self.0
+			.iter()
+			.try_for_each(|digest| octets_ref(digest.as_bytes())?.encode(writer))
+	}
+}
+
+impl FixedTag for HeldDigests<'_> {
+	const TAG: Tag = Tag::Sequence;
+}
+
 /// One peer shared over peer exchange, as an identity and where to dial it.
 ///
 /// A sharer only exchanges peers it verified itself, yet the entry is an
@@ -472,6 +808,18 @@ pub struct PeerGossip {
 
 wire_sequence!(PeerGossip { peer_id: octets, gateway_addr: octets });
 
+/// A [`PeerGossip`] entry read in place, from a reply or from the state that
+/// a sharer lends to its own reply.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PeerGossipRef<'a> {
+	/// The certificate fingerprint that the sharer verified the peer under.
+	pub(crate) peer_id: OctetStringRef<'a>,
+	/// The address that the sharer dialed the peer gateway at.
+	pub(crate) gateway_addr: OctetStringRef<'a>,
+}
+
+wire_sequence!(PeerGossipRef<'a> { peer_id: plain, gateway_addr: plain });
+
 /// The reply to a [`GossipReconciliation`], which names the digests the
 /// peer lacks and wants as [`ClusterRequest::Gossip`] rumors.
 #[derive(Debug, Beamable, Clone, PartialEq)]
@@ -487,6 +835,48 @@ pub struct GossipWant {
 }
 
 wire_sequence!(GossipWant { want: octets_seq, pex: plain });
+
+/// A [`GossipWant`] that the requester reads in place from the reply.
+#[derive(Debug, PartialEq)]
+pub(crate) struct GossipWantRef<'a> {
+	/// The content digests that the replier lacks and requests.
+	pub(crate) want: Vec<OctetStringRef<'a>>,
+	/// The peer-exchange sample of the replier.
+	pub(crate) pex: Vec<PeerGossipRef<'a>>,
+}
+
+wire_sequence!(GossipWantRef<'a> { want: plain, pex: plain });
+
+impl<'a> ArrivedMessage<'a> for GossipWantRef<'a> {
+	type Owned = GossipWant;
+}
+
+/// A [`GossipWant`] whose peer exchange is lent in place of owned entries.
+///
+/// It encodes the layout that `wire_sequence!` gives the owned reply.
+pub(crate) struct LentWant<'a> {
+	/// The content digests that the replier lacks and requests.
+	pub(crate) want: &'a [Vec<u8>],
+	/// The peer-exchange sample of the replier.
+	pub(crate) pex: &'a [PeerGossipRef<'a>],
+}
+
+impl LentMessage<GossipWant> for LentWant<'_> {}
+
+impl EncodeValue for LentWant<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		octets_seq_refs(self.want)?.encoded_len()? + SequenceOfRef(self.pex).encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		octets_seq_refs(self.want)?.encode(writer)?;
+		SequenceOfRef(self.pex).encode(writer)
+	}
+}
+
+impl FixedTag for LentWant<'_> {
+	const TAG: Tag = Tag::Sequence;
+}
 
 /// The request that activates a servlet on a hive.
 ///
@@ -733,14 +1123,14 @@ impl ClusterCommand {
 	}
 
 	/// The record of this command once the hive carries it out and answers it
-	/// with `response`.
+	/// with `answer`.
 	///
-	/// A spawn names the instance `response` names, a stop names its own, and a
+	/// A spawn names the instance `answer` names, a stop names its own, and a
 	/// command that reads the hive has no record.
-	pub(crate) fn accepted<'a>(&'a self, response: &'a ClusterCommandResponse) -> Option<AcceptedRecord<'a>> {
+	pub(crate) fn accepted<'a>(&'a self, answer: &'a impl CommandAnswer) -> Option<AcceptedRecord<'a>> {
 		match self {
 			Self::Manage(HiveManagement::Spawn(_)) => {
-				let instance = response.spawned();
+				let instance = answer.spawned();
 				Some(AcceptedRecord { name: "Spawn", instance })
 			}
 			Self::Manage(HiveManagement::Stop(stop)) => {
@@ -803,6 +1193,20 @@ impl ReplyShape {
 		self.form().reply(id, response)
 	}
 
+	/// Answers the frame `id` with `response`, a lent form of the response, in
+	/// this shape, at the priority the shape names.
+	///
+	/// # Errors
+	///
+	/// - [`TightBeamError`] -- the frame builder refuses the frame, such as when `response` fails to encode.
+	pub(crate) fn lent_reply(
+		self,
+		id: impl AsRef<[u8]>,
+		response: &impl LentMessage<ClusterCommandResponse>,
+	) -> Result<Option<Frame>, TightBeamError> {
+		self.form().lent_reply::<ClusterCommandResponse>(id, response)
+	}
+
 	/// Refuses the frame `id` with `status` in this shape.
 	///
 	/// The refusal body is [`ClusterCommandResponse::refusal`] and the
@@ -837,15 +1241,31 @@ impl ReplyForm {
 	///
 	/// - [`TightBeamError`] -- the frame builder refuses the frame, such as when `message` fails to encode.
 	pub(crate) fn reply<M: Message>(self, id: impl AsRef<[u8]>, message: M) -> Result<Option<Frame>, TightBeamError> {
-		let frame = match self {
-			Self::Plain => Version::V0.compose().with_id(id).with_order(0).with_message(message).build()?,
-			Self::Prioritized(priority) => {
-				let prioritized = Version::V2.compose().with_priority(priority);
-				prioritized.with_id(id).with_order(0).with_message(message).build()?
-			}
-		};
-
+		let frame = self.compose(id).with_message(message).build()?;
 		Ok(Some(frame))
+	}
+
+	/// Answers the frame `id` with `message`, a lent form of `M`, in this
+	/// form.
+	///
+	/// # Errors
+	///
+	/// - [`TightBeamError`] -- the frame builder refuses the frame, such as when `message` fails to encode.
+	pub(crate) fn lent_reply<M: Message>(
+		self,
+		id: impl AsRef<[u8]>,
+		message: &impl LentMessage<M>,
+	) -> Result<Option<Frame>, TightBeamError> {
+		let frame = self.compose(id).with_lent_message(message).build()?;
+		Ok(Some(frame))
+	}
+
+	/// The builder of a reply in this form under `id`, at order 0.
+	fn compose<M: Message>(self, id: impl AsRef<[u8]>) -> FrameBuilder<M> {
+		match self {
+			Self::Plain => Version::V0.compose().with_id(id).with_order(0),
+			Self::Prioritized(priority) => Version::V2.compose().with_priority(priority).with_id(id).with_order(0),
+		}
 	}
 }
 
@@ -890,6 +1310,86 @@ pub struct SpawnServletResult {
 }
 
 wire_sequence!(SpawnServletResult { status: plain, servlet_address: octets_opt, servlet_id: plain });
+
+/// The `Ok` answer to a spawn, lent in place of the [`ClusterCommandResponse`]
+/// that [`HiveManagementOutcome::spawn_ok`] builds. It borrows the address and
+/// the instance of the spawned servlet.
+///
+/// It encodes the layout that the `Choice` derives and `wire_sequence!` give
+/// the owned answer. `a_lent_spawn_encodes_the_owned_answer` pins the
+/// encoding.
+pub(crate) struct LentSpawned<'a> {
+	/// The address that the spawned servlet answers at.
+	pub(crate) address: &'a [u8],
+	/// The instance URN of the spawned servlet.
+	pub(crate) instance: &'a Urn<'static>,
+}
+
+impl LentMessage<ClusterCommandResponse> for LentSpawned<'_> {}
+
+impl CommandAnswer for LentSpawned<'_> {
+	fn spawned(&self) -> Option<&Urn<'static>> {
+		Some(self.instance)
+	}
+}
+
+impl<'a> LentSpawned<'a> {
+	/// The `Ok` spawn result that names the address and the instance.
+	fn result(&self) -> crate::der::Result<LentSpawnResult<'a>> {
+		let address = octets_ref(self.address)?;
+		Ok(LentSpawnResult { address, instance: self.instance })
+	}
+}
+
+/// The tags of [`ClusterCommandResponse::Manage`] and
+/// [`HiveManagementOutcome::Spawn`] are `EXPLICIT`, so the content is the
+/// whole encoding of the spawn alternative (X.690 § 8.14).
+impl EncodeValue for LentSpawned<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		self.result()?.alternative().encoded_len()
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		self.result()?.alternative().encode(writer)
+	}
+}
+
+impl FixedTag for LentSpawned<'_> {
+	const TAG: Tag = Tag::ContextSpecific { constructed: true, number: TagNumber::N1 };
+}
+
+/// An `Ok` [`SpawnServletResult`] that borrows the address and the instance
+/// of the spawned servlet.
+///
+/// It encodes the layout that `wire_sequence!` gives the owned result.
+struct LentSpawnResult<'a> {
+	address: OctetStringRef<'a>,
+	instance: &'a Urn<'static>,
+}
+
+impl LentSpawnResult<'_> {
+	/// This result under the `EXPLICIT` tag of the spawn alternative of
+	/// [`HiveManagementOutcome`].
+	fn alternative(&self) -> ContextSpecificRef<'_, Self> {
+		ContextSpecificRef { tag_number: TagNumber::N0, tag_mode: TagMode::Explicit, value: self }
+	}
+}
+
+impl EncodeValue for LentSpawnResult<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		TransitStatus::Ok.encoded_len()? + self.address.encoded_len()? + self.instance.encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		TransitStatus::Ok.encode(writer)?;
+		self.address.encode(writer)?;
+		self.instance.encode(writer)
+	}
+}
+
+impl FixedTag for LentSpawnResult<'_> {
+	const TAG: Tag = Tag::Sequence;
+}
 
 /// The result of a list request.
 #[derive(Debug, Beamable, Sequence, Clone, PartialEq)]
@@ -1194,10 +1694,24 @@ impl ClusterCommandResponse {
 			ReplyShape::Manage(manage) => Self::Manage(HiveManagementOutcome::refusal(manage, status)),
 		}
 	}
+}
 
-	/// The instance that this response names as spawned, for the answer to a
+/// A hive's answer to a cluster command that it carried out, owned or lent.
+///
+/// [`ClusterCommand::accepted`] reads the instance that an answer names, so
+/// the record of a spawn names the instance of its reply.
+pub(crate) trait CommandAnswer: LentMessage<ClusterCommandResponse> {
+	/// The instance that this answer names as spawned, for the answer to a
 	/// spawn.
-	pub(crate) fn spawned(&self) -> Option<&Urn<'static>> {
+	fn spawned(&self) -> Option<&Urn<'static>>;
+}
+
+/// The owned response lends itself, so an owned and a lent answer reply
+/// through [`ReplyShape::lent_reply`] alike.
+impl LentMessage<ClusterCommandResponse> for ClusterCommandResponse {}
+
+impl CommandAnswer for ClusterCommandResponse {
+	fn spawned(&self) -> Option<&Urn<'static>> {
 		let Self::Manage(HiveManagementOutcome::Spawn(spawned)) = self else {
 			return None;
 		};
@@ -1288,11 +1802,13 @@ impl IssuedOrder {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::asn1::admission::fixtures::{der_refusal, tlv};
+	use crate::asn1::admission::fixtures::{der_refusal, elements_of, tlv};
 	use crate::asn1::Version;
 	use crate::builder::{FrameBuilder, TypeBuilder};
 	use crate::clock::ManualClock;
 	use crate::colony::urn::ColonyNamespace;
+	use crate::colony::work::ClusterWorkResponse;
+	use crate::constants::DEFAULT_HOP_BUDGET;
 	use crate::crypto::hash::Sha3_256;
 	use crate::crypto::x509::Certificate;
 	use crate::der::{DecodeOwned, Encode, ErrorKind, Tag, TagNumber};
@@ -1573,6 +2089,200 @@ mod tests {
 			},
 			empty => GossipWant { want: vec![], pex: vec![] },
 		}
+	}
+
+	// A request read in place encodes the DER that it was read from, which is
+	// the DER of the owned request, in each alternative.
+	tb_cases! {
+		fn a_read_request_encodes_the_owned_request(owned: ClusterRequest) -> TestResult {
+			let der = encode(&owned)?;
+			let read: ClusterRequestRef<'_> = decode(&der)?;
+			assert_eq!(encode(&read)?, der);
+			Ok(())
+		}
+		cases {
+			register_hive => ClusterRequest::RegisterHive(registration(
+				vec![ServletInfo::fixture("127.0.0.1:9001")],
+				Some(b"hive"),
+			)),
+			servlet_address_update => ClusterRequest::ServletAddressUpdate(address_update(
+				vec![ServletInfo::fixture("127.0.0.1:9001")],
+				vec![ColonyNamespace::instance_fixture("ping", "127.0.0.1:9100")],
+			)),
+			work => ClusterRequest::Work(work_request()),
+			advertise_peer => ClusterRequest::AdvertisePeer(PeerAdvertisement {
+				gateway_addr: b"127.0.0.1:9000".to_vec(),
+				advertised_types: vec![ColonyNamespace::servlet_fixture("ping")],
+			}),
+			gossip => ClusterRequest::Gossip(GossipRelay {
+				rumor: Box::new(gossip_frame()),
+				member: ServletInfo::fixture_signer(),
+			}),
+			publish_gossip => ClusterRequest::PublishGossip(GossipPublish {
+				rumor: GossipRumor::peer_advertisement(vec![0x02, 0x01, 0x2A]),
+				gateway: ServletInfo::fixture_signer(),
+			}),
+			reconcile_gossip => ClusterRequest::ReconcileGossip(GossipReconciliation {
+				held: vec![vec![0xAAu8; 32], vec![0xBBu8; 32]],
+			}),
+		}
+	}
+
+	/// The constructed context tag `[number]` around `contents`.
+	fn alternative(number: TagNumber, contents: &[u8]) -> Vec<u8> {
+		tlv(Tag::ContextSpecific { constructed: true, number }, contents)
+	}
+
+	/// The `[number]` alternative around the SEQUENCE of the fields of
+	/// `owned`, with `stated` after them.
+	fn with_field(number: TagNumber, owned: &impl Encode, stated: &[u8]) -> Vec<u8> {
+		let mut fields = elements_of(encode(owned).expect("the owned value encodes"));
+		fields.push(stated.to_vec());
+		alternative(number, &tlv(Tag::Sequence, &fields.concat()))
+	}
+
+	/// A publish whose rumor states the application kind, its DER default.
+	fn publish_that_states_its_kind() -> Vec<u8> {
+		let kind = GossipRumorKind::Application as u8;
+		let rumor = tlv(
+			Tag::Sequence,
+			&[tlv(Tag::OctetString, &[0x2A]), tlv(Tag::Enumerated, &[kind])].concat(),
+		);
+		let gateway = encode(&ServletInfo::fixture_signer()).expect("the fixture signer encodes");
+		alternative(TagNumber::N5, &tlv(Tag::Sequence, &[rumor, gateway].concat()))
+	}
+
+	// A request read in place refuses each encoding that the owned request
+	// refuses, with the same kind of error. The audience is the one part that
+	// the read takes as one TLV, and the dispatch refuses it.
+	tb_cases! {
+		fn a_read_request_refuses_what_the_owned_request_refuses(der: Vec<u8>) {
+			let owned = decode_refusal::<ClusterRequest>(&der);
+			let read = der_refusal(ClusterRequestRef::from_der(&der));
+			assert_eq!((read.is_some(), read), (true, owned));
+		}
+		cases {
+			a_bare_work_request => work_request_der(),
+			an_unknown_alternative => alternative(TagNumber::N7, &tlv(Tag::Sequence, &[])),
+			a_work_request_that_states_its_default_budget => with_field(
+				TagNumber::N2,
+				&ClusterWorkRequest {
+					servlet_type: ColonyNamespace::servlet_fixture("ping"),
+					payload: vec![0x2A],
+					hops_remaining: DEFAULT_HOP_BUDGET,
+				},
+				&encode(&DEFAULT_HOP_BUDGET).expect("a budget encodes"),
+			),
+			a_publish_that_states_its_default_kind => publish_that_states_its_kind(),
+			an_advertisement_with_a_trailing_field => with_field(
+				TagNumber::N3,
+				&PeerAdvertisement { gateway_addr: b"127.0.0.1:9000".to_vec(), advertised_types: vec![] },
+				&[0x05, 0x00],
+			),
+		}
+	}
+
+	/// The DER of a lent request, which reads its member from `member`, the
+	/// fixture certificate, beside the owned request that holds its parts.
+	type LentAndOwned = fn(&Certificate) -> Result<(Vec<u8>, ClusterRequest), TightBeamError>;
+
+	// Each lent gossip request encodes the owned request that holds its parts.
+	tb_cases! {
+		fn a_lent_gossip_request_encodes_the_owned_request(lent_and_owned: LentAndOwned) -> TestResult {
+			let (lent, owned) = lent_and_owned(&TestCertificate::insecure_fixed())?;
+			assert_eq!(lent, encode(&owned)?);
+			Ok(())
+		}
+		cases {
+			advertisement => |_| {
+				let advertised_types = vec![ColonyNamespace::servlet_fixture("ping")];
+				let lent = LentAdvertisement { gateway_addr: b"127.0.0.1:9000", advertised_types: &advertised_types };
+				let lent = encode(&LentRequest::AdvertisePeer(lent))?;
+
+				let owned = PeerAdvertisement { gateway_addr: b"127.0.0.1:9000".to_vec(), advertised_types };
+				Ok((lent, ClusterRequest::AdvertisePeer(owned)))
+			},
+			relay => |member| {
+				let rumor = gossip_frame();
+				let lent = LentRelay { rumor: &rumor, member: SignerIdentifierRef::try_from(member)? };
+				let lent = encode(&LentRequest::Gossip(lent))?;
+
+				let owned = GossipRelay { rumor: Box::new(rumor), member: ServletInfo::fixture_signer() };
+				Ok((lent, ClusterRequest::Gossip(owned)))
+			},
+			reconciliation => |_| {
+				let held = vec![vec![0xAAu8; 32], vec![0xBBu8; 32]];
+				let digests: Option<Vec<GossipDigest>> = held.iter().map(GossipDigest::read::<Sha3_256>).collect();
+				let digests = digests.expect("each fixture digest is SHA3-256 wide");
+				let lent = encode(&LentRequest::ReconcileGossip(LentReconciliation { held: &digests }))?;
+
+				Ok((lent, ClusterRequest::ReconcileGossip(GossipReconciliation { held })))
+			},
+		}
+	}
+
+	/// A lent rumor encodes the rumor that owns the DER of its frame.
+	#[test]
+	fn a_lent_rumor_encodes_the_owned_rumor() -> TestResult {
+		let ad_frame = gossip_frame();
+		let lent = encode(&LentRumor::peer_advertisement(&ad_frame))?;
+		assert_eq!(lent, encode(&GossipRumor::peer_advertisement(encode(&ad_frame)?))?);
+		Ok(())
+	}
+
+	/// A lent want list encodes the want list that owns its entries.
+	#[test]
+	fn a_lent_want_encodes_the_owned_want() -> TestResult {
+		let (peer_id, gateway_addr) = ([1u8, 2, 3], b"127.0.0.1:9100");
+		let peer = PeerGossip { peer_id: peer_id.to_vec(), gateway_addr: gateway_addr.to_vec() };
+		let owned = GossipWant { want: vec![vec![0xAAu8; 32]], pex: vec![peer] };
+
+		let lent_peer = PeerGossipRef {
+			peer_id: OctetStringRef::new(&peer_id)?,
+			gateway_addr: OctetStringRef::new(gateway_addr)?,
+		};
+		let lent = encode(&LentWant { want: &owned.want, pex: &[lent_peer] })?;
+		assert_eq!(lent, encode(&owned)?);
+		Ok(())
+	}
+
+	/// A lent spawn answer encodes the owned answer that names the same
+	/// address and instance.
+	#[test]
+	fn a_lent_spawn_encodes_the_owned_answer() -> TestResult {
+		let address: &[u8] = b"127.0.0.1:8080";
+		let instance = ColonyNamespace::instance_fixture("worker", "127.0.0.1:8080");
+		let lent = encode(&LentSpawned { address, instance: &instance })?;
+
+		let owned = HiveManagementOutcome::spawn_ok(address, instance);
+		assert_eq!(lent, encode(&ClusterCommandResponse::Manage(owned))?);
+		Ok(())
+	}
+
+	// A reply composed from a lent message is the reply that the owned
+	// message composes, in each form.
+	tb_cases! {
+		fn a_lent_reply_is_the_reply_of_the_owned_message(form: ReplyForm) -> TestResult {
+			let owned = GossipWant { want: vec![vec![0xAAu8; 32]], pex: Vec::new() };
+			let lent = form.lent_reply::<GossipWant>(b"reply-1", &LentWant { want: &owned.want, pex: &[] })?;
+			assert_eq!(lent, form.reply(b"reply-1", owned)?);
+			Ok(())
+		}
+		cases {
+			plain => ReplyForm::Plain,
+			prioritized => ReplyForm::Prioritized(MessagePriority::NetworkControl),
+		}
+	}
+
+	/// A plain reply is the V0 frame of the encoded message under the id of
+	/// the request, so a relay of the encoded bytes answers as the reply does.
+	#[test]
+	fn a_plain_reply_is_the_v0_frame_of_its_encoded_message() -> TestResult {
+		let response = ClusterWorkResponse::ok(vec![0x2A]);
+		let encoded = encode(&response)?;
+		let reply = ReplyForm::Plain.reply(b"reply-1", response)?;
+		assert_eq!(reply, Some(Frame::v0(b"reply-1", encoded)));
+		Ok(())
 	}
 
 	/// The DER of `value`, beside what that DER decodes to.

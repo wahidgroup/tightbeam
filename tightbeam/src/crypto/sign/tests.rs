@@ -23,6 +23,7 @@ use crate::crypto::x509::KeyPurposes;
 use crate::crypto::x509::{ErasedSigning, PeerCertificate, Signing};
 use crate::der::asn1::{BitString, OctetString, SetOfVec};
 use crate::der::oid::AssociatedOid;
+use crate::der::referenced::OwnedToRef;
 use crate::der::{Any, AnyRef, Decode, Encode, ErrorKind, Tag};
 use crate::error::ReceivedExpectedError;
 use crate::marker::MaybeSendFuture;
@@ -206,13 +207,24 @@ fn attributes_without(signer_info: &SignerInfo, oid: ObjectIdentifier) -> Vec<At
 
 /// The algorithm protection attribute of `digest` beside `signature`.
 fn protection(digest: ObjectIdentifier, signature: ObjectIdentifier) -> Attribute {
+	let digest = TestAlgorithm::of(digest);
+	let signature = TestAlgorithm::of(signature);
 	let protection = CmsAlgorithmProtection {
-		digest_algorithm: TestAlgorithm::of(digest),
-		signature_algorithm: Some(TestAlgorithm::of(signature)),
+		digest_algorithm: digest.owned_to_ref(),
+		signature_algorithm: Some(signature.owned_to_ref()),
 		mac_algorithm: None,
 	};
 
 	let value = Any::encode_from(&protection).expect("the attribute encodes");
+	let values = SetOfVec::try_from(vec![value]).expect("one value forms a SET");
+	Attribute { oid: ATTR_CMS_ALGORITHM_PROTECTION, values }
+}
+
+/// The algorithm protection attribute of [`signed`], with its value under
+/// `tag` and its contents as they stand.
+fn protection_under(tag: Tag) -> Attribute {
+	let value = TestAttributes::value(&signed(), ATTR_CMS_ALGORITHM_PROTECTION);
+	let value = Any::new(tag, value.value()).expect("the contents fit a value");
 	let values = SetOfVec::try_from(vec![value]).expect("one value forms a SET");
 	Attribute { oid: ATTR_CMS_ALGORITHM_PROTECTION, values }
 }
@@ -459,8 +471,9 @@ fn a_signer_info_with_no_signed_attributes_is_refused() {
 
 // A `SignerInfo` whose signed attributes lack the message digest or the
 // algorithm protection, hold an algorithm protection that names another
-// digest than the `SignerInfo` does (RFC 6211 §3), or hold one attribute
-// beyond the required set is refused, even when its signature covers them.
+// digest than the `SignerInfo` does (RFC 6211 §3) or that is no SEQUENCE,
+// or hold one attribute beyond the required set is refused, even when its
+// signature covers them.
 crate::tb_cases! {
 	fn a_signer_info_with_tampered_signed_attributes_is_refused(attributes: Vec<Attribute>) {
 		let tampered = resigned(&signed(), attributes);
@@ -474,6 +487,11 @@ crate::tb_cases! {
 		mismatched_protection => [
 			attributes_without(&signed(), ATTR_CMS_ALGORITHM_PROTECTION),
 			vec![protection(HASH_SHA3_512, SIGNER_ECDSA_WITH_SHA3_256)],
+		]
+		.concat(),
+		protection_of_another_tag => [
+			attributes_without(&signed(), ATTR_CMS_ALGORITHM_PROTECTION),
+			vec![protection_under(Tag::Set)],
 		]
 		.concat(),
 		extra_attribute => [attributes_of(&signed()), vec![receipt_role(1)]].concat(),
@@ -501,6 +519,55 @@ fn a_signer_info_read_as_another_content_type_is_refused() {
 
 	let refused = CmsSigner::verify::<Secp256k1Signature, _>(&signer_info, key.verifying_key(), content);
 	assert!(matches!(refused, Err(SignerError::SignedAttributes)));
+}
+
+/// A signature over one content verifies over no other, because the message
+/// digest is a signed attribute.
+#[test]
+fn a_signer_info_read_over_another_content_is_refused() {
+	let signer_info = signed();
+	let key = TestKey::insecure_fixed_signing();
+	let content = SignedContent::data(b"another content");
+
+	let refused = CmsSigner::verify::<Secp256k1Signature, _>(&signer_info, key.verifying_key(), content);
+	assert!(matches!(refused, Err(SignerError::SignedAttributes)));
+}
+
+/// A `SignerInfo` signed under a profile attribute verifies under the profile
+/// that names that attribute.
+#[test]
+fn a_signer_info_verifies_under_its_profile() -> TestResult {
+	let key = TestKey::insecure_fixed_signing();
+	let profile = || SignedContent::data(CONTENT).with_attribute(receipt_role(1));
+	let signer_info = signed_by(&certified_fixed_key(), profile());
+
+	CmsSigner::verify::<Secp256k1Signature, _>(&signer_info, key.verifying_key(), profile())?;
+	Ok(())
+}
+
+/// A `SignerInfo` signed under a profile attribute is refused under a profile
+/// that names another value of that attribute.
+#[test]
+fn a_signer_info_read_under_another_profile_value_is_refused() {
+	let key = TestKey::insecure_fixed_signing();
+	let signed_content = SignedContent::data(CONTENT).with_attribute(receipt_role(1));
+	let signer_info = signed_by(&certified_fixed_key(), signed_content);
+	let content = SignedContent::data(CONTENT).with_attribute(receipt_role(2));
+
+	let refused = CmsSigner::verify::<Secp256k1Signature, _>(&signer_info, key.verifying_key(), content);
+	assert!(matches!(refused, Err(SignerError::SignedAttributes)));
+}
+
+/// A verify under a profile attribute of a required OID is refused, as
+/// [`CmsSigner::draft`] refuses it.
+#[test]
+fn a_verify_under_a_profile_attribute_of_a_required_oid_is_refused() -> TestResult {
+	let key = TestKey::insecure_fixed_signing();
+	let content = SignedContent::data(CONTENT).with_single_valued(ATTR_CONTENT_TYPE, Any::encode_from(&DATA)?)?;
+
+	let refused = CmsSigner::verify::<Secp256k1Signature, _>(&signed(), key.verifying_key(), content);
+	assert!(matches!(refused, Err(SignerError::DuplicateAttribute(found)) if found == ATTR_CONTENT_TYPE));
+	Ok(())
 }
 
 // A `SignerInfo` whose digest algorithm is not the one its signature
@@ -1096,9 +1163,9 @@ mod presented {
 		Ok(())
 	}
 
-	/// The path the one signer presents moves out of `certificates`, which the
-	/// call leaves empty, as a server takes it from a client Finished (RFC
-	/// 5652 §5.3).
+	/// The path the one signer presents moves out of `certificates`, which
+	/// holds certificates alone, so the call leaves it empty, as a server
+	/// takes it from a client Finished (RFC 5652 §5.3).
 	#[test]
 	fn taking_the_signer_path_moves_the_set_out() -> TestResult {
 		let identity = chained_identity();
@@ -1115,8 +1182,8 @@ mod presented {
 		Ok(())
 	}
 
-	/// A set that holds no certificate the signer names gives no path, and the
-	/// call still leaves the set empty.
+	/// A set of certificates that holds none the signer names gives no path,
+	/// and the call still leaves the set empty.
 	#[test]
 	fn taking_from_a_set_without_the_signer_certificate_takes_no_path() -> TestResult {
 		let other = TestCertificate::self_signed(&TestKey::fixed(0x04));
@@ -1180,7 +1247,8 @@ mod presented {
 		let signed_data = signed_data_carrying([other.to_owned(), named.to_owned()]);
 		let received = received_wire(&signed_data);
 
-		let (path, _) = received.signer_path()?.ok_or("the set holds the named certificate")?;
+		let received = received.signer_path()?.ok_or("the set holds the named certificate")?;
+		let (path, _) = received.into_parts();
 		let (leaf, issuers) = path.into_parts();
 		assert_eq!((leaf, issuers.as_slice()), (named, [].as_slice()));
 		Ok(())
@@ -1197,8 +1265,29 @@ mod presented {
 		let signed_data = signed_data_of(signer, presented);
 		let received = WireDer::<SignedData>::try_from(signed_data.to_der()?.as_slice())?;
 
-		let (_, field) = received.signer_path()?.ok_or("the set holds the named certificate")?;
-		assert_eq!(field, identity.presented().field());
+		let received = received.signer_path()?.ok_or("the set holds the named certificate")?;
+		assert_eq!(received.certificates(), identity.presented().field());
+		Ok(())
+	}
+
+	/// The path the one signer of a received `SignedData` presents moves out
+	/// of `certificates`, which holds certificates alone, so the call leaves
+	/// it empty, as a client takes it from a reply (RFC 5652 §5.3).
+	#[test]
+	fn the_received_path_moves_the_set_out() -> TestResult {
+		let identity = chained_identity();
+		let signer = signed_by_identity(&identity);
+		let presented = Some(identity.presented().set());
+		let signed_data = signed_data_of(signer, presented);
+		let received = WireDer::<SignedData>::try_from(signed_data.to_der()?.as_slice())?;
+
+		let received = received.signer_path()?.ok_or("the set holds the named certificate")?;
+		let (path, signed_data) = received.into_parts();
+		let (leaf, issuers) = path.into_parts();
+
+		let [chained_leaf, intermediate] = chained_certificates();
+		let taken = (leaf, issuers.as_slice(), signed_data.certificates);
+		assert_eq!(taken, (chained_leaf, [intermediate].as_slice(), None));
 		Ok(())
 	}
 
@@ -1220,6 +1309,68 @@ mod presented {
 				signed_data_carrying(iter::once(named).chain(TestCertificate::strangers(8)))
 			},
 			with_a_choice_of_another_format => signed_data_of_nine_choices(),
+		}
+	}
+
+	/// The `SignedData` of [`signed`] whose set holds the certificate its
+	/// signer names beside one choice of another format, which gives it
+	/// version 5 (RFC 5652 §5.1).
+	fn signed_data_beside_another_format() -> SignedData {
+		let named = CertificateChoices::Certificate(TestCertificate::insecure_fixed());
+		let set = SetOfVec::try_from(vec![named, other_format(0x00)]).expect("distinct choices are a SET");
+		signed_data_of(signed(), Some(CertificateSet(set))).into_inner()
+	}
+
+	/// A take of the path out of a received `SignedData`, which returns the
+	/// `SignedData` that the take leaves.
+	type TakePath = fn(&SignedData) -> Result<SignedData, SignerError>;
+
+	/// The `SignedData` that [`WireDer::signer_path`] leaves of
+	/// `signed_data`, as a client takes the path of a reply.
+	fn left_by_signer_path(signed_data: &SignedData) -> Result<SignedData, SignerError> {
+		let received = received_wire(signed_data).signer_path()?;
+		let (_, left) = received.expect("the set holds the named certificate").into_parts();
+		Ok(left)
+	}
+
+	/// The `SignedData` that [`Signed::take_signer_path`] leaves of
+	/// `signed_data`, as a server takes the path of a client Finished.
+	fn left_by_take_signer_path(signed_data: &SignedData) -> Result<SignedData, SignerError> {
+		let (left, _) = received_as_signed(signed_data).take_signer_path()?;
+		Ok(left)
+	}
+
+	// A take of the path leaves each choice of another format in the set, so
+	// the content of a `SignedData` that holds one reads at version 5 after
+	// the take (RFC 5652 §5.1).
+	crate::tb_cases! {
+		fn a_set_beside_another_format_reads_at_version_5_after(take: TakePath) -> TestResult {
+			let left = take(&signed_data_beside_another_format())?;
+			assert_eq!(left.content(DATA)?, CONTENT);
+			Ok(())
+		}
+		cases {
+			the_received_path => left_by_signer_path,
+			the_taken_path => left_by_take_signer_path,
+		}
+	}
+
+	// A take of the path leaves each choice of another format in the set, so
+	// the content of a `SignedData` that holds one is refused at version 3
+	// after the take (RFC 5652 §5.1).
+	crate::tb_cases! {
+		fn a_set_beside_another_format_is_refused_at_version_3_after(take: TakePath) -> TestResult {
+			let signed_data = SignedData { version: CmsVersion::V3, ..signed_data_beside_another_format() };
+			let left = take(&signed_data)?;
+
+			let refused = left.content(DATA);
+			let versions = ReceivedExpectedError::from((CmsVersion::V3, CmsVersion::V5));
+			assert!(matches!(refused, Err(SignerError::SignedDataVersion(received)) if received == versions));
+			Ok(())
+		}
+		cases {
+			the_received_path => left_by_signer_path,
+			the_taken_path => left_by_take_signer_path,
 		}
 	}
 
@@ -1521,7 +1672,7 @@ mod presented {
 		let sent = signed_data_of(signed(), Some(set)).to_der()?;
 
 		let arrived = ArrivedCertificates::read(&sent)?.ok_or("the SignedData carries its certificates")?;
-		let choices = AnyRef::from_der(arrived.field())?;
+		let choices = AnyRef::from_der(&sent[arrived.field_range()])?;
 		let refused = DerAdmission::SetOrder.admit(in_der_sort).map_err(|error| error.kind());
 		assert_eq!(refused, Err(ErrorKind::SetOrdering));
 		DerAdmission::SetOrder.admit(tlv(Tag::Set, choices.value()))?;

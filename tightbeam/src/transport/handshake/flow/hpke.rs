@@ -37,8 +37,8 @@ use crate::crypto::exchange::{KeyExchange, KeyShare};
 use crate::crypto::kdf::KdfSalt;
 use crate::crypto::sign::{CmsSigner, Signed, SignedContent, SignedDataExt, SignerInfoDraft, SigningIdentity};
 use crate::crypto::x509::{PeerCertificate, Signing};
-use crate::der::asn1::OctetStringRef;
-use crate::der::{Any, Decode, Encode, Tag};
+use crate::der::asn1::{ContextSpecificRef, OctetStringRef};
+use crate::der::{Any, Decode, Encode, EncodeValue, FixedTag, Length, Tag, TagMode, TagNumber, Writer};
 use crate::marker::MaybeSendFuture;
 use crate::oids::{DATA, HANDSHAKE_REPLY_CONTENT};
 use crate::random::{generate_nonce, CryptoRngCore};
@@ -49,7 +49,7 @@ use crate::transport::handshake::flow::{
 	sealed, ClientAgreement, ClientLegs, HandshakeFlow, Opened, OpeningIntake, OpeningParts, ReceivedShare,
 	ReplyBinding, ReplyIntake, ReplyParts, ReplyVerified, ServerAgreement, ServerLegs,
 };
-use crate::transport::handshake::negotiation::SecurityAccept;
+use crate::transport::handshake::negotiation::{SecurityAccept, SecurityOffer, TransportOffer};
 use crate::transport::handshake::peer::LearnedTrust;
 use crate::transport::handshake::primitives::transcript::Transcript;
 use crate::transport::handshake::primitives::TranscriptHash;
@@ -89,10 +89,10 @@ impl HpkeClientSettings {
 }
 
 /// What an HPKE client keeps from its hello to read the reply against.
-pub struct HpkeOpening {
+pub struct HpkeOpening<P: HandshakeProvider> {
 	/// The transcript, open over the hello as it was sent. A rewritten offer
 	/// changes the transcript hash (CWE-757).
-	transcript: Transcript,
+	transcript: Transcript<P::Digest>,
 	/// The client random the hello carried.
 	client_random: [u8; 32],
 }
@@ -101,10 +101,59 @@ pub struct HpkeOpening {
 /// half of its exchange, which the agreement reads in place.
 pub struct HpkePending<P: HandshakeProvider>(<Exchange<P> as KeyExchange>::Pending);
 
+/// A [`ClientHello`] that borrows its fields from the client that sends it.
+///
+/// It encodes the layout that the `Sequence` derive gives [`ClientHello`],
+/// and `a_lent_hello_encodes_as_the_owned_hello` pins the two encodings.
+struct ClientHelloRef<'a> {
+	/// The 32-byte anti-replay nonce.
+	client_random: OctetStringRef<'a>,
+	/// The octets of the client's agreement ephemeral `R`.
+	client_ephemeral: OctetStringRef<'a>,
+	/// The security profiles the client offers.
+	security_offer: Option<&'a SecurityOffer>,
+	/// The transport capabilities the client offers.
+	transport_offer: Option<&'a TransportOffer>,
+}
+
+impl ClientHelloRef<'_> {
+	/// The transport offer under the `EXPLICIT` context tag 0 that the derive
+	/// gives the field of the owned hello.
+	fn tagged_transport_offer(&self) -> Option<ContextSpecificRef<'_, TransportOffer>> {
+		let (tag_number, tag_mode) = (TagNumber::N0, TagMode::Explicit);
+		self.transport_offer
+			.map(|value| ContextSpecificRef { tag_number, tag_mode, value })
+	}
+}
+
+impl EncodeValue for ClientHelloRef<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		let security_offer = self.security_offer.map(Encode::encoded_len).transpose()?;
+		self.client_random.encoded_len()?
+			+ self.client_ephemeral.encoded_len()?
+			+ security_offer.unwrap_or_default()
+			+ self.tagged_transport_offer().encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		self.client_random.encode(writer)?;
+		self.client_ephemeral.encode(writer)?;
+		if let Some(security_offer) = self.security_offer {
+			security_offer.encode(writer)?;
+		}
+
+		self.tagged_transport_offer().encode(writer)
+	}
+}
+
+impl FixedTag for ClientHelloRef<'_> {
+	const TAG: Tag = Tag::Sequence;
+}
+
 impl<P: HandshakeProvider> ClientLegs<P> for Hpke {
 	type Settings = HpkeClientSettings;
 	type Trust = LearnedTrust;
-	type Opening = HpkeOpening;
+	type Opening = HpkeOpening<P>;
 	/// The pending half of the exchange. It is boxed, so a move to the
 	/// agreement copies a pointer, and it wipes in place where the box drops.
 	type Pending = Box<HpkePending<P>>;
@@ -130,17 +179,19 @@ impl<P: HandshakeProvider> ClientLegs<P> for Hpke {
 		let (pending, client_ephemeral) = Exchange::<P>::offer(rng);
 
 		// 2. Carry the hello as the OCTET STRING of a `ContentInfo` of type `id-data`, and encode it once.
-		let hello = ClientHello {
-			client_random: OctetString::new(client_random)?,
-			client_ephemeral: OctetString::new(client_ephemeral.to_octets())?,
-			security_offer: parts.security_offer.cloned(),
-			transport_offer: parts.transport_offer.cloned(),
+		let ephemeral_octets = client_ephemeral.to_octets();
+		let hello = ClientHelloRef {
+			client_random: OctetStringRef::new(&client_random)?,
+			client_ephemeral: OctetStringRef::new(&ephemeral_octets)?,
+			security_offer: parts.security_offer,
+			transport_offer: parts.transport_offer,
 		};
+
 		let content = Any::new(Tag::OctetString, hello.to_der()?)?;
 		let message = HandshakeMessage::try_from(ContentInfo { content_type: DATA, content })?;
 
 		// 3. Open the transcript over the hello as it was sent.
-		let mut transcript = Transcript::new();
+		let mut transcript = Transcript::<P::Digest>::new();
 		transcript.append(message.der())?;
 
 		let opening = HpkeOpening { transcript, client_random };
@@ -162,18 +213,21 @@ impl<P: HandshakeProvider> ClientLegs<P> for Hpke {
 
 		let content = reply.value().content(HANDSHAKE_REPLY_CONTENT)?;
 		let handshake = ServerHandshake::from_der(content)?;
+
 		transcript.append(content)?;
 
-		// 2. Build the path the reply's signer presents, parsed from the bytes
-		//    it arrived as, for the trust to admit, and bind the `certificates`
-		//    field as it arrived after the content, then seal.
+		// 2. Take the path the reply's signer presents out of the reply, parsed
+		//    from the bytes it arrived as, for the trust to admit, and bind the
+		//    `certificates` field as it arrived after the content, then seal.
 		let presented = reply.signer_path()?;
-		let (server, certificates) = presented.ok_or(HandshakeError::MissingServerCertificate)?;
-		transcript.append(certificates)?;
-		let transcript_hash = transcript.seal::<P::Digest>()?;
+		let presented = presented.ok_or(HandshakeError::MissingServerCertificate)?;
+
+		transcript.append(presented.certificates())?;
+
+		let transcript_hash = transcript.seal()?;
 
 		// 3. Keep the decoded reply, for its signature and its attributes.
-		let reply = reply.into_value();
+		let (server, reply) = presented.into_parts();
 
 		// 4. Return the facts of the reply, with the session receipt its signer
 		//    attached, and its share in its OCTET STRING until the signature
@@ -241,7 +295,7 @@ impl HpkeServerSettings {
 /// agree with.
 pub struct HpkeHello<P: HandshakeProvider> {
 	/// The transcript, open over the hello as it arrived.
-	transcript: Transcript,
+	transcript: Transcript<P::Digest>,
 	/// The client random the hello carried.
 	client_random: [u8; 32],
 	/// The client's share `R`, parsed once from the hello.
@@ -272,7 +326,7 @@ impl<P: HandshakeProvider> ServerLegs<P> for Hpke {
 	) -> Result<OpeningIntake<Self, P>, HandshakeError> {
 		// 1. Take the hello, and open the transcript over it as it arrived.
 		let hello = opening.data()?;
-		let mut transcript = Transcript::new();
+		let mut transcript = Transcript::<P::Digest>::new();
 		transcript.append(hello.der())?;
 
 		// 2. Decode the `ClientHello` from the OCTET STRING of a `ContentInfo` of type `id-data`.
@@ -327,7 +381,8 @@ impl<P: HandshakeProvider> ServerLegs<P> for Hpke {
 		let presented = identity.presented();
 		opened.transcript.append(&content)?;
 		opened.transcript.append(presented.field())?;
-		let transcript_hash = opened.transcript.seal::<P::Digest>()?;
+
+		let transcript_hash = opened.transcript.seal()?;
 
 		// 3. Draft the reply's `SignerInfo`, whose signed attributes carry the transcript hash.
 		let signed = SignedContent::new(HANDSHAKE_REPLY_CONTENT, &content).with_attribute(transcript_hash.attribute()?);
@@ -976,6 +1031,33 @@ mod tests {
 
 		let decoded = der_round_trip(&hello);
 		assert_eq!(decoded, hello);
+	}
+
+	// A lent hello encodes as the owned hello of the same fields, for each
+	// offer it carries: (the security offer, the transport offer).
+	crate::tb_cases! {
+		fn a_lent_hello_encodes_as_the_owned_hello(
+			(security_offer, transport_offer): (Option<SecurityOffer>, Option<TransportOffer>)
+		) -> TestResult {
+			let owned = ClientHello { security_offer, transport_offer, ..hello_of(&fixture_ephemeral(0x5f)) };
+			let lent = ClientHelloRef {
+				client_random: OctetStringRef::new(owned.client_random.as_bytes())?,
+				client_ephemeral: OctetStringRef::new(owned.client_ephemeral.as_bytes())?,
+				security_offer: owned.security_offer.as_ref(),
+				transport_offer: owned.transport_offer.as_ref(),
+			};
+
+			assert_eq!(lent.to_der()?, owned.to_der()?);
+			Ok(())
+		}
+		cases {
+			no_offer => (None, None),
+			security_offer => (Some(SecurityOffer::new(vec![create_default_test_profile()])), None),
+			transport_offer => (None, Some(TransportOffer::mux(16))),
+			both_offers => {
+				(Some(SecurityOffer::new(vec![create_default_test_profile()])), Some(TransportOffer::mux(16)))
+			},
+		}
 	}
 
 	/// The hello, the reply, and the closing of one HPKE handshake, as their

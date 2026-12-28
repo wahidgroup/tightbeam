@@ -75,6 +75,7 @@ pub use builders::{UrnBuilder, UrnSpecBuilder};
 pub use error::UrnValidationError;
 pub use spec::{UrnComponents, UrnSpec};
 
+use crate::der::asn1::Utf8StringRef;
 use crate::der::{DecodeValue, EncodeValue, FixedTag, Tag};
 
 /// An RFC 8141 URN.
@@ -790,10 +791,8 @@ impl<'a> DecodeValue<'a> for Urn<'static> {
 		_header: crate::der::Header,
 	) -> crate::der::Result<Self> {
 		let tag = Tag::Utf8String;
-		let utf8_str = String::decode_value(reader, _header)?;
-		let urn = utf8_str
-			.parse()
-			.map_err(|_| crate::der::Error::from(crate::der::ErrorKind::Value { tag }))?;
+		let utf8_str = Utf8StringRef::decode_value(reader, _header)?.as_str();
+		let urn = Urn::parse(utf8_str).map_err(|_| crate::der::Error::from(crate::der::ErrorKind::Value { tag }))?;
 
 		// The encoder writes the scheme as `urn:`, and text parsing reads it in
 		// any case, so DER admits the one spelling the encoder writes.
@@ -801,7 +800,7 @@ impl<'a> DecodeValue<'a> for Urn<'static> {
 			return Err(crate::der::ErrorKind::Noncanonical { tag }.into());
 		}
 
-		Ok(urn)
+		Ok(urn.into_owned())
 	}
 }
 

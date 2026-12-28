@@ -750,7 +750,7 @@ pub trait EncryptedMessageIO: MessageIO {
 
 		// A refused cleartext request returns its frame for retry evaluation.
 		let refused = status != TransitStatus::Ok;
-		let returned_message = refused.then(|| wire_envelope.cleartext_request()).flatten();
+		let returned_message = refused.then(|| wire_envelope.into_cleartext_request()).flatten();
 
 		let response_frame = response.map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()));
 		let returned_frame = returned_message.map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()));

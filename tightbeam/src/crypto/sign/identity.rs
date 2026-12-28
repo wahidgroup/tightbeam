@@ -36,19 +36,27 @@ use crate::crypto::x509::CertificateSpec;
 /// - refuses a key whose public half differs from the certificate's SubjectPublicKeyInfo, and
 /// - brings each value the provider returns to its canonical form.
 ///
-/// Both halves are `Arc`, and so is the `certificates` field the identity
-/// presents, which encodes once at construction. A clone also copies the
-/// `sid`.
+/// Every clone shares the one checked value and the `certificates` field
+/// that the identity presents, which encodes once at construction.
 #[derive(Clone)]
 pub struct SigningIdentity {
-	certificate: PeerCertificate<ErasedSigning>,
-	key: Arc<dyn SigningKeyProvider>,
-	sid: SignerIdentifier,
-	scheme: Scheme,
+	parts: Arc<SigningParts>,
 	/// The certificate and the issuers above it that a handshake reply and a
 	/// client Finished present in `certificates`.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	presented: PresentedCertificates,
+}
+
+/// What a [`SigningIdentity`] holds, checked against each other once.
+struct SigningParts {
+	/// The certificate, as the signing use admitted it.
+	certificate: PeerCertificate<ErasedSigning>,
+	/// The provider of the certificate's private key.
+	key: Arc<dyn SigningKeyProvider>,
+	/// The `SignerIdentifier` that names the certificate.
+	sid: SignerIdentifier,
+	/// The scheme of the provider that the constructor named.
+	scheme: Scheme,
 }
 
 impl SigningIdentity {
@@ -112,10 +120,7 @@ impl SigningIdentity {
 		let presented = PresentedCertificates::chain(certificate.certificate(), &[])?;
 
 		Ok(Self {
-			certificate,
-			key,
-			sid,
-			scheme,
+			parts: Arc::new(SigningParts { certificate, key, sid, scheme }),
 			#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 			presented,
 		})
@@ -187,12 +192,12 @@ impl SigningIdentity {
 
 	/// The certificate this identity presents.
 	pub fn certificate(&self) -> &Certificate {
-		self.certificate.certificate()
+		self.parts.certificate.certificate()
 	}
 
 	/// Shared handle to the certificate this identity presents.
 	pub fn certificate_arc(&self) -> Arc<Certificate> {
-		Arc::clone(self.certificate.certificate())
+		Arc::clone(self.parts.certificate.certificate())
 	}
 
 	/// The `certificates` field a handshake message of this identity
@@ -206,29 +211,29 @@ impl SigningIdentity {
 	/// it, which verifies the identity's own signatures under
 	/// [`Self::policy`].
 	pub fn signing_certificate(&self) -> &PeerCertificate<ErasedSigning> {
-		&self.certificate
+		&self.parts.certificate
 	}
 
 	/// The key provider behind this identity, which signs for it.
 	pub fn provider(&self) -> &dyn SigningKeyProvider {
-		self.key.as_ref()
+		self.parts.key.as_ref()
 	}
 
 	/// Shared handle to the key provider behind this identity.
 	pub fn provider_arc(&self) -> Arc<dyn SigningKeyProvider> {
-		Arc::clone(&self.key)
+		Arc::clone(&self.parts.key)
 	}
 
 	/// The `SignerIdentifier` that names this identity's certificate (RFC
 	/// 5652 §5.3).
 	pub fn signer_identifier(&self) -> &SignerIdentifier {
-		&self.sid
+		&self.parts.sid
 	}
 
 	/// The policy that verifies a signature of this identity's scheme, under
 	/// the scheme's key type.
 	pub fn policy(&self) -> &'static dyn VerificationPolicy {
-		self.scheme.policy()
+		self.parts.scheme.policy()
 	}
 
 	/// Draft the `SignerInfo` this identity signs over `content`, under the
@@ -239,7 +244,7 @@ impl SigningIdentity {
 	/// - [`SignerError::Encoding`] -- an attribute fails to encode.
 	/// - [`SignerError::DuplicateAttribute`] -- a profile attribute repeats an OID of the set.
 	pub fn draft(&self, content: SignedContent<'_>) -> Result<SignerInfoDraft, SignerError> {
-		self.scheme.draft(self.sid.clone(), content)
+		self.parts.scheme.draft(self.parts.sid.clone(), content)
 	}
 
 	/// Sign `prehash` with this identity's key, and return the signature in
@@ -251,8 +256,8 @@ impl SigningIdentity {
 	/// - [`SignerError::Key`] -- the provider fails to sign.
 	/// - [`SignerError::Signature`] -- the provider returns another encoding than its algorithm's.
 	pub async fn sign_prehash(&self, prehash: &[u8]) -> Result<Vec<u8>, SignerError> {
-		let signature = self.key.sign_prehash(prehash).await?;
-		self.scheme.canonical(&signature)
+		let signature = self.parts.key.sign_prehash(prehash).await?;
+		self.parts.scheme.canonical(&signature)
 	}
 
 	/// Sign `content` under the digest its signature algorithm names, and
@@ -277,7 +282,7 @@ impl fmt::Debug for SigningIdentity {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("SigningIdentity")
 			.field("subject", &self.certificate().tbs_certificate.subject)
-			.field("sid", &self.sid)
+			.field("sid", &self.parts.sid)
 			.finish_non_exhaustive()
 	}
 }

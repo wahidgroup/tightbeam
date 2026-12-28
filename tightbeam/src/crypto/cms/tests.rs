@@ -7,6 +7,7 @@ use crate::cms::enveloped_data::{
 	KekIdentifier, KekRecipientInfo, OtherRecipientInfo, RecipientIdentifier, RecipientInfo, RecipientInfos,
 };
 use crate::crypto::cms::kek;
+use crate::crypto::cms::recipient::CmsOriForKemOtherInfoRef;
 use crate::crypto::cms::{
 	ArrivedEnvelope, AuthEnvelopedData, BareKemKey, CmsOriForKemOtherInfo, EnvelopeError, GcmParameters, KemKeyHolder,
 	KemRecipient, KemRecipientInfo, KeyAgreementIdentity, Opener, Recipient,
@@ -22,13 +23,14 @@ use crate::crypto::sign::ecdsa::Secp256k1SigningKey;
 use crate::crypto::x509::error::CertificateValidationError;
 use crate::crypto::x509::utils::CertificateExt;
 use crate::crypto::x509::{KeyAgreement, KeyPurposes, PeerCertificate};
-use crate::der::asn1::{GeneralizedTime, Null, ObjectIdentifier, OctetString, SetOfVec};
+use crate::der::asn1::{GeneralizedTime, Null, ObjectIdentifier, OctetString, OctetStringRef, SetOfVec};
 use crate::der::oid::AssociatedOid;
+use crate::der::referenced::OwnedToRef;
 use crate::der::{Any, Decode, Encode, EncodeValue, Tagged};
 use crate::marker::MaybeSendFuture;
 use crate::oids::{
 	AES_128_GCM, AES_128_WRAP, AES_192_WRAP, AES_256_GCM, AES_256_WRAP, ATTR_CONTENT_TYPE, CURVE_SECP256K1, DATA,
-	DHKEM_SECP256K1, HKDF_SHA3_256, SIGNED_DATA,
+	DHKEM_SECP256K1, HKDF_SHA3_256, ORI_KEM, SIGNED_DATA,
 };
 use crate::runtime::rt;
 use crate::spki::AlgorithmIdentifierOwned;
@@ -578,6 +580,20 @@ fn a_kek_seal_opens_under_its_key() -> TestResult {
 	Ok(())
 }
 
+/// A KEK seal whose authenticated attributes exceed the stack buffer of the
+/// associated data opens under its key to its content.
+#[test]
+fn a_kek_seal_of_long_attributes_opens_under_its_key() -> TestResult {
+	let value = Any::encode_from(&OctetString::new([0x42u8; 300])?)?;
+	let values = SetOfVec::try_from(vec![value])?;
+	let long = Attribute { oid: ObjectIdentifier::new_unwrap("1.2.3.4.5"), values };
+	let sealed = AuthEnvelopedData::seal::<House>(kek_recipient_of(), DATA, CONTENT, [long], None)?;
+
+	let content = opened(sealed, &kek_opener(), DATA)?;
+	assert_eq!(content.to_insecure().as_slice(), CONTENT);
+	Ok(())
+}
+
 /// A KEM seal opens under the identity of its certificate to its content.
 #[test]
 fn a_kem_seal_opens_under_the_identity_of_its_certificate() -> TestResult {
@@ -659,8 +675,15 @@ fn known_other_info() -> CmsOriForKemOtherInfo {
 	CmsOriForKemOtherInfo { wrap: TestAlgorithm::of(AES_256_WRAP), kek_length: 32, ukm: Some(ukm) }
 }
 
+/// `info` borrowed, the form the KDF derives under.
+fn borrowed_other_info(info: &CmsOriForKemOtherInfo) -> CmsOriForKemOtherInfoRef<'_> {
+	let ukm = info.ukm.as_ref().map(OctetStringRef::from);
+	CmsOriForKemOtherInfoRef { wrap: info.wrap.owned_to_ref(), kek_length: info.kek_length, ukm }
+}
+
 /// The info encodes as RFC 9629 §5 writes it, with the `ukm` under an
-/// explicit `[0]`.
+/// explicit `[0]`, in its owned form and in the borrowed form the KDF derives
+/// under.
 ///
 /// The expected bytes come from an independent DER encoder in Python.
 #[test]
@@ -669,7 +692,9 @@ fn the_kem_other_info_encodes_as_rfc_9629_writes_it() -> TestResult {
 		"304f300b060960864801650304012d020120a03d043b74622f68616e647368616b652f6f70656e696e672f756b6d2f7631\
 		0707070707070707070707070707070707070707070707070707070707070707",
 	);
-	assert_eq!(known_other_info().to_der()?, expected);
+	let info = known_other_info();
+	assert_eq!(info.to_der()?, expected);
+	assert_eq!(borrowed_other_info(&info).to_der()?, expected);
 	Ok(())
 }
 
@@ -680,7 +705,8 @@ fn the_kem_other_info_encodes_as_rfc_9629_writes_it() -> TestResult {
 /// `hashlib`), so no code of the crate computes them.
 #[test]
 fn the_kem_kek_matches_its_known_answer() -> TestResult {
-	let kek = known_other_info().derive_kek::<HkdfSha3_256>(&[0x5au8; 32])?;
+	let info = known_other_info();
+	let kek = borrowed_other_info(&info).derive_kek::<HkdfSha3_256>(&[0x5au8; 32])?;
 	let expected = unhex("4a68f649a3e6c8d69006489c7f8feb66d581355fd186255227f3826d9639cc1c");
 	assert_eq!(kek.to_vec(), expected);
 	Ok(())
@@ -1085,6 +1111,29 @@ fn a_kem_recipient_that_names_another_certificate_is_refused() {
 	let other = kem_identity(OTHER_RECIPIENT);
 	let refused = opened(kem_sealed(), &kem_opener(&other), DATA);
 	assert!(matches!(refused, Err(EnvelopeError::RecipientIdentifier)));
+}
+
+/// A KEM recipient whose `rid` is no `RecipientIdentifier` is refused as an
+/// encoding, not as another recipient.
+#[test]
+fn a_kem_recipient_whose_rid_is_no_recipient_identifier_is_refused() -> TestResult {
+	let identity = kem_identity(RECIPIENT);
+	let envelope = kem_sealed_to(identity.recipient());
+	let kem = envelope.kem_recipient();
+
+	// The `rid` travels under the OCTET STRING tag in place of its `[0]`.
+	let mut der = kem.to_der()?;
+	let rid = kem.rid.to_der()?;
+	let at = der.windows(rid.len()).position(|window| window == rid.as_slice());
+	let at = at.ok_or("the encoding carries the rid")?;
+
+	der[at] = 0x04;
+
+	let other = OtherRecipientInfo { ori_type: ORI_KEM, ori_value: Any::from_der(&der)? };
+	let envelope = envelope.with_recipients([RecipientInfo::Ori(other)]);
+	let refused = opened(envelope, &kem_opener(&identity), DATA);
+	assert!(matches!(refused, Err(EnvelopeError::Encoding(_))));
+	Ok(())
 }
 
 /// The KEM ciphertext in its compressed form is refused, because DHKEM over

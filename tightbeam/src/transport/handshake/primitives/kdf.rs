@@ -168,14 +168,14 @@ pub fn kdf_chain<P: CryptoProvider>(
 	stages: &[KdfStage<'_>],
 	initial_salt: KdfSalt<'_>,
 ) -> Result<ZeroizingBytes, HandshakeError> {
-	if stages.is_empty() {
+	let Some((first, rest)) = stages.split_first() else {
 		return Ok(Zeroizing::new(Vec::new()));
-	}
+	};
 
 	// Each intermediate output is key material, so each stage holds it in a
 	// `Zeroizing` buffer that wipes it before the allocator reuses it.
-	let mut current = Zeroizing::new(initial_salt.as_bytes().to_vec());
-	for stage in stages {
+	let mut current = P::Kdf::derive_dynamic_key(first.input, first.info.as_bytes(), Some(initial_salt), 32)?;
+	for stage in rest {
 		let salt = KdfSalt::try_from(current.as_slice())?;
 		current = P::Kdf::derive_dynamic_key(stage.input, stage.info.as_bytes(), Some(salt), 32)?;
 	}

@@ -269,11 +269,20 @@ impl WantList {
 	#[must_use]
 	pub fn against<D: OutputSizeUser>(advertised: impl AsRef<[Vec<u8>]>, held: impl AsRef<[GossipDigest]>) -> Self {
 		let advertised = advertised.as_ref();
+		Self::against_entries::<D>(advertised.iter().map(Vec::as_slice), held)
+	}
+
+	/// The `advertised` entries, each read in place, that read as digests
+	/// under `D` and that `held` lacks, by the rule of [`Self::against`].
+	pub(crate) fn against_entries<'w, D: OutputSizeUser>(
+		advertised: impl IntoIterator<Item = &'w [u8]>,
+		held: impl AsRef<[GossipDigest]>,
+	) -> Self {
 		let held = held.as_ref();
 		let local: HashSet<&[u8]> = held.iter().map(GossipDigest::as_bytes).collect();
 
-		let lacking = advertised.iter().filter(|entry| !local.contains(entry.as_slice()));
-		Self::first_of_each::<D>(lacking)
+		let lacking = advertised.into_iter().filter(|entry| !local.contains(*entry));
+		Self::read_entries::<D>(lacking)
 	}
 
 	/// The entries of a received `want` list that read as digests under the
@@ -293,7 +302,7 @@ impl WantList {
 	#[must_use]
 	pub fn read<D: OutputSizeUser>(want: impl AsRef<[Vec<u8>]>) -> Self {
 		let want = want.as_ref();
-		Self::first_of_each::<D>(want.iter())
+		Self::read_entries::<D>(want.iter().map(Vec::as_slice))
 	}
 
 	/// The `entries` that read as digests under `D`, each once, in the order
@@ -301,9 +310,9 @@ impl WantList {
 	///
 	/// The set that drops a repeat borrows the received entries, so the list
 	/// copies an entry only when it keeps it.
-	fn first_of_each<'w, D: OutputSizeUser>(entries: impl Iterator<Item = &'w Vec<u8>>) -> Self {
+	pub(crate) fn read_entries<'w, D: OutputSizeUser>(entries: impl IntoIterator<Item = &'w [u8]>) -> Self {
 		let mut named: HashSet<&'w [u8]> = HashSet::new();
-		let first = entries.filter(|entry| named.insert(entry.as_slice()));
+		let first = entries.into_iter().filter(|entry| named.insert(*entry));
 
 		let digests = first.filter_map(GossipDigest::read::<D>).collect();
 		Self(digests)

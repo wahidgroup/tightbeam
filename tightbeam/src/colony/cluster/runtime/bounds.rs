@@ -7,7 +7,8 @@ use core::ops::Deref;
 use core::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use crate::builder::frame::{CheckDigestOid, FrameBuilder};
+use crate::asn1::ArrivedElement;
+use crate::builder::frame::{CheckDigestOid, FrameBuilder, LentMessage};
 use crate::clock::Timing;
 use crate::colony::cluster::gossip::RumorReach;
 use crate::colony::cluster::registry::ColonyMembership;
@@ -16,7 +17,7 @@ use crate::colony::cluster::runtime::gossip_tasks::PeerLedgers;
 use crate::colony::cluster::runtime::hop::{HivePlane, PeerPlane};
 use crate::colony::cluster::runtime::verify::RequestAudit;
 use crate::colony::cluster::{ClusterConfig, ClusterError, HiveRegistry, HopBudget, ServletRegistry, WireHopBudget};
-use crate::colony::protocol::{GossipRumor, IssueClock, IssuedOrder};
+use crate::colony::protocol::{ClusterRequest, GossipRumor, IssueClock, IssuedOrder, LentRequest};
 use crate::colony::urn::ServletTypeKey;
 use crate::crypto::profiles::DigestProvider;
 use crate::macros::server::AcceptedConnection;
@@ -209,6 +210,14 @@ pub(crate) struct ColonyConfig<P> {
 	/// The route key of the gossip ingress, minted once under the namespace
 	/// of the gateway.
 	gossip_ingress: Option<Arc<ServletTypeKey>>,
+	/// The DER that `der` writes for the audience of the gateway, encoded
+	/// once. An audience that a request names, admitted under
+	/// [`DerAdmission::SetOrder`], decodes to the audience of the gateway
+	/// exactly when its DER is this one. [`crate::encode`] arranges a SET out
+	/// of DER order, so its DER of such an audience decodes to another value.
+	///
+	/// [`DerAdmission::SetOrder`]: crate::asn1::admission::DerAdmission::SetOrder
+	audience: Arc<[u8]>,
 	protocol: PhantomData<fn() -> P>,
 }
 
@@ -222,17 +231,27 @@ impl<P> ColonyConfig<P> {
 	///   sleep, so no bounded wait of the gateway ends at its bound.
 	/// - The errors of [`ClusterConfig::gossip_ingress_key`] -- the ingress is
 	///   no bare servlet type of the namespace.
+	/// - [`ClusterError::Frame`] -- the audience of the gateway fails to encode.
 	pub(crate) fn new(config: ClusterConfig) -> Result<Self, ClusterError> {
 		if config.clock.timing() == Timing::Parks {
 			return Err(ClusterError::ClockParks);
 		}
 
 		let gossip_ingress = config.gossip_ingress_key()?.map(Arc::new);
+		let audience = crate::der::Encode::to_der(config.tls.audience()).map_err(TightBeamError::from)?;
+		let audience: Arc<[u8]> = Arc::from(audience);
 		let issue_clock = Arc::new(IssueClock::new(Arc::clone(&config.clock)));
 		let relay_clock = Arc::new(IssueClock::new(Arc::clone(&config.clock)));
 		let config = Arc::new(config);
 
-		Ok(Self { config, issue_clock, relay_clock, gossip_ingress, protocol: PhantomData })
+		Ok(Self {
+			config,
+			issue_clock,
+			relay_clock,
+			gossip_ingress,
+			audience,
+			protocol: PhantomData,
+		})
 	}
 
 	/// The issue time of the next signed control frame of this gateway, which
@@ -256,6 +275,28 @@ impl<P> ColonyConfig<P> {
 	pub(crate) fn gossip_ingress(&self) -> Option<&ServletTypeKey> {
 		self.gossip_ingress.as_deref()
 	}
+
+	/// Whether `audience`, as a request names it, names this gateway: its DER
+	/// is the DER of the audience of this gateway.
+	pub(crate) fn names_this_gateway(&self, audience: ArrivedElement<'_>) -> bool {
+		audience.as_der() == self.audience.as_ref()
+	}
+
+	/// Refuses a control frame whose `audience` names another gateway than
+	/// this one. A hive or a relaying peer names the audience of the gateway
+	/// that it dialed, so a frame signed for one gateway applies at that
+	/// gateway alone.
+	///
+	/// # Errors
+	///
+	/// - [`ClusterError::AudienceMismatch`] -- `audience` names another gateway.
+	pub(crate) fn refuse_other_audience(&self, audience: ArrivedElement<'_>) -> Result<(), ClusterError> {
+		if !self.names_this_gateway(audience) {
+			return Err(ClusterError::AudienceMismatch);
+		}
+
+		Ok(())
+	}
 }
 
 // The impl is manual because a derive would demand `P: Clone`, and the
@@ -264,8 +305,15 @@ impl<P> Clone for ColonyConfig<P> {
 	fn clone(&self) -> Self {
 		let (issue_clock, relay_clock) = (Arc::clone(&self.issue_clock), Arc::clone(&self.relay_clock));
 		let gossip_ingress = self.gossip_ingress.as_ref().map(Arc::clone);
-		let config = Arc::clone(&self.config);
-		Self { config, issue_clock, relay_clock, gossip_ingress, protocol: PhantomData }
+		let (config, audience) = (Arc::clone(&self.config), Arc::clone(&self.audience));
+		Self {
+			config,
+			issue_clock,
+			relay_clock,
+			gossip_ingress,
+			audience,
+			protocol: PhantomData,
+		}
 	}
 }
 
@@ -327,31 +375,48 @@ impl<P: ColonyDialProtocol> ColonyConfig<P> {
 	where
 		T: Message + CheckDigestOid<ColonyDigest<P>>,
 	{
-		let builder = FrameBuilder::from(Version::V2)
-			.with_id(id)
-			.with_order(issued.instant().get())
-			.with_message(message)
-			.with_priority(MessagePriority::NetworkControl);
-
+		let builder = Self::control_builder(id, issued).with_message(message);
 		self.witnessed(builder)
 	}
 
+	/// The builder of a signed control frame of `request`, a lent request, by
+	/// the rule of [`Self::control_frame`].
+	pub(crate) fn lent_request_frame(
+		&self,
+		id: impl AsRef<[u8]>,
+		issued: IssuedOrder,
+		request: &LentRequest<'_>,
+	) -> FrameBuilder<ClusterRequest>
+	where
+		ClusterRequest: CheckDigestOid<ColonyDigest<P>>,
+	{
+		let builder = Self::control_builder(id, issued).with_lent_message(request);
+		self.witnessed(builder)
+	}
+
+	/// The builder of a control frame under `id` with `issued` in
+	/// `metadata.order`, at V2 with network-control priority.
+	fn control_builder<T: Message>(id: impl AsRef<[u8]>, issued: IssuedOrder) -> FrameBuilder<T> {
+		let builder = FrameBuilder::from(Version::V2).with_id(id).with_order(issued.instant().get());
+		builder.with_priority(MessagePriority::NetworkControl)
+	}
+
 	/// The builder of a rumor frame that this gateway signs as its origin:
-	/// `body` at V2 under `id`, issued at `order`, with `reach` on its
-	/// `metadata.lifetime` by the rule of [`GossipRumor`], and the frame
+	/// `body`, a lent rumor, at V2 under `id`, issued at `order`, with `reach`
+	/// on its `metadata.lifetime` by the rule of [`GossipRumor`], and the frame
 	/// witness under the colony digest.
 	pub(crate) fn rumor_frame(
 		&self,
 		id: impl AsRef<[u8]>,
 		order: u64,
 		reach: RumorReach,
-		body: GossipRumor,
+		body: &impl LentMessage<GossipRumor>,
 	) -> FrameBuilder<GossipRumor> {
 		let builder = FrameBuilder::from(Version::V2)
 			.with_id(id)
 			.with_order(order)
 			.with_lifetime(reach.lifetime())
-			.with_message(body);
+			.with_lent_message(body);
 
 		self.witnessed(builder)
 	}
@@ -428,7 +493,7 @@ pub(crate) mod fixtures {
 		/// [`ColonyConfig::rumor_frame`], issued at the reading of this
 		/// gateway's clock and signed by its own identity.
 		pub(crate) fn own_rumor(&self, id: impl AsRef<[u8]>, body: GossipRumor, reach: RumorReach) -> Frame {
-			let built = self.rumor_frame(id, self.clock.unix().get(), reach, body).build();
+			let built = self.rumor_frame(id, self.clock.unix().get(), reach, &body).build();
 			TestFrame::signed_by(built.expect("a witnessed frame builds"), self.tls.identity())
 		}
 	}

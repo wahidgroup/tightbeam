@@ -400,7 +400,7 @@ fn a_slate_refuses_a_locator_that_names_another_address() {
 	let hive_addr: SharedId = Arc::from(b"127.0.0.1:9000".as_slice());
 	let mismatched = ServletInfo { address: b"127.0.0.1:9002".to_vec(), ..ServletInfo::fixture("127.0.0.1:9001") };
 
-	let refused = ClusterConfig::fixture().servlet_slate(&[mismatched], &hive_addr);
+	let refused = ClusterConfig::fixture().servlet_slate([mismatched], &hive_addr);
 	assert!(matches!(refused, Err(ClusterError::InvalidAddress(address)) if address == b"127.0.0.1:9002"));
 }
 

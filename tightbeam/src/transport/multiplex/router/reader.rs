@@ -138,8 +138,12 @@ struct RecvStream {
 }
 
 impl RecvStream {
-	fn new(limit: u64, budget: Arc<ReassemblyBudget>) -> Self {
-		Self { bytes: Reassembly::new(budget), received: 0, limit }
+	/// A stream that the peer may fill with `limit` chunks of at most
+	/// `chunk_size` octets before the next grant, so the frame it opens
+	/// reserves at most that window.
+	fn new(limit: u64, chunk_size: ChunkSize, budget: Arc<ReassemblyBudget>) -> Self {
+		let window = usize::try_from(limit).unwrap_or(usize::MAX).saturating_mul(chunk_size.get());
+		Self { bytes: Reassembly::frame(window, budget), received: 0, limit }
 	}
 
 	/// Accounts one accepted chunk against the granted limit and buffers it.
@@ -1068,7 +1072,8 @@ impl InboundRouter {
 			return Err(self.protocol_violation());
 		}
 
-		let stream = RecvStream::new(self.initial_recv_credit, self.link.shared().reassembly_budget());
+		let budget = self.link.shared().reassembly_budget();
+		let stream = RecvStream::new(self.initial_recv_credit, self.recv_chunk_size, budget);
 		let stream = self.park_reassembly(stream_id, stream, package.payload())?;
 		self.peer_reassembly.insert(stream_id, stream);
 
@@ -1225,7 +1230,8 @@ impl InboundRouter {
 		}
 
 		self.drop_resolved_partials();
-		RecvStream::new(self.initial_recv_credit, self.link.shared().reassembly_budget())
+		let budget = self.link.shared().reassembly_budget();
+		RecvStream::new(self.initial_recv_credit, self.recv_chunk_size, budget)
 	}
 
 	/// Drops the partial replies of the streams that no longer await their
@@ -1509,10 +1515,14 @@ mod tests {
 	use crate::transport::multiplex::MuxRole;
 	use crate::transport::CheckedLimits;
 
+	/// The chunk size of the receive streams under test, at least the length
+	/// of each chunk they take.
+	const TEST_CHUNK_SIZE: usize = 128;
+
 	/// A receive stream refuses a chunk past the limit it granted.
 	#[test]
 	fn a_recv_stream_enforces_its_granted_limit() {
-		let mut stream = RecvStream::new(2, Arc::new(ReassemblyBudget::default()));
+		let mut stream = RecvStream::new(2, ChunkSize::new(TEST_CHUNK_SIZE), Arc::new(ReassemblyBudget::default()));
 		assert!(stream.accept_chunk(b"ab"));
 		assert!(stream.accept_chunk(b"cd"));
 
@@ -1541,10 +1551,10 @@ mod tests {
 		let budget = Arc::new(ReassemblyBudget::with_ceiling(connection_ceiling));
 		// Eight streams, each far below its own ceiling, together stop at the
 		// connection ceiling after four chunks.
-		let mut streams: Vec<RecvStream> = (0..8).map(|_| RecvStream::new(u64::MAX, Arc::clone(&budget))).collect();
+		let open = || RecvStream::new(u64::MAX, ChunkSize::new(TEST_CHUNK_SIZE), Arc::clone(&budget));
+		let mut streams: Vec<RecvStream> = (0..8).map(|_| open()).collect();
 
 		let charged = charge_each(&mut streams, [0u8; 64]);
-
 		assert_eq!(charged, connection_ceiling);
 		assert_eq!(budget.used(), connection_ceiling);
 	}
@@ -1554,14 +1564,14 @@ mod tests {
 	#[test]
 	fn dropping_a_stream_returns_its_bytes() {
 		let budget = Arc::new(ReassemblyBudget::with_ceiling(128));
-		let mut stream = RecvStream::new(u64::MAX, Arc::clone(&budget));
+		let mut stream = RecvStream::new(u64::MAX, ChunkSize::new(TEST_CHUNK_SIZE), Arc::clone(&budget));
 		assert!(stream.accept_chunk([0u8; 128]));
 
 		let held = budget.used();
 
 		drop(stream);
 
-		let mut reused = RecvStream::new(u64::MAX, Arc::clone(&budget));
+		let mut reused = RecvStream::new(u64::MAX, ChunkSize::new(TEST_CHUNK_SIZE), Arc::clone(&budget));
 		assert_eq!((held, budget.used()), (128, 0));
 		assert!(reused.accept_chunk([0u8; 128]));
 	}
@@ -1590,6 +1600,18 @@ mod tests {
 
 		let accepted = fill_raising_limit(&mut stream, [0u8; 64]);
 		assert_eq!((accepted, stream.bytes.as_slice().len()), (4, 256));
+	}
+
+	/// A header alone on a stream reserves the two chunks of eight octets that
+	/// its granted credit admits, though it declares a frame of 203 octets
+	/// (CWE-770).
+	#[test]
+	fn a_declared_frame_reserves_what_the_credit_admits() {
+		let budget = Arc::new(ReassemblyBudget::default());
+		let mut stream = RecvStream::new(2, ChunkSize::new(8), Arc::clone(&budget));
+
+		let accepted = stream.accept_chunk([0x30, 0x81, 0xC8]);
+		assert_eq!((accepted, budget.used()), (true, 16));
 	}
 
 	/// An envelope source that yields a fixed sequence and then stays pending

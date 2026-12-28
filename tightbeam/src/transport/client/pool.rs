@@ -39,6 +39,8 @@ use crate::clock::SystemClock;
 use crate::crypto::x509::policy::CertificateValidation;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::crypto::x509::KeyPurposes;
+#[cfg(all(pooled_mux, feature = "instrument"))]
+use crate::der::Encode;
 #[cfg(feature = "instrument")]
 use crate::trace::TraceCollector;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
@@ -138,10 +140,10 @@ impl<C: CryptoProvider> PoolTlsConfig<C> {
 	/// dialer rule, and the key purpose of the client identity's role.
 	fn answer(self) -> PoolProvisioning<C> {
 		// A refused provisioning keeps its configuration, and each dial
-		// answers it again to return the refusal, so the error drops here.
-		match DialableEncryption::new(self.encryption.clone()) {
+		// checks it again to return the refusal, so the error drops here.
+		match DialableEncryption::admit(self.encryption) {
 			Ok(answered) => PoolProvisioning::Answered(answered),
-			Err(_) => PoolProvisioning::Refused(self.encryption),
+			Err((_refusal, encryption)) => PoolProvisioning::Refused(encryption),
 		}
 	}
 }
@@ -173,7 +175,12 @@ impl<C: CryptoProvider> PoolProvisioning<C> {
 	fn endpoint(&self, clock: &Arc<dyn Clock>) -> TransportResult<EndpointConfig<C>> {
 		let encryption = match self {
 			Self::Answered(answered) => answered.clone(),
-			Self::Refused(encryption) => DialableEncryption::new(encryption.clone())?,
+			// The check reads the kept provisioning alone, so it refuses each
+			// dial as it refused the build, and the clone never runs.
+			Self::Refused(encryption) => {
+				encryption.check_dialable()?;
+				DialableEncryption::new(encryption.clone())?
+			}
 		};
 
 		Ok(EndpointConfig::new(encryption, Arc::clone(clock)))
@@ -593,25 +600,25 @@ impl<P: Protocol> ConnectionPool<P> {
 	}
 
 	/// Writes a pool event that carries evidence: `label` names why, and the
-	/// payload that `evidence` renders names who, such as the certificate of a
-	/// peer. The evidence renders only when the pool holds a trace that keeps
-	/// the payload.
+	/// DER of the value that `evidence` lends names who, such as the
+	/// certificate of a peer. The evidence encodes only when the pool holds a
+	/// trace that keeps the payload.
 	///
 	/// # Errors
 	///
 	/// - [`TransportError`] -- the error the runtime fault model injects at `event`.
 	#[cfg(all(pooled_mux, feature = "instrument"))]
-	fn emit_event_with_evidence<E: AsRef<[u8]>>(
+	fn emit_event_with_evidence<'e, T: Encode + 'e>(
 		&self,
 		event: Urn<'static>,
 		label: impl Into<Cow<'static, str>>,
-		evidence: impl FnOnce() -> Option<E>,
+		evidence: impl FnOnce() -> Option<&'e T>,
 	) -> TransportResult<()> {
 		let Some(trace) = self.trace.as_ref() else {
 			return Ok(());
 		};
 
-		Ok(trace.emit_event_with_value_and_rendered_evidence(event, label, (), evidence)?)
+		Ok(trace.emit_event_with_value_and_encoded_evidence(event, label, (), evidence)?)
 	}
 
 	/// Retires `departed` connections that have left the pool. It gives back
@@ -1483,7 +1490,7 @@ pooled_mux! {
 				// check refuses it all the same.
 				#[cfg(feature = "instrument")]
 				let recorded = {
-					let answered = || landed.as_deref().and_then(|certificate| der::Encode::to_der(certificate).ok());
+					let answered = || landed.as_deref();
 					self.pool.emit_event_with_evidence(events::POOL_FAILOVER_REFUSED, refusal.as_str(), answered)
 				};
 

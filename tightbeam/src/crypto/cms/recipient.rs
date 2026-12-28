@@ -17,10 +17,12 @@ use std::sync::Arc;
 
 use core::fmt;
 
+use crate::asn1::{ArrivedElement, KemRecipientInfoRef};
 use crate::cms::content_info::CmsVersion;
 use crate::cms::enveloped_data::{OtherRecipientInfo, RecipientIdentifier, RecipientInfo, RecipientInfos};
+use crate::crypto::cms::envelope::encoded_in;
 use crate::crypto::cms::kek;
-use crate::crypto::cms::{CmsOriForKemOtherInfo, EnvelopeError, KemRecipientInfo};
+use crate::crypto::cms::{EnvelopeError, KemRecipientInfo};
 use crate::crypto::common::typenum::Unsigned;
 use crate::crypto::kdf::KdfFunction;
 use crate::crypto::key::KeyBackend;
@@ -30,13 +32,16 @@ use crate::crypto::x509::ext::pkix::KeyUsages;
 use crate::crypto::x509::ext::pkix::SubjectKeyIdentifier;
 use crate::crypto::x509::utils::{CertificateExt, Skid};
 use crate::crypto::x509::{KeyAgreement, PeerCertificate};
-use crate::der::asn1::{ObjectIdentifier, OctetString};
+use crate::der::asn1::{ObjectIdentifier, OctetString, OctetStringRef};
 use crate::der::oid::AssociatedOid;
-use crate::der::{Any, Decode, Encode};
+use crate::der::referenced::OwnedToRef;
+use crate::der::{Any, Decode, Sequence};
 use crate::marker::{MaybeSend, MaybeSendFuture, MaybeSync};
 use crate::oids::ORI_KEM;
 use crate::random::CryptoRngCore;
-use crate::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef};
+use crate::spki::{
+	AlgorithmIdentifierOwned, AlgorithmIdentifierRef, SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef,
+};
 use crate::x509::Certificate;
 use crate::ZeroizingBytes;
 
@@ -293,6 +298,24 @@ impl<K: RecipientKem> KemRecipient<K> {
 		let identifier = SubjectKeyIdentifier::try_from(Skid::of_public_key(&owned))?;
 		let rid = RecipientIdentifier::SubjectKeyIdentifier(identifier);
 		Ok(Self { key, rid })
+	}
+
+	/// Whether `rid`, the `RecipientIdentifier` element as it arrived, names
+	/// this recipient. The element is compared as this `rid` encodes.
+	///
+	/// # Errors
+	///
+	/// - [`EnvelopeError::Encoding`] -- `rid` is of other octets, and is no DER `RecipientIdentifier`.
+	fn is_named_by(&self, rid: ArrivedElement<'_>) -> Result<bool, EnvelopeError> {
+		if rid.is_encoding_of(&self.rid)? {
+			return Ok(true);
+		}
+
+		// An element of other octets goes through the decode. An element that
+		// is no `RecipientIdentifier` refuses as an encoding, and an element
+		// that decodes to this `rid` names this recipient.
+		let arrived = rid.decode_as::<RecipientIdentifier>()?;
+		Ok(arrived == self.rid)
 	}
 }
 
@@ -597,7 +620,8 @@ impl<P: CryptoProvider> Recipient<'_, P> {
 		//    wrap the content key under it (RFC 9629 §5, §7).
 		let kek_length = <<P::KeyWrap as KeyWrapAlgorithm>::KekSize as Unsigned>::U16;
 		let wrap = kek::wrap_algorithm::<P::KeyWrap>();
-		let other_info = CmsOriForKemOtherInfo { wrap: wrap.clone(), kek_length, ukm: Some(ukm.clone()) };
+		let other_info =
+			CmsOriForKemOtherInfoRef { wrap: wrap.owned_to_ref(), kek_length, ukm: Some(ukm.owned_to_ref()) };
 		let derived = other_info.derive_kek::<P::Kdf>(&shared_secret)?;
 		let kek = Kek::<P::KeyWrap>::try_from(derived.as_slice())?;
 		let encrypted_key = OctetString::new(P::KeyWrap::wrap(&kek, content_key)?)?;
@@ -699,7 +723,7 @@ impl<P: CryptoProvider> Opener<'_, P> {
 					return Err(EnvelopeError::RecipientKind);
 				}
 
-				let kem = other.ori_value.decode_as::<KemRecipientInfo>()?;
+				let kem = other.ori_value.decode_as::<KemRecipientInfoRef<'_>>()?;
 				Self::unwrap_kem(*identity, ukm_label, &kem, content_key).await
 			}
 			Self::Kek { kek, key_identifier } => kek.unwrap_named(key_identifier, recipient_infos, content_key),
@@ -714,6 +738,7 @@ impl<P: CryptoProvider> Opener<'_, P> {
 	///
 	/// # Errors
 	///
+	/// - The errors of [`KemRecipient::is_named_by`] for the `rid`.
 	/// - [`EnvelopeError::RecipientVersion`] -- the version is not 0.
 	/// - [`EnvelopeError::RecipientIdentifier`] -- the `rid` names another recipient than the identity's.
 	/// - [`EnvelopeError::RecipientAlgorithm`] -- the KEM, the KDF, or the wrap
@@ -729,21 +754,22 @@ impl<P: CryptoProvider> Opener<'_, P> {
 	async fn unwrap_kem(
 		identity: &dyn KemKeyHolder<P::Kem>,
 		ukm_label: &[u8],
-		kem: &KemRecipientInfo,
+		kem: &KemRecipientInfoRef<'_>,
 		content_key: &mut [u8],
 	) -> Result<(), EnvelopeError> {
 		// 1. Hold every field to the provider's algorithms before the backend runs.
 		let recipient = identity.recipient();
+		let addressed = recipient.is_named_by(kem.rid)?;
 		if kem.version != CmsVersion::V0 {
 			return Err(EnvelopeError::RecipientVersion((kem.version, CmsVersion::V0).into()));
 		}
-		if kem.rid != recipient.rid {
+		if !addressed {
 			return Err(EnvelopeError::RecipientIdentifier);
 		}
 
 		let wrap = kek::wrap_algorithm::<P::KeyWrap>();
-		let named = kem.kem == kem_algorithm::<P>() && kem.kdf == kdf_algorithm::<P>();
-		if !named || kem.wrap != wrap {
+		let named = kem.kem == kem_algorithm::<P>().owned_to_ref() && kem.kdf == kdf_algorithm::<P>().owned_to_ref();
+		if !named || kem.wrap != wrap.owned_to_ref() {
 			return Err(EnvelopeError::RecipientAlgorithm);
 		}
 
@@ -754,21 +780,40 @@ impl<P: CryptoProvider> Opener<'_, P> {
 			));
 		}
 
-		let ukm = kem.ukm.as_ref().filter(|ukm| ukm_admits(ukm_label, ukm.as_bytes()));
+		let ukm = kem.ukm.filter(|ukm| ukm_admits(ukm_label, ukm.as_bytes()));
 		let ukm = ukm.ok_or(EnvelopeError::Ukm)?;
 
 		// 2. Decapsulate through the backend under the provider's KEM.
 		let shared_secret = P::Kem::decapsulate(identity.key(), &recipient.key, kem.kemct.as_bytes()).await?;
 
 		// 3. Derive the key-encryption key from the shared secret alone, and unwrap the content key under it.
-		let other_info = CmsOriForKemOtherInfo { wrap, kek_length, ukm: Some(ukm.clone()) };
+		let other_info = CmsOriForKemOtherInfoRef { wrap: wrap.owned_to_ref(), kek_length, ukm: Some(ukm) };
 		let derived = other_info.derive_kek::<P::Kdf>(&shared_secret)?;
 		let kek = Kek::<P::KeyWrap>::try_from(derived.as_slice())?;
 		kek.unwrap_content_key(kem.encrypted_key.as_bytes(), content_key)
 	}
 }
 
-impl CmsOriForKemOtherInfo {
+/// The size in octets of the stack buffer that the `info` of the KDF encodes
+/// into. It holds the info of an AES key wrap and a `ukm` label of up to 64
+/// octets.
+const INLINE_OTHER_INFO: usize = 128;
+
+/// [`CmsOriForKemOtherInfo`](crate::crypto::cms::CmsOriForKemOtherInfo)
+/// borrowed from the fields of the `KEMRecipientInfo` it binds, which encodes
+/// as the owned type does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Sequence)]
+pub(super) struct CmsOriForKemOtherInfoRef<'a> {
+	/// The `wrap` of the `KEMRecipientInfo`.
+	pub(super) wrap: AlgorithmIdentifierRef<'a>,
+	/// The `kekLength` of the `KEMRecipientInfo`.
+	pub(super) kek_length: u16,
+	/// The `ukm` of the `KEMRecipientInfo`, when it carries one.
+	#[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+	pub(super) ukm: Option<OctetStringRef<'a>>,
+}
+
+impl CmsOriForKemOtherInfoRef<'_> {
 	/// The key-encryption key `shared_secret` derives under this info: the
 	/// KDF `K` with an empty salt and `DER(self)` as `info`, for `kekLength`
 	/// octets (RFC 9629 §5, RFC 9688 §5.1).
@@ -778,7 +823,8 @@ impl CmsOriForKemOtherInfo {
 	/// - [`EnvelopeError::Encoding`] -- the info fails to encode.
 	/// - [`EnvelopeError::Kdf`] -- the KDF refused the length.
 	pub(super) fn derive_kek<K: KdfFunction>(&self, shared_secret: &[u8]) -> Result<ZeroizingBytes, EnvelopeError> {
-		let info: Vec<u8> = self.to_der()?;
+		let mut inline = [0u8; INLINE_OTHER_INFO];
+		let info = encoded_in(self, &mut inline)?;
 		let kek_size = usize::from(self.kek_length);
 		Ok(K::derive_dynamic_key(shared_secret, &info, None, kek_size)?)
 	}

@@ -28,9 +28,12 @@ use core::borrow::Borrow;
 use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+use core::ops::Range;
 #[cfg(all(feature = "std", any(feature = "transport-cms", feature = "transport-hpke")))]
 use std::sync::Arc;
 
+use crate::asn1::admission::Comparing;
 use crate::cms::cert::CertificateChoices;
 use crate::cms::content_info::CmsVersion;
 use crate::cms::revocation::{RevocationInfoChoice, RevocationInfoChoices};
@@ -38,6 +41,7 @@ use crate::cms::signed_data::{
 	CertificateSet, EncapsulatedContentInfo, SignedAttributes, SignedData, SignerIdentifier, SignerInfo, SignerInfos,
 	UnsignedAttributes,
 };
+use crate::crypto::cms::AttributesExt;
 use crate::crypto::hash::{Digest, DigestWriter};
 use crate::crypto::policy::{CanonicalForm, ProviderPolicy, VerificationPolicy, VerifiedSignature};
 use crate::crypto::profiles::SigningProvider;
@@ -46,14 +50,14 @@ use crate::crypto::sign::{
 };
 use crate::crypto::x509::utils::CertificateExt;
 use crate::crypto::x509::{ErasedSigning, PeerCertificate, Signing};
-use crate::der::asn1::{ObjectIdentifier, OctetString, SetOfVec};
+use crate::der::asn1::{ObjectIdentifier, OctetString, OctetStringRef, SetOfVec};
 use crate::der::oid::AssociatedOid;
 use crate::der::referenced::OwnedToRef;
-use crate::der::{Any, Encode, Sequence, Tag, Tagged};
+use crate::der::{Any, Encode, EncodeValue, FixedTag, Sequence, Tag, Tagged};
 use crate::error::ReceivedExpectedError;
 use crate::frame::Signed;
 use crate::oids::{ATTR_CMS_ALGORITHM_PROTECTION, ATTR_CONTENT_TYPE, ATTR_MESSAGE_DIGEST, DATA};
-use crate::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoRef};
+use crate::spki::{AlgorithmIdentifierOwned, AlgorithmIdentifierRef, SubjectPublicKeyInfoRef};
 use crate::x509::attr::Attribute;
 use crate::x509::Certificate;
 
@@ -69,8 +73,8 @@ use crate::frame::ArrivedCertificates;
 /// Its field is private to this module, so the signer alone holds one.
 pub(crate) struct SignerSeal(());
 
-/// `CMSAlgorithmProtection` (RFC 6211 §2). The signer leaves its MAC arm
-/// absent.
+/// `CMSAlgorithmProtection` (RFC 6211 §2), borrowed from the algorithms it
+/// names. The signer leaves its MAC arm absent.
 ///
 /// ```asn1
 /// CMSAlgorithmProtection ::= SEQUENCE {
@@ -79,23 +83,122 @@ pub(crate) struct SignerSeal(());
 ///     macAlgorithm        [2] MessageAuthenticationCodeAlgorithm OPTIONAL
 /// }
 /// ```
-#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
-pub(crate) struct CmsAlgorithmProtection {
-	pub(crate) digest_algorithm: AlgorithmIdentifierOwned,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Sequence)]
+pub(crate) struct CmsAlgorithmProtection<'a> {
+	pub(crate) digest_algorithm: AlgorithmIdentifierRef<'a>,
 	#[asn1(
 		context_specific = "1",
 		tag_mode = "IMPLICIT",
 		constructed = "true",
 		optional = "true"
 	)]
-	pub(crate) signature_algorithm: Option<AlgorithmIdentifierOwned>,
+	pub(crate) signature_algorithm: Option<AlgorithmIdentifierRef<'a>>,
 	#[asn1(
 		context_specific = "2",
 		tag_mode = "IMPLICIT",
 		constructed = "true",
 		optional = "true"
 	)]
-	pub(crate) mac_algorithm: Option<AlgorithmIdentifierOwned>,
+	pub(crate) mac_algorithm: Option<AlgorithmIdentifierRef<'a>>,
+}
+
+impl<'a> CmsAlgorithmProtection<'a> {
+	/// The protection of `digest_algorithm` beside `signature_algorithm`.
+	fn of(digest_algorithm: &'a AlgorithmIdentifierOwned, signature_algorithm: &'a AlgorithmIdentifierOwned) -> Self {
+		Self {
+			digest_algorithm: digest_algorithm.owned_to_ref(),
+			signature_algorithm: Some(signature_algorithm.owned_to_ref()),
+			mac_algorithm: None,
+		}
+	}
+}
+
+/// An attribute that every signed set of the signer holds.
+///
+/// [`RequiredValues`] encodes the value of each for the build and checks it
+/// where it arrived, so the build and the verify read one list.
+#[derive(Clone, Copy, Debug)]
+enum RequiredAttribute {
+	/// The content type (RFC 5652 §11.1).
+	ContentType,
+	/// The message digest of the content (RFC 5652 §11.2).
+	MessageDigest,
+	/// The algorithm protection of RFC 6211, which binds the digest and
+	/// signature algorithms.
+	AlgorithmProtection,
+}
+
+impl RequiredAttribute {
+	/// Each required attribute, in the order the verify checks them.
+	const ALL: [Self; 3] = [Self::ContentType, Self::MessageDigest, Self::AlgorithmProtection];
+
+	/// The OID of the attribute.
+	fn oid(self) -> ObjectIdentifier {
+		match self {
+			Self::ContentType => ATTR_CONTENT_TYPE,
+			Self::MessageDigest => ATTR_MESSAGE_DIGEST,
+			Self::AlgorithmProtection => ATTR_CMS_ALGORITHM_PROTECTION,
+		}
+	}
+}
+
+/// The values of the required attributes of one signature: the content
+/// type, the message digest, and the algorithm protection.
+#[derive(Clone, Copy, Debug)]
+struct RequiredValues<'a> {
+	/// The type of the content the signature covers.
+	content_type: ObjectIdentifier,
+	/// The digest of the content.
+	digest: OctetStringRef<'a>,
+	/// The digest and signature algorithms of the signature.
+	protection: CmsAlgorithmProtection<'a>,
+}
+
+impl<'a> RequiredValues<'a> {
+	/// The values of a signature over content of `content_type` whose digest
+	/// is `message_digest` under the two algorithms.
+	///
+	/// # Errors
+	///
+	/// - [`SignerError::Encoding`] -- `message_digest` is too long for an OCTET STRING.
+	fn new(
+		content_type: ObjectIdentifier,
+		message_digest: &'a [u8],
+		digest_algorithm: &'a AlgorithmIdentifierOwned,
+		signature_algorithm: &'a AlgorithmIdentifierOwned,
+	) -> Result<Self, SignerError> {
+		let digest = OctetStringRef::new(message_digest)?;
+		let protection = CmsAlgorithmProtection::of(digest_algorithm, signature_algorithm);
+		Ok(Self { content_type, digest, protection })
+	}
+
+	/// The value of `attribute` that the build signs.
+	///
+	/// # Errors
+	///
+	/// - [`SignerError::Encoding`] -- the value fails to encode.
+	fn encoded(&self, attribute: RequiredAttribute) -> Result<Any, SignerError> {
+		let value = match attribute {
+			RequiredAttribute::ContentType => Any::encode_from(&self.content_type)?,
+			RequiredAttribute::MessageDigest => Any::encode_from(&self.digest)?,
+			RequiredAttribute::AlgorithmProtection => Any::encode_from(&self.protection)?,
+		};
+
+		Ok(value)
+	}
+
+	/// Whether `arrived` is the value of `attribute`, read where it arrived.
+	///
+	/// # Errors
+	///
+	/// - [`SignerError::Encoding`] -- the value fails to encode.
+	fn is_value(&self, attribute: RequiredAttribute, arrived: &Any) -> Result<bool, SignerError> {
+		match attribute {
+			RequiredAttribute::ContentType => is_encoding_of(arrived, &self.content_type),
+			RequiredAttribute::MessageDigest => is_encoding_of(arrived, &self.digest),
+			RequiredAttribute::AlgorithmProtection => is_encoding_of(arrived, &self.protection),
+		}
+	}
 }
 
 /// The content one `SignerInfo` signs: its type, its octets, and the signed
@@ -152,10 +255,10 @@ impl<'a> SignedContent<'a> {
 
 	/// The signed attributes of this content under the two algorithms.
 	///
-	/// The set holds the content type, `message_digest`, the algorithm
-	/// protection of the two algorithms, and the attributes of the profile,
-	/// which move into it. Each OID occurs once (RFC 5652 §11.1, §11.2,
-	/// RFC 6211 §2). `SetOfVec` sorts the set into DER order.
+	/// The set holds each [`RequiredAttribute`] of `message_digest` and the
+	/// two algorithms, and the attributes of the profile, which move into it.
+	/// Each OID occurs once (RFC 5652 §11.1, §11.2, RFC 6211 §2). `SetOfVec`
+	/// sorts the set into DER order.
 	///
 	/// # Errors
 	///
@@ -167,32 +270,113 @@ impl<'a> SignedContent<'a> {
 		digest_algorithm: &AlgorithmIdentifierOwned,
 		signature_algorithm: &AlgorithmIdentifierOwned,
 	) -> Result<SignedAttributes, SignerError> {
-		let protection = CmsAlgorithmProtection {
-			digest_algorithm: digest_algorithm.clone(),
-			signature_algorithm: Some(signature_algorithm.clone()),
-			mac_algorithm: None,
-		};
+		let values = RequiredValues::new(self.content_type, message_digest, digest_algorithm, signature_algorithm)?;
 
-		let content_type = Any::encode_from(&self.content_type)?;
-		let digest = Any::encode_from(&OctetString::new(message_digest)?)?;
-		let protection = Any::encode_from(&protection)?;
+		let mut required = Self::new(self.content_type, self.content);
+		for attribute in RequiredAttribute::ALL {
+			required = required.with_single_valued(attribute.oid(), values.encoded(attribute)?)?;
+		}
 
-		let required = Self::new(self.content_type, self.content)
-			.with_single_valued(ATTR_CONTENT_TYPE, content_type)?
-			.with_single_valued(ATTR_MESSAGE_DIGEST, digest)?
-			.with_single_valued(ATTR_CMS_ALGORITHM_PROTECTION, protection)?;
+		self.refuse_repeated()?;
 
 		let mut attributes = required.attributes;
-		for attribute in self.attributes {
-			if attributes.iter().any(|held| held.oid == attribute.oid) {
-				return Err(SignerError::DuplicateAttribute(attribute.oid));
-			}
-
-			attributes.push(attribute);
-		}
+		attributes.extend(self.attributes);
 
 		Ok(SignedAttributes::try_from(attributes)?)
 	}
+
+	/// Refuse `received` unless it is the set that [`Self::signed_attributes`]
+	/// builds for this content under `message_digest` and the two algorithms.
+	/// Each attribute reads where it arrived.
+	///
+	/// # Errors
+	///
+	/// - [`SignerError::Encoding`] -- the digest or the algorithm protection fails to encode.
+	/// - [`SignerError::DuplicateAttribute`] -- a profile attribute repeats an OID of the set.
+	/// - [`SignerError::SignedAttributes`] -- `received` differs from that set.
+	fn expect_signed_attributes(
+		&self,
+		received: &SignedAttributes,
+		message_digest: &[u8],
+		digest_algorithm: &AlgorithmIdentifierOwned,
+		signature_algorithm: &AlgorithmIdentifierOwned,
+	) -> Result<(), SignerError> {
+		let values = RequiredValues::new(self.content_type, message_digest, digest_algorithm, signature_algorithm)?;
+		self.refuse_repeated()?;
+
+		// 1. The set holds the required attributes and those of the profile,
+		//    and no other.
+		if received.len().checked_sub(RequiredAttribute::ALL.len()) != Some(self.attributes.len()) {
+			return Err(SignerError::SignedAttributes);
+		}
+
+		// 2. Each required attribute holds the one value of this content.
+		for attribute in RequiredAttribute::ALL {
+			let arrived = sole_value(received, attribute.oid())?;
+			if !values.is_value(attribute, arrived)? {
+				return Err(SignerError::SignedAttributes);
+			}
+		}
+
+		// 3. Each attribute of the profile arrived as the profile holds it.
+		for attribute in &self.attributes {
+			let arrived = received.single(attribute.oid, SignerError::SignedAttributes)?;
+			if arrived != Some(attribute) {
+				return Err(SignerError::SignedAttributes);
+			}
+		}
+
+		Ok(())
+	}
+
+	/// Refuse a profile attribute under the OID of a required attribute or of
+	/// an earlier profile attribute, so each OID of the signed set occurs once
+	/// (RFC 5652 §11.1, §11.2, RFC 6211 §2).
+	///
+	/// # Errors
+	///
+	/// - [`SignerError::DuplicateAttribute`] -- a profile attribute repeats an OID of the set.
+	fn refuse_repeated(&self) -> Result<(), SignerError> {
+		for (position, attribute) in self.attributes.iter().enumerate() {
+			let earlier = self.attributes.iter().take(position).map(|held| held.oid);
+			let mut held = RequiredAttribute::ALL.into_iter().map(RequiredAttribute::oid).chain(earlier);
+			if held.any(|oid| oid == attribute.oid) {
+				return Err(SignerError::DuplicateAttribute(attribute.oid));
+			}
+		}
+
+		Ok(())
+	}
+}
+
+/// The one value of the one attribute of `oid` in `attributes`.
+///
+/// # Errors
+///
+/// - [`SignerError::SignedAttributes`] -- the set carries no such attribute,
+///   two, or one of another number of values.
+fn sole_value(attributes: &SignedAttributes, oid: ObjectIdentifier) -> Result<&Any, SignerError> {
+	let named = attributes.single(oid, SignerError::SignedAttributes)?;
+	let attribute = named.ok_or(SignerError::SignedAttributes)?;
+	let [value] = attribute.values.as_slice() else {
+		return Err(SignerError::SignedAttributes);
+	};
+
+	Ok(value)
+}
+
+/// Whether `arrived` is the DER of `value`, read in place: its tag is
+/// `V::TAG`, and `value` writes its contents.
+///
+/// # Errors
+///
+/// - [`SignerError::Encoding`] -- `value` fails to encode.
+fn is_encoding_of<V: EncodeValue + FixedTag>(arrived: &Any, value: &V) -> Result<bool, SignerError> {
+	if arrived.tag() != V::TAG {
+		return Ok(false);
+	}
+
+	Ok(Comparing::is_written_by(arrived.value(), |writer| value.encode_value(writer))?)
 }
 
 /// The `SignerInfo` version its `sid` demands (RFC 5652 §5.3).
@@ -309,13 +493,33 @@ fn named(choice: &CertificateChoices) -> Option<&Certificate> {
 	}
 }
 
-/// The certificate `choice` carries, moved out of it, as [`named`] reads it.
+/// Move each certificate out of `certificates`, and leave in the set each
+/// choice of another format, or `None` when the set holds no such choice.
+///
+/// A choice of another format decides the `SignedData` version (RFC 5652
+/// §5.1), so the version check of [`SignedDataExt::content`] reads the same
+/// choices after the move.
+///
+/// # Errors
+///
+/// - [`SignerError::Encoding`] -- the choices of another format form no SET.
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-fn into_named(choice: CertificateChoices) -> Option<Certificate> {
-	match choice {
-		CertificateChoices::Certificate(certificate) => Some(certificate),
-		CertificateChoices::Other(_) => None,
+fn take_named(certificates: &mut Option<CertificateSet>) -> Result<Vec<Certificate>, SignerError> {
+	let choices = certificates.take().map(|set| set.0.into_vec()).unwrap_or_default();
+	let mut held = Vec::with_capacity(choices.len());
+	let mut others = Vec::new();
+	for choice in choices {
+		match choice {
+			CertificateChoices::Certificate(certificate) => held.push(certificate),
+			other @ CertificateChoices::Other(_) => others.push(other),
+		}
 	}
+
+	if !others.is_empty() {
+		*certificates = Some(CertificateSet(SetOfVec::from_iter(others)?));
+	}
+
+	Ok(held)
 }
 
 /// The path of the certificate of `certificates` that `signer_info` names by
@@ -676,7 +880,7 @@ impl CmsSigner {
 	) -> Result<Signed<SignedData>, SignerError> {
 		let signer = signer.into_inner();
 		let digest_algorithms = SetOfVec::try_from(vec![signer.digest_alg.clone()])?;
-		let econtent = Any::encode_from(&OctetString::new(content.content)?)?;
+		let econtent = Any::new(Tag::OctetString, content.content)?;
 		let encap_content_info =
 			EncapsulatedContentInfo { econtent_type: content.content_type, econtent: Some(econtent) };
 
@@ -732,10 +936,7 @@ impl CmsSigner {
 		let received = received.ok_or(SignerError::SignedAttributes)?;
 		let digest_algorithm = &signer_info.digest_alg;
 		let signature_algorithm = &signer_info.signature_algorithm;
-		let required = content.signed_attributes(message_digest, digest_algorithm, signature_algorithm)?;
-		if *received != required {
-			return Err(SignerError::SignedAttributes);
-		}
+		content.expect_signed_attributes(received, message_digest, digest_algorithm, signature_algorithm)?;
 
 		Ok(received)
 	}
@@ -900,12 +1101,13 @@ impl SignedDataSigners for SignedData {
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 impl WireDer<SignedData> {
-	/// The certification path the one signer presents, and the bytes of the
-	/// `certificates` field as they arrived. It is `None` when the set holds
-	/// no certificate the signer names.
+	/// Take out of the `certificates` the certification path the one signer
+	/// presents, beside the `SignedData` and the DER it arrived as. It is
+	/// `None` when the set holds no certificate the signer names.
 	///
 	/// - The leaf is the certificate the `sid` names (RFC 5652 §5.3), and
 	///   [`PresentedPath::walk`] takes each issuer above it by name.
+	/// - [`take_named`] moves each certificate out of the decoded set, so it parses once.
 	/// - A [`WireDer`] holds its value to its bytes, so every certificate of
 	///   the path is the DER it arrived as. A reader that binds the field binds
 	///   the path it keeps, and no byte the binding covers names another
@@ -919,22 +1121,58 @@ impl WireDer<SignedData> {
 	///   certificates, refused before any walk or signature check, a
 	///   certificate's key identifier fails to decode, or the walk refuses the
 	///   path.
-	/// - [`SignerError::Encoding`] -- the read of the `certificates` field of the bytes fails.
-	pub(crate) fn signer_path(&self) -> Result<Option<(PresentedPath, &[u8])>, SignerError> {
-		let signed_data = self.value();
+	/// - [`SignerError::Encoding`] -- the choices of another format form no
+	///   SET, or the read of the `certificates` field of the bytes fails.
+	pub(crate) fn signer_path(self) -> Result<Option<ReceivedPath>, SignerError> {
+		let (der, mut signed_data) = self.into_parts();
+		let held = take_named(&mut signed_data.certificates)?;
 		let signer_info = signed_data.sole_signer()?;
 
 		// 1. Find the `certificates` field as it arrived, and refuse a set past the cap.
-		let Some(arrived) = ArrivedCertificates::read(self.der())? else {
+		let Some(arrived) = ArrivedCertificates::read(&der)? else {
 			return Ok(None);
 		};
 		PresentedPath::bound(arrived.count())?;
+		let certificates = arrived.field_range();
 
 		// 2. Walk the path of the certificate the `sid` names.
-		let choices = signed_data.certificates.iter().flat_map(|set| set.0.iter());
-		let certificates = choices.filter_map(named).cloned().collect();
-		let path = path_among(signer_info, certificates)?;
-		Ok(path.map(|path| (path, arrived.field())))
+		let Some(path) = path_among(signer_info, held)? else {
+			return Ok(None);
+		};
+
+		Ok(Some(ReceivedPath { der, certificates, signed_data, path }))
+	}
+}
+
+/// The certification path the one signer of a received `SignedData`
+/// presents, beside the `SignedData` whose `certificates` it moved out of and
+/// the DER that `SignedData` arrived as.
+///
+/// [`WireDer::signer_path`] is its one constructor, and it reads the range of
+/// the field from these same bytes.
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+pub(crate) struct ReceivedPath {
+	/// The DER the `SignedData` arrived as.
+	der: Vec<u8>,
+	/// Where the `certificates` field lies in `der`, from its `[0]` tag on.
+	certificates: Range<usize>,
+	/// The `SignedData`, as [`take_named`] leaves it.
+	signed_data: SignedData,
+	/// The path of the certificate the `sid` names.
+	path: PresentedPath,
+}
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl ReceivedPath {
+	/// The `certificates` field as it arrived, from its `[0]` tag on, which a
+	/// handshake transcript binds.
+	pub(crate) fn certificates(&self) -> &[u8] {
+		self.der.get(self.certificates.clone()).unwrap_or_default()
+	}
+
+	/// Take the path and the `SignedData` apart, and drop the DER.
+	pub(crate) fn into_parts(self) -> (PresentedPath, SignedData) {
+		(self.path, self.signed_data)
 	}
 }
 
@@ -1007,14 +1245,14 @@ impl Signed<SignedData> {
 	}
 
 	/// Take out of the `certificates` the certification path the one signer
-	/// presents, beside the `SignedData` the set left, or `None` for the path
-	/// when the set holds no certificate the signer names.
+	/// presents, beside the `SignedData`, or `None` for the path when the set
+	/// holds no certificate the signer names.
 	///
 	/// A mutual server reads the path a client Finished presents here:
 	///
 	/// - The leaf is the certificate the `sid` names (RFC 5652 §5.3), and
 	///   [`PresentedPath::walk`] takes each issuer above it by name.
-	/// - Each certificate moves out of the decoded set, so it parses once.
+	/// - [`take_named`] moves each certificate out of the decoded set, so it parses once.
 	/// - The decode of the Finished held each certificate to the bytes it arrived as.
 	///
 	/// # Errors
@@ -1025,17 +1263,17 @@ impl Signed<SignedData> {
 	///   certificates, refused before any walk or signature check, a
 	///   certificate's key identifier fails to decode, or the walk refuses the
 	///   path.
+	/// - [`SignerError::Encoding`] -- the choices of another format form no SET.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	pub(crate) fn take_signer_path(self) -> Result<(SignedData, Option<PresentedPath>), SignerError> {
-		// 1. Take the set out, and refuse one past the cap.
+		// 1. Take the certificates out, and refuse a set past the cap.
 		let mut signed_data = self.into_inner();
-		let set = signed_data.certificates.take();
-		let choices = set.map(|set| set.0.into_vec()).unwrap_or_default();
+		let arrived = signed_data.certificates.as_ref().map_or(0, |set| set.0.len());
+		let certificates = take_named(&mut signed_data.certificates)?;
 		let signer_info = signed_data.sole_signer()?;
-		PresentedPath::bound(choices.len())?;
+		PresentedPath::bound(arrived)?;
 
 		// 2. Walk the path of the certificate the `sid` names.
-		let certificates = choices.into_iter().filter_map(into_named).collect();
 		let path = path_among(signer_info, certificates)?;
 		Ok((signed_data, path))
 	}

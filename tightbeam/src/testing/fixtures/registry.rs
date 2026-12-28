@@ -71,7 +71,7 @@ pub fn slate(hive_addr: &SharedId, servlets: &[&str]) -> HiveSlate {
 	};
 
 	let servlets: Vec<ServletInfo> = servlets.iter().map(servlet_at).collect();
-	let slate = ClusterConfig::fixture().servlet_slate(&servlets, hive_addr);
+	let slate = ClusterConfig::fixture().servlet_slate(servlets, hive_addr);
 	slate.expect("fixture locators name their own address")
 }
 

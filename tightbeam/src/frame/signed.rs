@@ -6,7 +6,10 @@ use alloc::vec::Vec;
 
 use core::ops::Deref;
 
-use crate::asn1::admission::{Canonical, DerAdmission};
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+use core::ops::Range;
+
+use crate::asn1::admission::{Canonical, Comparing, DerAdmission};
 use crate::cms::signed_data::{SignedData, SignerInfo};
 use crate::der::{
 	DecodeValue, EncodeValue, Header, Length, Reader, Result as DerResult, Sequence, SliceReader, Tag, TagNumber,
@@ -16,7 +19,7 @@ use crate::der::{
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::crypto::sign::{PresentedPath, SignerError};
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use crate::der::{AnyRef, Decode, Tagged};
+use crate::der::{AnyRef, Decode, Encode, ErrorKind, Tagged};
 
 /// The `[0]` tag of the `certificates` field of a `SignedData`.
 pub(crate) const CERTIFICATES_TAG: Tag = Tag::ContextSpecific { constructed: true, number: TagNumber::N0 };
@@ -90,6 +93,9 @@ impl<T> AsRef<T> for Signed<T> {
 /// X.690 § 11.6 sorts it.
 impl Canonical for SignerInfo {}
 
+/// The fields of a `SignedData` whose schema tags a SET OF IMPLICIT.
+const IMPLICIT_SETS: &[Tag] = &[CERTIFICATES_TAG, CRLS_TAG];
+
 /// The contents go out with every SET in DER order (X.690 § 11.6). `der` 0.7
 /// sorts a SET OF a CHOICE in another order: the `SignerInfos` of a
 /// countersigned `SignedData`, and the `certificates` and `crls` that its
@@ -97,7 +103,24 @@ impl Canonical for SignerInfo {}
 /// `DerAdmission` arranges.
 impl Canonical for SignedData {
 	fn encode_canonical(&self, writer: &mut impl Writer) -> DerResult<()> {
-		DerAdmission::write_arranged(self, &[CERTIFICATES_TAG, CRLS_TAG], writer)
+		DerAdmission::write_arranged(self, IMPLICIT_SETS, writer)
+	}
+
+	/// Rule A admitted every universal SET of `arrived` in DER order. When the
+	/// IMPLICIT SET OF fields hold theirs in DER order too, the arrangement
+	/// moves no element, so `arrived` is the canonical encoding when the `der`
+	/// encoding streams equal to it.
+	fn is_encoded_as(&self, arrived: &[u8]) -> DerResult<bool> {
+		if !DerAdmission::fields_in_order(arrived, IMPLICIT_SETS)? {
+			return Ok(false);
+		}
+
+		let is_der_order = Comparing::is_written_by(arrived, |writer| self.encode_value(writer))?;
+		if is_der_order {
+			return Ok(true);
+		}
+
+		Comparing::is_written_by(arrived, |writer| self.encode_canonical(writer))
 	}
 }
 
@@ -122,6 +145,27 @@ impl EncodeValue for Signed<SignedData> {
 
 	fn encode_value(&self, writer: &mut impl Writer) -> DerResult<()> {
 		self.0.encode_canonical(writer)
+	}
+}
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl Signed<SignedData> {
+	/// The DER of the structure, from its tag on, with the contents that its
+	/// [`EncodeValue`] writes. The `der` encoding fills the buffer that the
+	/// call returns, and the contents arrange in that buffer.
+	///
+	/// # Errors
+	///
+	/// - The encode error of the structure.
+	/// - The errors of [`DerAdmission::arrange`].
+	pub(crate) fn to_canonical_der(&self) -> DerResult<Vec<u8>> {
+		let mut der = self.0.to_der()?;
+		let header = Header::decode(&mut SliceReader::new(&der)?)?;
+		let contents_at = usize::try_from(header.encoded_len()?)?;
+
+		let contents = der.get_mut(contents_at..).ok_or(ErrorKind::Overflow)?;
+		DerAdmission::arrange_contents(contents, IMPLICIT_SETS)?;
+		Ok(der)
 	}
 }
 
@@ -157,8 +201,9 @@ impl<'a> Sequence<'a> for Signed<SignedData> {}
 /// typed decode sorts the set.
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 pub(crate) struct ArrivedCertificates<'a> {
-	/// The field, from its `[0]` tag on.
-	field: &'a [u8],
+	/// Where the field lies in the encoding of the `SignedData`, from its
+	/// `[0]` tag on.
+	field: Range<usize>,
 	/// The bytes of each choice of the set, in the order they arrived.
 	choices: Vec<&'a [u8]>,
 }
@@ -175,12 +220,14 @@ impl<'a> ArrivedCertificates<'a> {
 	pub(crate) fn read(der: &'a (impl AsRef<[u8]> + ?Sized)) -> DerResult<Option<Self>> {
 		let mut reader = SliceReader::new(der.as_ref())?;
 		let header = Header::decode(&mut reader)?;
+		let fields_at = reader.position();
 		let fields = reader.read_slice(header.length)?;
 
 		// 1. Find the `certificates` field as it arrived.
 		let mut reader = SliceReader::new(fields)?;
 		let mut field = None;
 		while !reader.is_finished() {
+			let at = reader.position();
 			let arrived = reader.tlv_bytes()?;
 			if AnyRef::from_der(arrived)?.tag() == CERTIFICATES_TAG {
 				// The typed decode keeps the first `[0]`, so a second one
@@ -189,12 +236,14 @@ impl<'a> ArrivedCertificates<'a> {
 					return Err(CERTIFICATES_TAG.unexpected_error(None));
 				}
 
-				field = Some(arrived);
+				field = Some((at, arrived));
 			}
 		}
-		let Some(field) = field else {
+		let Some((at, field)) = field else {
 			return Ok(None);
 		};
+		let field_at = usize::try_from((fields_at + at)?)?;
+		let field_range = field_at..field_at.saturating_add(field.len());
 
 		// 2. Take the bytes of each choice of its set.
 		let mut elements = SliceReader::new(AnyRef::from_der(field)?.value())?;
@@ -203,13 +252,14 @@ impl<'a> ArrivedCertificates<'a> {
 			choices.push(elements.tlv_bytes()?);
 		}
 
-		Ok(Some(Self { field, choices }))
+		Ok(Some(Self { field: field_range, choices }))
 	}
 
-	/// The field as it arrived, from its `[0]` tag on, which a handshake
+	/// Where the field lies in the encoding of the `SignedData` that
+	/// [`Self::read`] read it from, from its `[0]` tag on, which a handshake
 	/// transcript binds.
-	pub(crate) fn field(&self) -> &'a [u8] {
-		self.field
+	pub(crate) fn field_range(&self) -> Range<usize> {
+		self.field.clone()
 	}
 
 	/// The number of choices the set arrived with.
@@ -302,6 +352,63 @@ mod tests {
 			/// An RDN whose two values stand in the order of their OIDs, which
 			/// is not their DER.
 			in_a_two_valued_rdn_in_the_order_of_its_oids => signer_info_issued_by([common_name(), unit()]),
+		}
+	}
+
+	/// The encode in place of a `SignedData`.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	mod in_place {
+		use super::*;
+		use crate::asn1::admission::fixtures::der_refusal;
+
+		/// The DER of the OID `1.2.3.4`, which each test structure names.
+		fn test_oid() -> Vec<u8> {
+			ObjectIdentifier::new_unwrap("1.2.3.4").to_der().expect("a test OID encodes")
+		}
+
+		/// The DER of a `[3]` certificate choice of another format (RFC 5652
+		/// § 10.2.2), whose certificate is the OCTET STRING `value`.
+		fn other_certificate(value: [u8; 2]) -> Vec<u8> {
+			let format = tlv(Tag::Sequence, &[test_oid(), tlv(Tag::OctetString, &value)].concat());
+			tlv(Tag::ContextSpecific { constructed: true, number: TagNumber::N3 }, &format)
+		}
+
+		/// The DER of a `SignedData` (RFC 5652 § 5.1) with no signer, whose
+		/// `certificates` hold `choices` in the order given.
+		fn signed_data_holding(choices: [Vec<u8>; 2]) -> Vec<u8> {
+			let version = tlv(Tag::Integer, &[0x03]);
+			let digest_algorithms = tlv(Tag::Set, &[]);
+			let encapsulated = tlv(Tag::Sequence, &test_oid());
+			let certificates = tlv(CERTIFICATES_TAG, &choices.concat());
+			let signer_infos = tlv(Tag::Set, &[]);
+
+			let fields = [version, digest_algorithms, encapsulated, certificates, signer_infos];
+			tlv(Tag::Sequence, &fields.concat())
+		}
+
+		/// `der` orders two certificate choices of one length by their count
+		/// of octets of 0x80 or more before their octets, so it writes these
+		/// two in another order than X.690 § 11.6. The encode in place writes
+		/// the DER order that the decode holds the structure to.
+		#[test]
+		fn the_encode_in_place_writes_the_certificates_in_der_order() -> TestResult {
+			let arrived = signed_data_holding([other_certificate([0x01, 0xFF]), other_certificate([0x02, 0x00])]);
+			let signed = Signed::<SignedData>::from_der(&arrived)?;
+			assert_ne!(SignedData::to_der(&signed)?, arrived);
+
+			assert_eq!(signed.to_canonical_der()?, arrived);
+			Ok(())
+		}
+
+		/// Two certificate choices that arrive in the order `der` writes, and
+		/// not in DER order, are refused, though the `der` encoding streams
+		/// equal to the arrival (X.690 § 11.6).
+		#[test]
+		fn certificates_in_the_order_der_writes_are_refused() {
+			let arrived = signed_data_holding([other_certificate([0x02, 0x00]), other_certificate([0x01, 0xFF])]);
+
+			let refused = der_refusal(Signed::<SignedData>::from_der(&arrived));
+			assert_eq!(refused, Some(ErrorKind::Noncanonical { tag: Tag::Sequence }));
 		}
 	}
 }

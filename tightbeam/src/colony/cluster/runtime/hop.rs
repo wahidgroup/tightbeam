@@ -21,8 +21,9 @@ use crate::colony::cluster::peer::FloodMember;
 use crate::colony::cluster::runtime::advertise::Advertiser;
 use crate::colony::cluster::runtime::bounds::{ClusterPool, ColonyConfig, ColonyDialProtocol};
 use crate::colony::cluster::{ClusterError, DialTarget, HiveEntry};
-use crate::colony::protocol::{ClusterRequest, GossipRelay, IssuedOrder};
-use crate::crypto::x509::utils::CertificateExt;
+use crate::colony::protocol::{IssuedOrder, LentRelay, LentRequest};
+use crate::crypto::x509::error::CertificateValidationError;
+use crate::crypto::x509::utils::SignerIdentifierRef;
 use crate::crypto::x509::Certificate;
 use crate::trace::TraceCollector;
 use crate::transport::TransportResult;
@@ -151,16 +152,12 @@ impl<P: Protocol> PeerPlane<P> {
 /// no other gateway (CWE-668).
 pub(crate) struct FloodClient<P: ColonyDialProtocol> {
 	client: PooledClient<P>,
-	/// The `SignerIdentifier` of the certificate that the member presented in
-	/// the handshake, which each relay to it names.
-	member: SignerIdentifier,
 }
 
 impl<P: ColonyDialProtocol> FloodClient<P> {
-	/// Wraps `client`, whose far end `_proof` names as a flood member, and
-	/// which `member` names.
-	fn new(client: PooledClient<P>, _proof: FloodMember, member: SignerIdentifier) -> Self {
-		Self { client, member }
+	/// Wraps `client`, whose far end `_proof` names as a flood member.
+	fn new(client: PooledClient<P>, _proof: FloodMember) -> Self {
+		Self { client }
 	}
 
 	/// The relay frame of `rumor` to this member under `id` at `order`, which
@@ -168,22 +165,26 @@ impl<P: ColonyDialProtocol> FloodClient<P> {
 	///
 	/// The relay frame states `order` from [`ColonyConfig::relay_order`], and
 	/// it names this member, so the member refuses a replay of it, and every
-	/// other member refuses it (CWE-294).
+	/// other member refuses it (CWE-294). It reads the member from the
+	/// certificate of the connection, which a failover of the lease keeps.
 	///
 	/// # Errors
 	///
+	/// - [`TightBeamError::CertificateValidationError`] -- the connection
+	///   holds no certificate, or its certificate names no signer.
 	/// - [`TightBeamError`] -- the relay frame fails to build or to sign.
 	pub(crate) async fn relay_frame(
 		&self,
 		config: &ColonyConfig<P>,
 		id: impl AsRef<[u8]>,
 		order: IssuedOrder,
-		rumor: Frame,
+		rumor: &Frame,
 	) -> Result<Frame, TightBeamError> {
-		let relay = GossipRelay { rumor: Box::new(rumor), member: self.member.clone() };
-		let request = ClusterRequest::Gossip(relay);
+		let certificate = self.client.peer_certificate().ok_or(CertificateValidationError::EmptyChain)?;
+		let member = SignerIdentifierRef::try_from(certificate)?;
+		let request = LentRequest::Gossip(LentRelay { rumor, member });
 
-		let mut frame = config.control_frame(id, order, request).build()?;
+		let mut frame = config.lent_request_frame(id, order, &request).build()?;
 		frame.sign_with_provider(config.tls.identity()).await?;
 		Ok(frame)
 	}
@@ -247,15 +248,14 @@ impl<P: ColonyDialProtocol> PeerPlane<P> {
 		// fails the membership rule does.
 		let member = client.peer_certificate().and_then(|answer| {
 			let proof = self.config.flood_member(answer)?;
-			let named = answer.signer_identifier().ok()?;
-			Some((proof, named))
+			SignerIdentifierRef::try_from(answer).is_ok().then_some(proof)
 		});
-		let Some((proof, named)) = member else {
+		let Some(proof) = member else {
 			client.discard()?;
 			return Ok(None);
 		};
 
-		Ok(Some(FloodClient::new(client, proof, named)))
+		Ok(Some(FloodClient::new(client, proof)))
 	}
 }
 
@@ -321,8 +321,10 @@ mod tests {
 	use crate::colony::cluster::{
 		AdmittedDial, Cluster, ClusterConfig, ClusterGateway, ClusterTlsConfig, ColonyDigest, SharedId,
 	};
+	use crate::colony::protocol::ClusterRequest;
 	use crate::colony::urn::ColonyNamespace;
 	use crate::crypto::x509::store::CertificateTrust;
+	use crate::crypto::x509::utils::CertificateExt;
 	use crate::policy::TransitStatus;
 	use crate::tb_cases;
 	use crate::testing::fixtures::{TestRumor, TestStore};
@@ -468,7 +470,7 @@ mod tests {
 
 		let rumor = TestRumor::application(1, b"rumor".to_vec());
 		let order = dialer.config.relay_order();
-		let relay = client.relay_frame(&dialer.config, b"gossip-relay", order, rumor).await?;
+		let relay = client.relay_frame(&dialer.config, b"gossip-relay", order, &rumor).await?;
 		let named = match relay.decode_message::<ClusterRequest>()? {
 			ClusterRequest::Gossip(relay) => Some(relay.member),
 			_ => None,

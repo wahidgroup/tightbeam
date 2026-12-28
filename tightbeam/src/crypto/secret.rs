@@ -29,6 +29,13 @@ impl<S: Zeroize> Secret<S> {
 	pub fn with<R>(&self, f: impl FnOnce(&S) -> R) -> R {
 		f(&self.0)
 	}
+
+	/// Borrow the inner secret mutably for the duration of `f`, so the crate
+	/// can rearrange it in place without an owned copy.
+	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+	pub(crate) fn with_mut<R>(&mut self, f: impl FnOnce(&mut S) -> R) -> R {
+		f(&mut self.0)
+	}
 }
 
 impl<S: Zeroize> ZeroizeOnDrop for Secret<S> {}

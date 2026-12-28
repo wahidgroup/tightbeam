@@ -4,13 +4,15 @@ use core::str::FromStr;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::asn1::ArrivedElement;
 use crate::clock::UnixMillis;
 use crate::cms::signed_data::SignerIdentifier;
 use crate::colony::cluster::runtime::bounds::{ColonyConfig, GatewayRuntimeCtx};
 use crate::colony::cluster::runtime::verify::{RequestAudit, VerifiedControlFrame, VerifiedSignerId};
 use crate::colony::cluster::{ClusterConfig, ClusterError, DialTarget, HiveSlate};
 use crate::colony::protocol::{
-	IssuedAt, RegisterHiveRequest, RegisterHiveResponse, ReplyForm, ServletAddressUpdate, ServletAddressUpdateResponse,
+	IssuedAt, RegisterHiveRequestRef, RegisterHiveResponse, ReplyForm, ServletAddressUpdateRef,
+	ServletAddressUpdateResponse, ServletInfo,
 };
 use crate::crypto::sign::VerifiedSignature;
 use crate::instrumentation::events::{
@@ -67,24 +69,24 @@ impl AdmittedRegistration {
 	/// - [`TransitStatus::PermissionDenied`] -- a check above refuses the registration.
 	fn admit<P>(
 		verified: &VerifiedControlFrame<'_>,
-		request: RegisterHiveRequest,
+		request: RegisterHiveRequestRef<'_>,
 		config: &ColonyConfig<P>,
 	) -> Result<Self, TransitStatus>
 	where
 		P: Protocol,
 		P::Address: FromStr,
 	{
-		let Some(hive_identity) = config.namespace.hive_from_bytes(&request.hive_addr) else {
+		let Some(hive_identity) = config.namespace.hive_from_bytes(request.hive_addr.as_bytes()) else {
 			return Err(TransitStatus::PermissionDenied);
 		};
 
-		let hive_addr: Arc<[u8]> = Arc::from(request.hive_addr.as_slice());
+		let hive_addr: Arc<[u8]> = Arc::from(request.hive_addr.as_bytes());
 		let dialable = DialTarget::of_registered(&hive_addr).protocol_address::<P::Address>();
 		if dialable.is_err() {
 			return Err(TransitStatus::PermissionDenied);
 		}
 
-		let slate = config.servlet_slate(&request.servlet_addresses, &hive_addr);
+		let slate = config.servlet_slate(request.servlet_addresses, &hive_addr);
 		let slate = slate.map_err(|_| TransitStatus::PermissionDenied)?;
 		let signer = Arc::new(verified.signer_identifier().clone());
 		let order = verified.frame().issued_at();
@@ -107,18 +109,21 @@ struct AdmittedUpdate<'a> {
 }
 
 impl<'a> AdmittedUpdate<'a> {
-	/// Admits `update`, which `verified` carried, under the namespace and the
-	/// slate rule of `config`.
+	/// Admits the update of `hive_id`, with its `added` servlets and its
+	/// `removed` instances, which `verified` carried, under the namespace and
+	/// the slate rule of `config`.
 	///
 	/// # Errors
 	///
 	/// - [`ClusterError`] -- the errors of [`ClusterConfig::parse_address_update`].
 	fn admit(
 		verified: &VerifiedControlFrame<'a>,
-		update: &'a ServletAddressUpdate,
+		hive_id: &Urn<'_>,
+		added: impl IntoIterator<Item = ServletInfo>,
+		removed: &'a (impl AsRef<[Urn<'static>]> + ?Sized),
 		config: &ClusterConfig,
 	) -> Result<Self, ClusterError> {
-		let (added, removed) = config.parse_address_update(update)?;
+		let (added, removed) = config.parse_address_update(hive_id, added, removed)?;
 		let signer = verified.signer_identifier();
 		let order = verified.frame().issued_at();
 		Ok(Self { signer, added, removed, order })
@@ -197,18 +202,18 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 	/// Admits one hive registration and installs its servlet slate.
 	pub(crate) async fn handle_register(
 		&self,
-		frame: Frame,
-		request: RegisterHiveRequest,
+		frame: &Frame,
+		request: RegisterHiveRequestRef<'_>,
 		audit: &RequestAudit,
 	) -> Result<Option<Frame>, TightBeamError>
 	where
 		P::Address: FromStr,
 	{
-		let AdmittedControl { verified, trace } = match self.admit_hive_control(&frame, &request.gateway, audit) {
+		let AdmittedControl { verified, trace } = match self.admit_hive_control(frame, request.gateway, audit) {
 			Ok(admitted) => admitted,
 			Err(refused) => {
 				let status = refused.status();
-				return self.refuse_register(&frame, status, || refused.label(), refused.trace(), refused.signer());
+				return self.refuse_register(frame, status, || refused.label(), refused.trace(), refused.signer());
 			}
 		};
 
@@ -219,7 +224,7 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 
 		let admitted = match AdmittedRegistration::admit(&verified, request, &self.config) {
 			Ok(admitted) => admitted,
-			Err(status) => return self.refuse_register(&frame, status, || status.as_str(), trace, signer),
+			Err(status) => return self.refuse_register(frame, status, || status.as_str(), trace, signer),
 		};
 
 		// The entry and its slate install atomically and replace the rows of a
@@ -238,7 +243,7 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 				// from a foreign signer (CWE-778).
 				self.settle_replay(&error, verified.signature());
 				let status = error.transit_status();
-				self.refuse_register(&frame, status, || error.refusal_label(), trace, signer)
+				self.refuse_register(frame, status, || error.refusal_label(), trace, signer)
 			}
 		}
 	}
@@ -246,15 +251,16 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 	/// Applies one hive's servlet address additions and removals.
 	pub(crate) async fn handle_address_update(
 		&self,
-		frame: Frame,
-		update: ServletAddressUpdate,
+		frame: &Frame,
+		update: ServletAddressUpdateRef<'_>,
 		audit: &RequestAudit,
 	) -> Result<Option<Frame>, TightBeamError> {
-		let AdmittedControl { verified, trace } = match self.admit_hive_control(&frame, &update.gateway, audit) {
+		let ServletAddressUpdateRef { hive_id, added, removed, gateway } = update;
+		let AdmittedControl { verified, trace } = match self.admit_hive_control(frame, gateway, audit) {
 			Ok(admitted) => admitted,
 			Err(refused) => {
 				let status = refused.status();
-				return self.refuse_update(&frame, status, || refused.label(), refused.trace(), refused.signer());
+				return self.refuse_update(frame, status, || refused.label(), refused.trace(), refused.signer());
 			}
 		};
 
@@ -265,11 +271,11 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 
 		// An update that does not parse names its cause in the record, so the
 		// trail tells a foreign identity from a refused route.
-		let admitted = match AdmittedUpdate::admit(&verified, &update, &self.config) {
+		let admitted = match AdmittedUpdate::admit(&verified, &hive_id, added, &removed, &self.config) {
 			Ok(admitted) => admitted,
 			Err(error) => {
 				let status = error.transit_status();
-				return self.refuse_update(&frame, status, || error.refusal_label(), trace, signer);
+				return self.refuse_update(frame, status, || error.refusal_label(), trace, signer);
 			}
 		};
 
@@ -289,7 +295,7 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 			Err(error) => {
 				self.settle_replay(&error, verified.signature());
 				let status = error.transit_status();
-				self.refuse_update(&frame, status, || error.refusal_label(), trace, signer)
+				self.refuse_update(frame, status, || error.refusal_label(), trace, signer)
 			}
 		}
 	}
@@ -305,7 +311,7 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 	fn admit_hive_control<'a>(
 		&'a self,
 		frame: &'a Frame,
-		audience: &SignerIdentifier,
+		audience: ArrivedElement<'_>,
 		audit: &'a RequestAudit,
 	) -> Result<AdmittedControl<'a>, RefusedControl<'a>> {
 		let verified = match self.config.verify_hive(frame) {
@@ -319,7 +325,7 @@ impl<P: Protocol> GatewayRuntimeCtx<P> {
 		let signer = verified.fingerprint();
 		let trace = audit.signed(Some(&signer));
 
-		if let Err(error) = self.config.tls.refuse_other_audience(audience) {
+		if let Err(error) = self.config.refuse_other_audience(audience) {
 			return Err(RefusedControl::Misdirected { error: Box::new(error), trace, signer });
 		}
 
@@ -395,7 +401,7 @@ mod tests {
 	use crate::builder::TypeBuilder;
 	use crate::colony::cluster::runtime::bounds::fixtures::Audited;
 	use crate::colony::cluster::ClusterTlsConfig;
-	use crate::colony::protocol::{ClusterRequest, IssuedOrder};
+	use crate::colony::protocol::{ClusterRequest, IssuedOrder, RegisterHiveRequest, ServletAddressUpdate};
 	use crate::colony::urn::ColonyNamespace;
 	use crate::crypto::sign::ecdsa::Secp256k1SigningKey;
 	use crate::crypto::x509::store::CertificateTrust;

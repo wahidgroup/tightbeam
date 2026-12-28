@@ -20,12 +20,7 @@ use crate::error::Result;
 #[cfg(feature = "sha3")]
 use core::mem::needs_drop;
 
-#[cfg(any(
-	feature = "x509",
-	feature = "instrument",
-	feature = "transport-cms",
-	feature = "transport-hpke"
-))]
+#[cfg(feature = "digest")]
 use crate::der::Writer;
 
 /// Constant-time comparison of digest values.
@@ -77,20 +72,10 @@ impl DigestInfoExt for DigestInfo {
 
 /// A DER writer that feeds each encoded octet to the digest it holds, so a
 /// value hashes as its encoding with no buffer between the two.
-#[cfg(any(
-	feature = "x509",
-	feature = "instrument",
-	feature = "transport-cms",
-	feature = "transport-hpke"
-))]
+#[cfg(feature = "digest")]
 pub(crate) struct DigestWriter<D>(pub(crate) D);
 
-#[cfg(any(
-	feature = "x509",
-	feature = "instrument",
-	feature = "transport-cms",
-	feature = "transport-hpke"
-))]
+#[cfg(feature = "digest")]
 impl<D: Digest> Writer for DigestWriter<D> {
 	fn write(&mut self, slice: &[u8]) -> crate::der::Result<()> {
 		self.0.update(slice);

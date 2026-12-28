@@ -34,7 +34,6 @@ use crate::crypto::kdf::KdfSalt;
 use crate::crypto::sign::{
 	CmsSigner, PresentedIssuers, PresentedPath, Signed, SignedContent, SignedDataExt, SignerInfoDraft, SigningIdentity,
 };
-use crate::crypto::subtle::ConstantTimeEq;
 use crate::crypto::x509::{PeerCertificate, Signing};
 use crate::der::asn1::{ObjectIdentifier, OctetString};
 use crate::der::{Decode, Encode};
@@ -573,8 +572,7 @@ impl FinishedRole {
 		let content = finished.content(DATA)?;
 		CmsSigner::verify_sole_signer::<P>(finished, certificate, SignedContent::data(content)).map(drop)?;
 
-		let expected = self.content::<P::Digest>(transcript_hash, certificate.certificate())?;
-		let content_matches: bool = content.ct_eq(expected.as_slice()).into();
+		let content_matches = self.is_content::<P::Digest>(content, transcript_hash, certificate.certificate())?;
 		if !content_matches {
 			return Err(HandshakeError::SignatureVerificationFailed);
 		}

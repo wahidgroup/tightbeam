@@ -9,10 +9,11 @@
 //!   a sealed frame that opens names the party that sealed it.
 //! - A plain frame carries no envelope, so it names no sealer.
 
+use crate::asn1::admission::Comparing;
 use crate::cms::cert::x509::attr::Attribute;
 use crate::cms::signed_data::SignerIdentifier;
 use crate::der::asn1::SetOfVec;
-use crate::der::{Any, Tag};
+use crate::der::{Any, EncodeValue, Tag, Tagged};
 use crate::error::Result;
 use crate::oids::FRAME_SIGNER;
 
@@ -82,7 +83,9 @@ impl Frame {
 
 	/// Whether this frame is plain, or its envelope names `signer` as its
 	/// sealer, and names none when `signer` is `None`. DER encodes each value
-	/// one way, so the encodings agree when the identifiers do.
+	/// one way, so the encodings agree when the identifiers do. The value of
+	/// `signer` is compared as it encodes, against the value the attribute
+	/// holds.
 	///
 	/// # Errors
 	///
@@ -94,8 +97,13 @@ impl Frame {
 		}
 
 		let sealer = self.sealer()?;
-		let signer = signer.map(Any::encode_from).transpose()?;
-		Ok(sealer == signer.as_ref())
+		match (sealer, signer) {
+			(None, None) => Ok(true),
+			(Some(sealer), Some(signer)) if sealer.tag() == signer.tag() => {
+				Comparing::is_written_by(sealer.value(), |writer| signer.encode_value(writer))
+			}
+			_ => Ok(false),
+		}
 	}
 
 	/// Refuses a sealed frame whose envelope names another signer than

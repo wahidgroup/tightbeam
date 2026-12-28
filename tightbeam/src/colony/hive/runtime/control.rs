@@ -17,7 +17,7 @@ use crate::colony::hive::{
 	BackpressureGate, ClusterSecurityGate, HiveScalingConfig, ServletRegistration, ServletRegistry, SpawnerFn,
 };
 use crate::colony::protocol::{
-	ClusterCommand, ClusterCommandResponse, HiveManagement, HiveManagementOutcome, SpawnServletParams,
+	ClusterCommand, ClusterCommandResponse, HiveManagement, HiveManagementOutcome, LentSpawned, SpawnServletParams,
 	StopServletParams,
 };
 use crate::macros::server::{serve_connection, AcceptedConnection, SharedHandler};
@@ -412,11 +412,9 @@ impl<P: Protocol, R: ServletRegistry> HiveControlCtx<P, R> {
 			Err(refusal) => return admitted.refuse(CommandRefusal::from(refusal), audit),
 		};
 
-		// The manage response owns its address bytes, so this copy is needed.
-		let address = placed.address.as_ref().to_vec();
-		let response = HiveManagementOutcome::spawn_ok(address, placed.instance);
+		let spawned = LentSpawned { address: &placed.address, instance: &placed.instance };
 
-		admitted.reply(ClusterCommandResponse::Manage(response), audit)
+		admitted.reply(spawned, audit)
 	}
 
 	fn manage_list(&self, admitted: &AdmittedCommand, audit: &CommandAudit<'_>) -> Result<Option<Frame>, TightBeamError>

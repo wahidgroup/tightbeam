@@ -38,12 +38,13 @@ use crate::colony::cluster::{
 use crate::colony::protocol::IssuedAt;
 use crate::colony::protocol::ReplyForm;
 use crate::colony::protocol::{
-	ClusterRequest, GossipReconciliation, GossipResponse, GossipRumor, GossipWant, PeerGossip,
+	ArrivedMessage, ClusterRequestRef, GossipResponse, GossipRumor, GossipWantRef, LentReconciliation, LentRequest,
+	LentRumor, PeerGossipRef,
 };
 use crate::colony::urn::ServletTypeKey;
 use crate::constants::{MAX_ADVERTISED_TYPES, MAX_GOSSIP_LOG, MAX_PEX_SAMPLE};
 use crate::decode;
-use crate::encode;
+use crate::der::asn1::OctetStringRef;
 use crate::instrumentation::events::{
 	CLUSTER_GOSSIP_ADMITTED, CLUSTER_GOSSIP_DELIVERED, CLUSTER_GOSSIP_DUPLICATE, CLUSTER_GOSSIP_FANOUT_UNREACHED,
 	CLUSTER_GOSSIP_ORIGIN_REFUSED_BY_PEER, CLUSTER_GOSSIP_REFLOOD_FAILED, CLUSTER_GOSSIP_RELAY_WEAKENED,
@@ -126,11 +127,9 @@ impl<P: ColonyDialProtocol> ColonyConfig<P> {
 	/// [`None`] marks a local fault (key, codec, or journal input), which the
 	/// caller records. A later beat publishes a fresh rumor.
 	async fn mint_slate_rumor(&self, advertisement: &SignedAdvertisement) -> Option<MintedAdRumor> {
-		let ad_bytes = encode(advertisement.frame()).ok()?;
-
 		let minted_at = self.clock.unix();
-		let body = GossipRumor::peer_advertisement(ad_bytes);
-		let builder = self.rumor_frame(b"peer-ad-rumor", minted_at.get(), RumorReach::Flood, body);
+		let body = LentRumor::peer_advertisement(advertisement.frame());
+		let builder = self.rumor_frame(b"peer-ad-rumor", minted_at.get(), RumorReach::Flood, &body);
 		let builder = builder.with_priority(MessagePriority::NetworkControl);
 
 		let mut rumor = builder.build().ok()?;
@@ -157,8 +156,8 @@ impl<P: Protocol> ColonyConfig<P> {
 
 	/// The entries of a peer's `want` list that read as rumor digests under
 	/// the colony digest, by the rule of [`WantList::read`].
-	pub(crate) fn read_want(&self, want: impl AsRef<[Vec<u8>]>) -> WantList {
-		WantList::read::<ColonyDigest<P>>(want)
+	pub(crate) fn read_want<'w>(&self, want: impl IntoIterator<Item = &'w [u8]>) -> WantList {
+		WantList::read_entries::<ColonyDigest<P>>(want)
 	}
 }
 
@@ -183,10 +182,16 @@ impl ClusterConfig {
 	/// operator's dial policy admits (CWE-284).
 	///
 	/// [`PeerConfig::admit_hint`]: crate::colony::cluster::PeerConfig::admit_hint
-	fn admissible_pex_hints(&self, pex: impl IntoIterator<Item = PeerGossip>) -> impl Iterator<Item = PeerHint> + '_ {
-		let pex: Vec<PeerGossip> = pex.into_iter().collect();
+	fn admissible_pex_hints<'p>(
+		&'p self,
+		pex: impl IntoIterator<Item = PeerGossipRef<'p>> + 'p,
+	) -> impl Iterator<Item = PeerHint> + 'p {
+		let admitted = move |entry: PeerGossipRef<'p>| {
+			let PeerGossipRef { peer_id, gateway_addr } = entry;
+			self.peer.admit_hint_of(peer_id.as_bytes(), gateway_addr.as_bytes()).ok()
+		};
 
-		pex.into_iter().filter_map(move |entry| self.peer.admit_hint(entry).ok())
+		pex.into_iter().filter_map(admitted)
 	}
 
 	/// Offers `hints` from `source` to the peer table, and records the count
@@ -276,7 +281,7 @@ impl SlateChange {
 	}
 }
 
-impl GossipWant {
+impl GossipWantRef<'_> {
 	/// Whether this reconcile reply holds more than [`MAX_GOSSIP_LOG`] wants or
 	/// [`MAX_PEX_SAMPLE`] peer-exchange entries. A gateway that follows the
 	/// protocol never does, so the requester drops the whole round (CWE-770).
@@ -396,9 +401,17 @@ struct PeerLedger {
 }
 
 impl PeerLedger {
-	/// Records that the target answered `origin` as outside its trust.
-	fn refuse_origin(&mut self, origin: impl Into<Vec<u8>>, now: UnixMillis) {
-		self.refused_origins.insert(origin.into(), now);
+	/// Records that the target answered `origin` as outside its trust. A repeat
+	/// refusal restarts the window of a known origin in place, and the ledger
+	/// copies an origin at its first refusal alone.
+	fn refuse_origin(&mut self, origin: impl AsRef<[u8]>, now: UnixMillis) {
+		let origin = origin.as_ref();
+		if let Some(refused_at) = self.refused_origins.get_mut(origin) {
+			*refused_at = now;
+			return;
+		}
+
+		self.refused_origins.insert(origin.to_vec(), now);
 	}
 
 	/// Decides whether this gateway offers a rumor of `origin` to the target. A
@@ -602,16 +615,16 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 	///
 	/// # Re-encoding
 	///
-	/// The reflood re-encodes the rumor it embeds. DER is canonical
-	/// (ITU-T X.690 §10), so the bytes equal the received ones, and the origin
-	/// signature and the witness digest survive the hop. A splice of the
-	/// received bytes would need an opaque passthrough field in the codec and
-	/// buy no correctness.
+	/// The targets share one rumor, and each relay frame encodes it in place.
+	/// DER is canonical (ITU-T X.690 §10), so the bytes equal the received
+	/// ones, and the origin signature and the witness digest survive the hop.
 	async fn reflood(&self, rumor: Frame) -> Result<(), LoopFault> {
 		let targets = self.config.peer.table.target_set()?;
 		if targets.is_empty() {
 			return Ok(());
 		}
+
+		let rumor = Arc::new(rumor);
 
 		// A target that answered this origin as outside its trust gets none
 		// of its rumors until that answer expires.
@@ -638,9 +651,8 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 			let target = *peer;
 			let dial_plane = self.peer_plane.clone();
 			let config = self.config.clone();
-			// Each relay frame owns its rumor, so the fan-out clones one per
-			// target.
-			let rumor = rumor.clone();
+			// The targets share the rumor, and each relay frame borrows it.
+			let rumor = Arc::clone(&rumor);
 
 			fanout.spawn(async move {
 				let Ok(answered) = dial_plane.connect_member(peer_addr).await else {
@@ -650,7 +662,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 				let Some(mut client) = answered else {
 					return FloodHop::OutsideFlood(target);
 				};
-				let Ok(frame) = client.relay_frame(&config, b"gossip-reflood", order, rumor).await else {
+				let Ok(frame) = client.relay_frame(&config, b"gossip-reflood", order, &rumor).await else {
 					return FloodHop::Unbuilt;
 				};
 				let Ok(reply) = client.emit(frame, None).await else {
@@ -773,8 +785,6 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 		let Ok(held_digests) = self.config.gossip.journal.held_digests(now) else {
 			return self.end_round(peer, RoundEnd::Journal);
 		};
-		// The message owns its OCTET STRING bytes, so each digest copies once.
-		let held: Vec<Vec<u8>> = held_digests.iter().map(|digest| digest.as_bytes().to_vec()).collect();
 
 		// The round proves membership on the completed handshake, before the
 		// reconcile discloses anything (CWE-668).
@@ -789,11 +799,11 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 			return Ok(Round::Settled);
 		};
 
-		let request = ClusterRequest::ReconcileGossip(GossipReconciliation { held });
+		let request = LentRequest::ReconcileGossip(LentReconciliation { held: &held_digests });
 
 		// The build and the signature are local and come before the peer is
 		// asked anything, so a fault here leaves the peer unscored.
-		let builder = self.config.control_frame(b"gossip-reconcile", issued, request);
+		let builder = self.config.lent_request_frame(b"gossip-reconcile", issued, &request);
 		let Ok(mut signed_frame) = builder.build() else {
 			return self.end_round(peer, RoundEnd::Build);
 		};
@@ -804,21 +814,28 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 		}
 
 		// Each fault of the exchange is the peer's, so it fails the round.
-		let asked: Result<GossipWant, ClusterError> = async {
-			let response = client.emit(signed_frame, None).await?.ok_or(ClusterError::NoResponse)?;
-			let reply: GossipWant = response.decode_message()?;
+		let asked: Result<Frame, ClusterError> = async {
+			let response = client.emit(signed_frame, None).await?;
+			response.ok_or(ClusterError::NoResponse)
+		}
+		.await;
+		let Ok(response) = asked else {
+			return self.end_round(peer, RoundEnd::Reply);
+		};
 
-			// An oversized reply fails the round (CWE-770). The beat scores it
-			// like any failed round, so an abuser keeps its `new` entry with
-			// one more failure, or counts toward eviction from `tried`.
+		// The reply reads in place from the response. An oversized reply fails
+		// the round (CWE-770). The beat scores it like any failed round, so an
+		// abuser keeps its `new` entry with one more failure, or counts toward
+		// eviction from `tried`.
+		let read = GossipWantRef::read(&response).map_err(ClusterError::from);
+		let in_bounds = read.and_then(|reply| {
 			if reply.is_oversized() {
 				return Err(ClusterError::OversizedReconcileReply);
 			}
 
 			Ok(reply)
-		}
-		.await;
-		let Ok(reply) = asked else {
+		});
+		let Ok(reply) = in_bounds else {
 			return self.end_round(peer, RoundEnd::Reply);
 		};
 
@@ -888,7 +905,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 	async fn settle_round(
 		&self,
 		client: &mut FloodClient<P>,
-		reply: GossipWant,
+		reply: GossipWantRef<'_>,
 		peer: AdmittedDial,
 		now: UnixMillis,
 	) -> Result<(), LoopFault> {
@@ -902,7 +919,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 			self.trace.emit_marker_with_evidence(CLUSTER_PEER_DISCOVERED, evidence)?;
 		}
 
-		let GossipWant { want, pex } = reply;
+		let GossipWantRef { want, pex } = reply;
 
 		// PEX entries are unverified hints: the allowlist gates them, the
 		// capped `new` table holds them, and a later feeler probe that
@@ -911,7 +928,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 		self.config
 			.learn_hints(&self.trace, HintSource::Pex(peer.address()), hints, now)?;
 
-		let wanted = self.config.read_want(&want);
+		let wanted = self.config.read_want(want.iter().map(OctetStringRef::as_bytes));
 		self.push_repairs(client, wanted.digests(), peer).await
 	}
 
@@ -1013,7 +1030,7 @@ impl<P: ColonyDialProtocol> FloodBeat<P> {
 			// A push that fails to build, sign, or reach the peer leaves as a
 			// cluster error and skips the round. A trace fault ends the beat.
 			let order = self.config.relay_order();
-			let push = client.relay_frame(&self.config, b"gossip-repair", order, rumor).await;
+			let push = client.relay_frame(&self.config, b"gossip-repair", order, &rumor).await;
 			let signed = push.map_err(ClusterError::from)?;
 
 			let Some(push_reply) = client.emit(signed, None).await.map_err(ClusterError::from)? else {
@@ -1222,14 +1239,14 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 	pub(crate) async fn run(
 		self,
 		origin: GossipOrigin,
-		frame: Frame,
+		frame: &Frame,
 		rumor: VerifiedRumor,
 		sender: VerifiedSignerId,
 		rumor_signer: Option<VerifiedSignerId>,
 	) -> Result<Option<Frame>, TightBeamError> {
 		// The caller verified the outer signer, so each refusal names it.
 		let audit = RequestAudit::proven(&self.trace);
-		let refusal = Refusal::to(&frame, &audit).by(&sender);
+		let refusal = Refusal::to(frame, &audit).by(&sender);
 		let relay_id = origin.relay(&sender);
 
 		let now = self.config.clock.unix();
@@ -1246,7 +1263,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 
 		// Rate and journal keys use the verified origin signer, so a relay
 		// spends the origin's budget (CWE-770).
-		let attributed = origin.attributed(&frame, &rumor);
+		let attributed = origin.attributed(frame, &rumor);
 		if attributed.nonrepudiation().is_none() {
 			return refusal.gossip(TransitStatus::Unauthenticated);
 		}
@@ -1267,7 +1284,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 
 		let probed = admitted.probe(held);
 		if matches!(probed, Intake::Drop) {
-			return self.drop_duplicate(&frame);
+			return self.drop_duplicate(frame);
 		}
 
 		// The rate limit runs before the journal and the reflood (CWE-770). A
@@ -1303,7 +1320,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 		let decided = admitted.intake(journaled, flood);
 		let reflood = match decided {
 			Intake::Drop => {
-				return self.drop_duplicate(&frame);
+				return self.drop_duplicate(frame);
 			}
 			Intake::Consume { reflood } => reflood,
 		};
@@ -1385,7 +1402,7 @@ impl<P: ColonyDialProtocol> GossipPipelineCtx<P> {
 			return Ok(None);
 		}
 
-		let Ok(ClusterRequest::AdvertisePeer(advertisement)) = inner.decode_message::<ClusterRequest>() else {
+		let Ok(ClusterRequestRef::AdvertisePeer(advertisement)) = ClusterRequestRef::read(&inner) else {
 			return Ok(None);
 		};
 		let Ok(admitted) = AdmittedPeerAd::admit(&verified_inner, &advertisement, &self.config) else {
@@ -1819,6 +1836,16 @@ mod tests {
 		}
 	}
 
+	/// A repeat refusal of a known origin restarts its window.
+	#[test]
+	fn a_repeat_refusal_restarts_the_window() {
+		let mut ledger = PeerLedger::default();
+		ledger.refuse_origin(b"origin-a", UnixMillis::new(1_000));
+		ledger.refuse_origin(b"origin-a", UnixMillis::new(60_000));
+
+		assert!(!ledger.offers(b"origin-a", UnixMillis::new(121_000), WINDOW));
+	}
+
 	/// An expiry drops each refusal whose window has passed, and keeps the
 	/// rest.
 	#[test]
@@ -1911,10 +1938,13 @@ mod tests {
 		Ok(())
 	}
 
-	fn reply(want_len: usize, pex_len: usize) -> GossipWant {
-		let want = vec![vec![0u8; 32]; want_len];
-		let pex = vec![PeerGossip { peer_id: Vec::new(), gateway_addr: b"127.0.0.1:9000".to_vec() }; pex_len];
-		GossipWant { want, pex }
+	fn reply(want_len: usize, pex_len: usize) -> GossipWantRef<'static> {
+		let digest = OctetStringRef::new(&[0u8; 32]).expect("a digest fits an octet string");
+		let want = vec![digest; want_len];
+		let peer_id = OctetStringRef::new(&[]).expect("an empty identity fits an octet string");
+		let gateway_addr = OctetStringRef::new(b"127.0.0.1:9000").expect("an address fits an octet string");
+		let pex = vec![PeerGossipRef { peer_id, gateway_addr }; pex_len];
+		GossipWantRef { want, pex }
 	}
 
 	// A reply at both caps is in bounds, and one entry past either cap makes
@@ -1930,9 +1960,11 @@ mod tests {
 		}
 	}
 
-	fn pex_entry(addr: impl AsRef<str>) -> PeerGossip {
+	fn pex_entry(addr: &(impl AsRef<str> + ?Sized)) -> PeerGossipRef<'_> {
 		let addr = addr.as_ref();
-		PeerGossip { peer_id: Vec::new(), gateway_addr: addr.as_bytes().to_vec() }
+		let peer_id = OctetStringRef::new(&[]).expect("an empty identity fits an octet string");
+		let gateway_addr = OctetStringRef::new(addr.as_bytes()).expect("an address fits an octet string");
+		PeerGossipRef { peer_id, gateway_addr }
 	}
 
 	/// The dial of each hint that `config` admits from a peer exchange of
@@ -2635,7 +2667,7 @@ mod tests {
 		let admitted = config.admit_rumor(&rumor, config.clock.unix());
 		let digest = *admitted.expect("the rumor admits").digest();
 		let pipeline = GossipPipelineCtx::from(gateway.clone());
-		let ran = pipeline.run(origin, frame, rumor, sender, None);
+		let ran = pipeline.run(origin, &frame, rumor, sender, None);
 		let replied = ran.await.expect("the pipeline answers");
 		let reply = replied.expect("the gateway answers each rumor");
 
