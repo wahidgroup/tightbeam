@@ -18,6 +18,8 @@ use crate::der::{
 };
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+use crate::cms::signed_data::SignedData;
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::frame::Signed;
 #[cfg(feature = "transport")]
 use crate::transport::handshake::negotiation::{SecurityAccept, TransportAccept};
@@ -51,18 +53,15 @@ impl<T: Encode> WireDer<T> {
 }
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-impl<T> WireDer<T>
-where
-	Signed<T>: Encode,
-{
+impl WireDer<SignedData> {
 	/// Wrap a structure the signer built, carried by the encoding its
 	/// [`Signed`] wrapper writes, with every SET in DER order.
 	///
 	/// # Errors
 	///
 	/// - The encoding error when `signed` does not encode.
-	pub(crate) fn signed(signed: Signed<T>) -> DerResult<Self> {
-		let der = signed.to_der()?;
+	pub(crate) fn signed(signed: Signed<SignedData>) -> DerResult<Self> {
+		let der = signed.to_canonical_der()?;
 		let contents_at = contents_offset(&der)?;
 
 		Ok(Self { der, contents_at, value: signed.into_inner() })

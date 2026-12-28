@@ -16,12 +16,13 @@ use crate::crypto::sign::SigningIdentity;
 use crate::crypto::x509::KeyPurposes;
 use crate::der::asn1::OctetString;
 use crate::oids::HASH_SHA3_256;
+use crate::runtime::rt;
 use crate::testing::fixtures::handshake::{fixture_handshake_secret, fixture_salt, fixture_transcript};
 use crate::testing::{TestIdentity, TestKey};
 use crate::transport::envelopes::{MuxRekeyRequestPackage, MuxRekeyResponsePackage};
 use crate::transport::handshake::negotiation::MuxBudgets;
 use crate::transport::handshake::primitives::TranscriptHash;
-use crate::transport::handshake::receipt::{SessionObserver, SessionReceipt};
+use crate::transport::handshake::receipt::{ReceiptArtifact, SessionObserver, SessionReceipt, StoredReceipt};
 use crate::transport::handshake::{EpochMaterials, HandshakeError, SessionPeer};
 use crate::transport::rekey::{
 	ClientRekey, EpochInstall, RekeyMaterials, RekeyPeer, RequestAnswer, ServerAckOutcome, ServerRekey,
@@ -31,10 +32,6 @@ use crate::x509::Certificate;
 #[cfg(feature = "testing-fdr")]
 use std::sync::OnceLock;
 
-#[cfg(feature = "testing-fdr")]
-use crate::runtime::rt;
-#[cfg(feature = "testing-fdr")]
-use crate::transport::handshake::receipt::StoredReceipt;
 #[cfg(feature = "testing-fdr")]
 use crate::transport::multiplex::MuxRekeyContext;
 #[cfg(feature = "testing-fdr")]
@@ -118,14 +115,25 @@ pub fn sha3_digest_info(hash: [u8; 32]) -> DigestInfo {
 	DigestInfo { algorithm, digest }
 }
 
-/// The receipt of the sample handshake under `credit_unit`.
-pub fn sample_reference(credit_unit: u32) -> SessionReceipt {
-	SessionReceipt {
-		transcript_hash: sha3_digest_info(SAMPLE_CHAIN_ROOT),
-		budgets: SAMPLE_BUDGETS,
-		credit_unit,
-		ancillary: None,
-	}
+/// The dual-signed receipt of the sample handshake under `credit_unit`, which
+/// the server of [`SERVER_SEED`] signs and the client of [`CLIENT_SEED`]
+/// countersigns. Each credit unit builds its receipt once, as
+/// [`test_identity`] builds each party once.
+pub fn sample_reference(credit_unit: u32) -> Arc<StoredReceipt> {
+	static BUILT: Mutex<BTreeMap<u32, Arc<StoredReceipt>>> = Mutex::new(BTreeMap::new());
+	let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+	let receipt = built.entry(credit_unit).or_insert_with(|| {
+		let (server, client) = (test_identity(SERVER_SEED).signing, test_identity(CLIENT_SEED).signing);
+		let issuing = SessionReceipt::issue(sample_chain_root(), SAMPLE_BUDGETS, credit_unit, None, &server);
+		let (_, artifact) = rt::block_on(issuing).expect("the server signs the receipt").into_parts();
+		let body = artifact.body().expect("the artifact carries the receipt body");
+		let countersignature = rt::block_on(body.countersign(None, &client)).expect("the client countersigns");
+
+		let completed = artifact.with_certified_signer(countersignature).expect("the receipt joins");
+		Arc::new(StoredReceipt::try_from(completed).expect("the receipt is complete"))
+	});
+
+	Arc::clone(receipt)
 }
 
 /// A client and a server that hold matched epoch materials, with the identity
@@ -166,7 +174,7 @@ pub fn rekey_parties_with(
 		RekeyPeer::admit(&client_identity.peer(), KeyPurposes::HOUSE.client).expect("the client may renew");
 	let client_materials = RekeyMaterials::new(
 		sample_epoch(),
-		reference.to_owned(),
+		Arc::clone(&reference),
 		client_identity.signing.clone(),
 		server_peer,
 	);

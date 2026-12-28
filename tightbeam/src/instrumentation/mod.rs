@@ -875,6 +875,7 @@ mod tests {
 	use super::*;
 	use crate::asn1::admission::fixtures::der_refusal;
 	use crate::clock::ManualClock;
+	use crate::crypto::hash::{Digest, Sha3_256};
 	use crate::der::asn1::{Any, OctetString};
 	use crate::der::{Decode, Encode, ErrorKind, Length, Tag};
 	use crate::hex;
@@ -1241,6 +1242,76 @@ mod tests {
 				ErrorKind::Value { tag: Tag::OctetString },
 			),
 		}
+	}
+
+	/// The DER of a SEQUENCE OF one `TbEvent` whose payload-hash field
+	/// arrives `times` times. The `TbEvent` decode skips each field past the
+	/// first, so every count decodes to the one event that a count of 1 is the
+	/// DER of.
+	fn events_with_payload_hash_fields(times: usize) -> Vec<u8> {
+		let octets = OctetString::new([7u8; 32]).expect("a test hash wraps in an OctetString");
+		let field = tagged(tb_event_tags::PAYLOAD_HASH, octets);
+		let field = field.to_der().expect("a tagged octet string encodes");
+
+		let mut body = 0u32.to_der().expect("a sequence number encodes");
+		body.extend(events::START.to_der().expect("a URN encodes"));
+		(0..times).for_each(|_| body.extend_from_slice(&field));
+		body.extend(0u32.to_der().expect("a flag word encodes"));
+
+		let event = Any::new(Tag::Sequence, body).expect("the fields are a SEQUENCE body");
+		let event = event.to_der().expect("a SEQUENCE re-encodes");
+		let sequence = Any::new(Tag::Sequence, event).expect("one event is a SEQUENCE OF body");
+		sequence.to_der().expect("a SEQUENCE re-encodes")
+	}
+
+	/// The DER of an `EvidenceArtifact` SEQUENCE of a complete trace under
+	/// the zero spec hash, whose `events` field is `events` as given, and
+	/// whose hashes cover `covered` as the DER of its events.
+	fn artifact_of_events(events: &[u8], covered: &[u8]) -> Vec<u8> {
+		let overflow = false.to_der().expect("a boolean encodes");
+		let trace_digest = Sha3_256::digest(covered);
+		let evidence_covered = [[0u8; 32].as_slice(), trace_digest.as_slice(), overflow.as_slice()].concat();
+		let evidence_digest = Sha3_256::digest(evidence_covered);
+
+		let octets = |hash: &[u8]| {
+			let hash = OctetString::new(hash).expect("a test hash wraps in an OctetString");
+			hash.to_der().expect("an octet string encodes")
+		};
+		let spec_hash = octets([0u8; 32].as_slice());
+		let trace_hash = octets(trace_digest.as_slice());
+		let evidence_hash = octets(evidence_digest.as_slice());
+
+		let fields = [
+			spec_hash.as_slice(),
+			trace_hash.as_slice(),
+			evidence_hash.as_slice(),
+			events,
+			overflow.as_slice(),
+		];
+		let sequence = Any::new(Tag::Sequence, fields.concat()).expect("the fields are a SEQUENCE body");
+		sequence.to_der().expect("a SEQUENCE re-encodes")
+	}
+
+	/// The trace hash is the hash of the DER of the events, so an artifact
+	/// whose hashes cover an `events` field that decodes to events of another
+	/// DER is refused.
+	#[test]
+	fn hashes_of_events_that_are_not_their_der_are_refused() {
+		let arrived = events_with_payload_hash_fields(2);
+		let decoded = EvidenceArtifact::from_der(&artifact_of_events(&arrived, &arrived));
+		assert_eq!(der_refusal(decoded), Some(ErrorKind::Value { tag: Tag::OctetString }));
+	}
+
+	/// An artifact decodes to the artifact of its events when its hashes cover
+	/// the DER of those events, whatever octets its `events` field arrived as.
+	#[test]
+	fn hashes_of_the_der_of_arrived_events_admit_them() {
+		let (arrived, der) = (events_with_payload_hash_fields(2), events_with_payload_hash_fields(1));
+		let admitted = EvidenceArtifact::from_der(&artifact_of_events(&der, &der));
+		let admitted = admitted.expect("an artifact of the DER of its events decodes");
+
+		let decoded = EvidenceArtifact::from_der(&artifact_of_events(&arrived, &der));
+		assert_eq!(decoded.ok(), Some(admitted));
 	}
 
 	/// The evidence hash of a run on `clock`: three events through the event

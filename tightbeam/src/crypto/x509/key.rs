@@ -26,8 +26,6 @@
 //! [`PeerListGate`]: crate::colony::hive::PeerListGate
 //! [`PublicKeyPinning`]: crate::crypto::x509::policy::PublicKeyPinning
 
-use core::borrow::Borrow;
-use core::cmp::Ordering;
 use core::fmt::{self, Debug, Formatter};
 use core::marker::PhantomData;
 
@@ -35,6 +33,9 @@ use elliptic_curve::point::DecompressPoint;
 use elliptic_curve::sec1::{FromEncodedPoint, ModulusSize, ToEncodedPoint};
 use elliptic_curve::{AffinePoint, CurveArithmetic, FieldBytesSize, PublicKey};
 
+use crate::asn1::admission::Comparing;
+use crate::crypto::common::Output;
+use crate::crypto::hash::{Digest, DigestWriter, Sha3_256};
 use crate::der::asn1::{BitStringRef, ObjectIdentifier};
 use crate::der::oid::db::rfc5912::{ID_EC_DH, ID_EC_MQV, ID_EC_PUBLIC_KEY};
 use crate::der::oid::AssociatedOid;
@@ -45,11 +46,11 @@ use crate::spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoOwned, SubjectPubl
 use crate::Errorizable;
 
 #[cfg(not(feature = "std"))]
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
 #[cfg(feature = "std")]
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "std")]
 use std::sync::Arc;
 
@@ -380,9 +381,9 @@ impl<'a> KeyIdentity<'a> {
 
 	/// Lend the canonical DER of this identity to `view`.
 	///
-	/// It writes the DER on the stack when it fits [`INLINE_SIZE`] octets, so a
-	/// lookup of a named-curve key stays on the stack. A longer canonical form
-	/// goes on the heap.
+	/// It writes the DER on the stack when it fits [`INLINE_SIZE`] octets, so
+	/// the canonical form of a named-curve key builds from the stack. A longer
+	/// canonical form goes on the heap.
 	///
 	/// # Errors
 	///
@@ -401,7 +402,34 @@ impl<'a> KeyIdentity<'a> {
 			}
 		}
 	}
+
+	/// The [`KeyDigest`] of this identity. The encoder streams the canonical
+	/// DER into the digest as it writes.
+	///
+	/// # Errors
+	///
+	/// - [`der::Error`](crate::der::Error) -- the canonical form is longer than the DER length cap.
+	fn digest(&self) -> crate::der::Result<KeyDigest> {
+		let mut writer = DigestWriter(Sha3_256::new());
+		self.encode(&mut writer)?;
+		Ok(writer.0.finalize())
+	}
+
+	/// Whether `der` is the canonical DER of this identity, compared as the
+	/// encoder writes it.
+	///
+	/// # Errors
+	///
+	/// - [`der::Error`](crate::der::Error) -- the canonical form is longer than the DER length cap.
+	fn encodes_to(&self, der: &[u8]) -> crate::der::Result<bool> {
+		Comparing::is_written_by(der, |writer| self.encode(writer))
+	}
 }
+
+/// The digest under which a [`KeyList`] and a `KeyIndex` find a key: the
+/// SHA3-256 digest of its canonical DER. Each holds the key beside the
+/// digest, and holds a key it finds to that DER.
+type KeyDigest = Output<Sha3_256>;
 
 /// The size in octets of the stack buffer that [`KeyIdentity::lend`] writes a
 /// canonical form into. It holds the canonical form of every named-curve key
@@ -509,14 +537,19 @@ impl CanonicalKey {
 
 	/// Whether this is the canonical form of the key that `spki` holds, read
 	/// under [`KeyCurves::HOUSE`] as [`Self::of`] reads it. The canonical DER
-	/// of `spki` goes on the stack, as a lookup of [`KeyIndex`] writes it.
+	/// of `spki` compares with this form as the encoder writes it.
 	#[cfg(feature = "colony")]
 	pub(crate) fn is_key_of(&self, spki: &SubjectPublicKeyInfoOwned) -> bool {
 		let identity = KeyIdentity::of(spki, KeyCurves::HOUSE);
-		let matched = identity.lend(|der| der == self.as_der());
+		let matched = identity.encodes_to(self.as_der());
 		// A key whose canonical form the encoder refuses is no key of a
 		// canonical form, so it matches none.
 		matched.unwrap_or(false)
+	}
+
+	/// The [`KeyDigest`] of this canonical form.
+	fn digest(&self) -> KeyDigest {
+		Sha3_256::digest(self.as_der())
 	}
 }
 
@@ -524,7 +557,8 @@ impl CanonicalKey {
 /// in either SEC 1 form of its point.
 ///
 /// - The index reads each key it inserts, finds, or removes under its own [`KeyCurves`].
-/// - A lookup writes the canonical DER on the stack, so a lookup of a named-curve key stays on the stack.
+/// - A lookup streams the canonical DER of a key into its digest, and
+///   compares the key it finds as it encodes.
 /// - The built-in trust store indexes its keys with one, and an outside store gets the same lookup.
 ///
 /// # Examples
@@ -548,8 +582,9 @@ impl CanonicalKey {
 #[cfg(feature = "std")]
 #[derive(Debug)]
 pub struct KeyIndex<V> {
-	/// Each indexed value, under the canonical form of its key.
-	keys: HashMap<IndexedKey, V>,
+	/// Each indexed value beside the canonical form of its key, under the
+	/// digest of that form.
+	keys: HashMap<KeyDigest, (CanonicalKey, V)>,
 	/// The decoders the index reads each key under.
 	curves: KeyCurves,
 }
@@ -575,10 +610,10 @@ impl<V> KeyIndex<V> {
 	#[must_use]
 	pub fn find(&self, spki: &SubjectPublicKeyInfoOwned) -> Option<&V> {
 		let identity = KeyIdentity::of(spki, self.curves);
-		let found = identity.lend(|der| self.keys.get(der));
 		// A key whose canonical form the encoder refuses names no indexed key,
 		// so the lookup finds nothing.
-		found.ok().flatten()
+		let (key, value) = self.keys.get(&identity.digest().ok()?)?;
+		identity.encodes_to(key.as_der()).ok()?.then_some(value)
 	}
 
 	/// The value indexed under `key`, a canonical form, found by its DER as it
@@ -606,7 +641,8 @@ impl<V> KeyIndex<V> {
 	/// ```
 	#[must_use]
 	pub fn get(&self, key: &CanonicalKey) -> Option<&V> {
-		self.keys.get(key.as_der())
+		let (held, value) = self.keys.get(&key.digest())?;
+		(held == key).then_some(value)
 	}
 
 	/// Index `value` under the key that `spki` holds, and return the value
@@ -617,43 +653,24 @@ impl<V> KeyIndex<V> {
 	/// - [`der::Error`](crate::der::Error) -- the canonical form is longer than the DER length cap.
 	pub fn insert(&mut self, spki: &SubjectPublicKeyInfoOwned, value: V) -> crate::der::Result<Option<V>> {
 		let key = self.curves.canonical(spki)?;
-		Ok(self.keys.insert(IndexedKey(key), value))
+		let replaced = self.keys.insert(key.digest(), (key, value));
+		Ok(replaced.map(|(_, value)| value))
 	}
 
 	/// Remove the value indexed under the key that `spki` holds, in either
 	/// SEC 1 form of its point, and return it.
 	pub fn remove(&mut self, spki: &SubjectPublicKeyInfoOwned) -> Option<V> {
 		let identity = KeyIdentity::of(spki, self.curves);
-		let removed = identity.lend(|der| self.keys.remove(der));
+
 		// A key whose canonical form the encoder refuses names no indexed key,
 		// so the removal finds nothing.
-		removed.ok().flatten()
-	}
-}
+		let digest = identity.digest().ok()?;
+		let (key, _) = self.keys.get(&digest)?;
+		if !identity.encodes_to(key.as_der()).ok()? {
+			return None;
+		}
 
-/// A key of a [`KeyIndex`] or a [`KeyList`], which each finds by its
-/// canonical DER.
-///
-/// It hashes, compares, and orders as its DER, so [`Borrow`] keeps the
-/// contract of a map or a set that finds it by that DER.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct IndexedKey(CanonicalKey);
-
-impl Borrow<[u8]> for IndexedKey {
-	fn borrow(&self) -> &[u8] {
-		self.0.as_der()
-	}
-}
-
-impl Ord for IndexedKey {
-	fn cmp(&self, other: &Self) -> Ordering {
-		self.0.as_der().cmp(other.0.as_der())
-	}
-}
-
-impl PartialOrd for IndexedKey {
-	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-		Some(self.cmp(other))
+		self.keys.remove(&digest).map(|(_, value)| value)
 	}
 }
 
@@ -703,14 +720,15 @@ pub enum KeyListError {
 ///
 /// [`PublicKeyPinning`] and [`PeerListGate`] each hold one, so a pin and a
 /// peer-list entry name a key with its algorithm and its curve. A lookup
-/// writes the canonical DER of the key it looks for on the stack.
+/// streams the canonical DER of the key it looks for into its digest, and
+/// compares the key it finds as it encodes.
 ///
 /// [`PeerListGate`]: crate::colony::hive::PeerListGate
 /// [`PublicKeyPinning`]: crate::crypto::x509::policy::PublicKeyPinning
 #[derive(Clone, Debug)]
 pub(crate) struct KeyList {
-	/// Each listed key, found by its canonical DER.
-	keys: BTreeSet<IndexedKey>,
+	/// Each listed key, under the digest of its canonical form.
+	keys: BTreeMap<KeyDigest, CanonicalKey>,
 	/// The decoders the list reads each entry and each looked-up key under.
 	curves: KeyCurves,
 }
@@ -732,7 +750,8 @@ impl KeyList {
 	{
 		let read = |(index, der): (usize, K)| Self::entry(index, der.as_ref(), curves);
 		let keys = keys.into_iter().enumerate().map(read);
-		let keys = keys.collect::<Result<BTreeSet<_>, _>>()?;
+		let keys = keys.map(|entry| entry.map(|key| (key.digest(), key)));
+		let keys = keys.collect::<Result<BTreeMap<_, _>, _>>()?;
 		Ok(Self { keys, curves })
 	}
 
@@ -742,7 +761,7 @@ impl KeyList {
 	/// # Errors
 	///
 	/// - The errors of [`Self::read`], for the entry at `index`.
-	fn entry(index: usize, der: &[u8], curves: KeyCurves) -> Result<IndexedKey, KeyListError> {
+	fn entry(index: usize, der: &[u8], curves: KeyCurves) -> Result<CanonicalKey, KeyListError> {
 		let unreadable = KeyListError::Unreadable { index };
 		let spki = SubjectPublicKeyInfoRef::from_der(der).map_err(|_| unreadable)?;
 		let identity = KeyIdentity::read(spki, curves);
@@ -753,21 +772,24 @@ impl KeyList {
 			return Err(KeyListError::NoDecoder { index });
 		}
 
-		let key = identity.to_canonical().map_err(|_| unreadable)?;
-		Ok(IndexedKey(key))
+		identity.to_canonical().map_err(|_| unreadable)
 	}
 
 	/// Whether the list holds `key`, a canonical form a session holds.
 	#[cfg(feature = "colony")]
 	pub(crate) fn contains(&self, key: &CanonicalKey) -> bool {
-		self.keys.contains(key.as_der())
+		self.keys.get(&key.digest()).is_some_and(|held| held == key)
 	}
 
 	/// Whether the list holds the key that `spki` holds, read under the curves
 	/// of the list, in either SEC 1 form of its point.
 	pub(crate) fn holds(&self, spki: &SubjectPublicKeyInfoOwned) -> bool {
 		let identity = KeyIdentity::of(spki, self.curves);
-		let found = identity.lend(|der| self.keys.contains(der));
+		let found = identity.digest().and_then(|digest| match self.keys.get(&digest) {
+			Some(key) => identity.encodes_to(key.as_der()),
+			None => Ok(false),
+		});
+
 		// A key whose canonical form the encoder refuses names no listed key,
 		// so the lookup finds nothing.
 		found.unwrap_or(false)
@@ -1168,6 +1190,22 @@ mod tests {
 				TestCertificate::insecure_fixed(),
 				None,
 			),
+			/// A key index finds a key whose canonical form exceeds the inline
+			/// bound by its bits.
+			a_key_past_the_inline_bound_by_its_bits => (
+				KeyIndex::default(),
+				ed25519_of_len(300),
+				ed25519_of_len(300),
+				Some(()),
+			),
+			/// A key index finds no key past the inline bound by a key one
+			/// octet longer.
+			no_key_past_the_inline_bound_by_a_longer_key => (
+				KeyIndex::default(),
+				ed25519_of_len(300),
+				ed25519_of_len(301),
+				None,
+			),
 		}
 	}
 
@@ -1192,6 +1230,43 @@ mod tests {
 
 		let removed = index.remove(&compressed.tbs_certificate.subject_public_key_info);
 		assert_eq!(removed, Some("enrolled"));
+	}
+
+	/// A lookup of the key of a SubjectPublicKeyInfo in a key index.
+	type IndexLookup = fn(&mut KeyIndex<()>, &SubjectPublicKeyInfoOwned) -> Option<()>;
+
+	/// The canonical form of the key that `spki` holds.
+	fn canonical_key(spki: &SubjectPublicKeyInfoOwned) -> CanonicalKey {
+		CanonicalKey::of(spki).expect("a test key has a canonical form")
+	}
+
+	/// The key of the fixed test certificate, the digest of its canonical
+	/// form, and the canonical form of an Ed25519 key, which a digest
+	/// collision would hold under that digest.
+	fn collision() -> (SubjectPublicKeyInfoOwned, KeyDigest, CanonicalKey) {
+		let named = TestCertificate::insecure_fixed().tbs_certificate.subject_public_key_info;
+		let digest = canonical_key(&named).digest();
+		let other = canonical_key(&under(ID_ED_25519).tbs_certificate.subject_public_key_info);
+		(named, digest, other)
+	}
+
+	// A key index compares the DER of the key it finds by a digest, so a key
+	// of another DER under the digest of the key a lookup names gives the
+	// lookup no value.
+	crate::tb_cases! {
+		fn an_index_holds_a_digest_hit_to_its_der(lookup: IndexLookup) {
+			let (named, digest, other) = collision();
+			let keys = HashMap::from([(digest, (other, ()))]);
+			let mut index = KeyIndex { keys, curves: KeyCurves::HOUSE };
+
+			let found = lookup(&mut index, &named);
+			assert_eq!(found, None);
+		}
+		cases {
+			find => |index, spki| index.find(spki).copied(),
+			get => |index, spki| index.get(&canonical_key(spki)).copied(),
+			remove => KeyIndex::remove,
+		}
 	}
 
 	// A key list holds a key by the point in either SEC 1 form, under its
@@ -1224,6 +1299,34 @@ mod tests {
 			),
 			/// A list of a key of another algorithm holds that key by its bits.
 			holds_a_key_of_another_algorithm_by_its_bits => (under(ID_ED_25519), under(ID_ED_25519), true),
+			/// A list holds a key whose canonical form exceeds the inline bound
+			/// by its bits.
+			holds_a_key_past_the_inline_bound_by_its_bits => (ed25519_of_len(300), ed25519_of_len(300), true),
+			/// A list of a key past the inline bound holds no key one octet
+			/// longer.
+			holds_no_key_past_the_inline_bound_by_a_longer_key => (ed25519_of_len(300), ed25519_of_len(301), false),
+		}
+	}
+
+	/// A lookup of the key of a SubjectPublicKeyInfo in a key list.
+	type ListLookup = fn(&KeyList, &SubjectPublicKeyInfoOwned) -> bool;
+
+	// A key list compares the DER of the key it finds by a digest, so a key of
+	// another DER under the digest of the key a lookup names holds no key of
+	// the lookup.
+	crate::tb_cases! {
+		fn a_list_holds_a_digest_hit_to_its_der(lookup: ListLookup) {
+			let (named, digest, other) = collision();
+			let keys = BTreeMap::from([(digest, other)]);
+			let list = KeyList { keys, curves: KeyCurves::HOUSE };
+
+			let held = lookup(&list, &named);
+			assert!(!held);
+		}
+		cases {
+			holds => KeyList::holds,
+			#[cfg(feature = "colony")]
+			contains => |list, spki| list.contains(&canonical_key(spki)),
 		}
 	}
 

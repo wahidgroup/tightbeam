@@ -167,9 +167,24 @@ impl PeerConfig {
 	/// - [`DialRefusal::NotUnicast`] -- the socket names no unicast peer.
 	/// - [`DialRefusal::OffAllowlist`] -- the allowlist is set and omits the socket.
 	pub fn admit_hint(&self, entry: PeerGossip) -> Result<PeerHint, DialRefusal> {
-		let dial = self.admit_claim(&entry.gateway_addr)?;
-		let peer_id = (!entry.peer_id.is_empty()).then_some(entry.peer_id);
+		self.admit_hint_of(entry.peer_id, entry.gateway_addr)
+	}
 
+	/// Admits the peer-exchange entry of `peer_id` at `gateway_addr` as a
+	/// discovery hint, by the rule of [`Self::admit_hint`]. The identity
+	/// converts once the address is admitted.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::admit_hint`].
+	pub(crate) fn admit_hint_of(
+		&self,
+		peer_id: impl Into<Vec<u8>>,
+		gateway_addr: impl AsRef<[u8]>,
+	) -> Result<PeerHint, DialRefusal> {
+		let dial = self.admit_claim(gateway_addr)?;
+		let peer_id: Vec<u8> = peer_id.into();
+		let peer_id = (!peer_id.is_empty()).then_some(peer_id);
 		Ok(PeerHint { dial, peer_id })
 	}
 

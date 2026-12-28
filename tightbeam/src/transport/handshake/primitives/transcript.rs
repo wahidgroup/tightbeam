@@ -6,7 +6,7 @@
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-#[cfg(all(not(feature = "std"), any(feature = "transport-cms", feature = "transport-hpke")))]
+#[cfg(all(not(feature = "std"), feature = "transport-cms"))]
 use alloc::vec::Vec;
 
 use digest::Output;
@@ -38,7 +38,7 @@ const MIN_DIGEST_OUTPUT_LEN: usize = 32;
 
 /// The width of the widest digest output the handshake runs, in bytes, as a
 /// 512-bit digest such as SHA3-512 gives.
-const MAX_DIGEST_OUTPUT_LEN: usize = 64;
+pub(crate) const MAX_DIGEST_OUTPUT_LEN: usize = 64;
 
 /// A byte string as wide as the output of a digest the handshake runs, from 32
 /// to 64 bytes.
@@ -205,24 +205,26 @@ pub fn transcript_hash<P: CryptoProvider>(messages: &[&[u8]]) -> Result<Transcri
 	TranscriptHash::from_output::<P::Digest>(hasher.finalize())
 }
 
-/// The bytes a handshake binds, until [`Transcript::seal`] fixes their hash.
+/// The bytes a handshake binds under digest `D`, until [`Transcript::seal`]
+/// fixes their hash.
 ///
 /// Only an open transcript accepts bytes, so the hash covers every byte the
 /// transcript ever held. The state stays private, so a hash exists only
 /// where [`Transcript::seal`] computed it.
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub(crate) struct Transcript(State);
+pub(crate) struct Transcript<D>(State<D>);
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-enum State {
-	/// The messages exchanged so far, in the order both endpoints hash them.
-	Open(Vec<u8>),
+enum State<D> {
+	/// The running digest of the messages exchanged so far, in the order both
+	/// endpoints hash them.
+	Open(D),
 	/// The hash is fixed, and [`Transcript::seal`] returned it.
 	Sealed,
 }
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-impl Transcript {
+impl<D: Digest + AssociatedOid> Transcript<D> {
 	/// Compute the transcript digest of `bytes` under digest algorithm `D`.
 	///
 	/// The hash is the whole digest output, so SHA3-512 gives 64 bytes.
@@ -230,14 +232,21 @@ impl Transcript {
 	/// # Errors
 	///
 	/// - [`HandshakeError::TranscriptDigestLength`] -- the output of `D` is not 32 to 64 bytes wide.
-	pub(crate) fn digest<D: Digest + AssociatedOid>(bytes: impl AsRef<[u8]>) -> Result<TranscriptHash, HandshakeError> {
+	#[cfg(test)]
+	pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> Result<TranscriptHash, HandshakeError> {
 		let bytes = bytes.as_ref();
 		TranscriptHash::from_output::<D>(D::digest(bytes))
 	}
 
 	/// Create an open transcript that holds no bytes.
-	pub(crate) const fn new() -> Self {
-		Self(State::Open(Vec::new()))
+	pub(crate) fn new() -> Self {
+		Self(State::Open(D::new()))
+	}
+
+	/// Create an open transcript over `bytes`, the first leg it binds.
+	#[cfg(mux_rekey)]
+	pub(crate) fn over(bytes: impl AsRef<[u8]>) -> Self {
+		Self(State::Open(D::new_with_prefix(bytes)))
 	}
 
 	/// Append the next message to an open transcript.
@@ -247,12 +256,68 @@ impl Transcript {
 	/// - [`HandshakeError::InvalidState`] -- the transcript is sealed.
 	pub(crate) fn append(&mut self, bytes: impl AsRef<[u8]>) -> Result<(), HandshakeError> {
 		match &mut self.0 {
-			State::Open(buffer) => {
-				buffer.extend_from_slice(bytes.as_ref());
+			State::Open(digest) => {
+				digest.update(bytes.as_ref());
 				Ok(())
 			}
 			State::Sealed => Err(HandshakeError::InvalidState),
 		}
+	}
+
+	/// Append the DER of `value`, which encodes straight into the digest.
+	///
+	/// A refused encode leaves the transcript sealed, so a partial message
+	/// never reaches a hash.
+	///
+	/// # Errors
+	///
+	/// - [`HandshakeError::InvalidState`] -- the transcript is sealed.
+	/// - [`HandshakeError::DerError`] -- `value` fails to encode.
+	#[cfg(mux_rekey)]
+	pub(crate) fn append_der(&mut self, value: &impl Encode) -> Result<(), HandshakeError> {
+		let State::Open(digest) = core::mem::replace(&mut self.0, State::Sealed) else {
+			return Err(HandshakeError::InvalidState);
+		};
+
+		let mut writer = DigestWriter(digest);
+		value.encode(&mut writer)?;
+		self.0 = State::Open(writer.0);
+		Ok(())
+	}
+
+	/// The pin an epoch receipt commits to: the hash of the bytes appended so
+	/// far, then `server_random` and `server_share`, with the transcript left
+	/// open.
+	///
+	/// Over the chain hash and a rekey request, the pin is
+	/// `H(hash || request_der || server_random || server_share)`:
+	///
+	/// - It is computable before the receipt exists, so the receipt's
+	///   `transcript_hash` commits to the exchange without circularity.
+	/// - It covers the client's share, inside the request that the transcript holds.
+	/// - It covers the server's share, as the last leg, so the concatenation frames it at any width.
+	///
+	/// # Errors
+	///
+	/// - [`HandshakeError::InvalidState`] -- the transcript is sealed.
+	/// - [`HandshakeError::TranscriptDigestLength`] -- the output of `D` is not 32 to 64 bytes wide.
+	#[cfg(mux_rekey)]
+	pub(crate) fn exchange_pin(
+		&self,
+		server_random: &[u8; 32],
+		server_share: impl AsRef<[u8]>,
+	) -> Result<TranscriptHash, HandshakeError>
+	where
+		D: Clone,
+	{
+		let State::Open(digest) = &self.0 else {
+			return Err(HandshakeError::InvalidState);
+		};
+
+		let mut pin = digest.clone();
+		pin.update(server_random);
+		pin.update(server_share.as_ref());
+		TranscriptHash::from_output::<D>(pin.finalize())
 	}
 
 	/// Append the server Finished legs in the order both endpoints bind them.
@@ -286,14 +351,12 @@ impl Transcript {
 	///
 	/// - [`HandshakeError::InvalidState`] -- the transcript is already sealed.
 	/// - [`HandshakeError::TranscriptDigestLength`] -- the output of `D` is not 32 to 64 bytes wide.
-	pub(crate) fn seal<D: Digest + AssociatedOid>(&mut self) -> Result<TranscriptHash, HandshakeError> {
-		let State::Open(buffer) = &self.0 else {
+	pub(crate) fn seal(&mut self) -> Result<TranscriptHash, HandshakeError> {
+		let State::Open(digest) = core::mem::replace(&mut self.0, State::Sealed) else {
 			return Err(HandshakeError::InvalidState);
 		};
 
-		let hash = Self::digest::<D>(buffer)?;
-		self.0 = State::Sealed;
-		Ok(hash)
+		TranscriptHash::from_output::<D>(digest.finalize())
 	}
 }
 
@@ -337,12 +400,15 @@ mod tests {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	use crate::transport::handshake::tests::{fixture_transcript_hash, wide_transcript_hash};
 
+	#[cfg(mux_rekey)]
+	use crate::der::{ErrorKind, Length, Writer};
+
 	/// A transcript that sealed its hash over the bytes `key exchange`.
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-	fn sealed_transcript() -> Transcript {
+	fn sealed_transcript() -> Transcript<Sha3_256> {
 		let mut transcript = Transcript::new();
 		transcript.append(b"key exchange").expect("an open transcript takes bytes");
-		transcript.seal::<Sha3_256>().expect("an open transcript seals");
+		transcript.seal().expect("an open transcript seals");
 		transcript
 	}
 
@@ -354,6 +420,35 @@ mod tests {
 		let mut transcript = sealed_transcript();
 		let refusal = transcript.append(b"server finished");
 		assert!(matches!(refusal, Err(HandshakeError::InvalidState)));
+	}
+
+	/// A value whose DER every encode refuses to write.
+	#[cfg(mux_rekey)]
+	struct Unencodable;
+
+	#[cfg(mux_rekey)]
+	impl Encode for Unencodable {
+		fn encoded_len(&self) -> crate::der::Result<Length> {
+			Err(ErrorKind::Failed.into())
+		}
+
+		fn encode(&self, _writer: &mut impl Writer) -> crate::der::Result<()> {
+			Err(ErrorKind::Failed.into())
+		}
+	}
+
+	/// A refused encode leaves the transcript sealed, so no later leg reaches
+	/// a digest that holds part of the refused value.
+	#[cfg(mux_rekey)]
+	#[test]
+	fn a_refused_encode_leaves_the_transcript_sealed() {
+		let mut transcript = Transcript::<Sha3_256>::new();
+		let refused = transcript.append_der(&Unencodable);
+		let next = transcript.append(b"next leg");
+		assert!(matches!(
+			(refused, next),
+			(Err(HandshakeError::DerError(_)), Err(HandshakeError::InvalidState))
+		));
 	}
 
 	/// The transcript-hash attribute is `HANDSHAKE_TRANSCRIPT_HASH` with the
@@ -381,7 +476,7 @@ mod tests {
 	#[test]
 	fn a_sealed_transcript_refuses_a_second_seal() {
 		let mut transcript = sealed_transcript();
-		let refusal = transcript.seal::<Sha3_256>();
+		let refusal = transcript.seal();
 		assert!(matches!(refusal, Err(HandshakeError::InvalidState)));
 	}
 
@@ -389,7 +484,7 @@ mod tests {
 	/// legs that carry `server_ephemeral` and `certificates`.
 	#[cfg(feature = "transport-cms")]
 	fn cms_hash_of(server_ephemeral: &[u8], certificates: &[u8]) -> Result<TranscriptHash, HandshakeError> {
-		let mut transcript = Transcript::new();
+		let mut transcript = Transcript::<Sha3_256>::new();
 		transcript.append(b"key exchange")?;
 		transcript.append_server_finished(ServerFinishedLegs {
 			security_accept: Some(b"accept".to_vec()),
@@ -397,7 +492,7 @@ mod tests {
 			server_ephemeral: server_ephemeral.to_vec(),
 			certificates,
 		})?;
-		transcript.seal::<Sha3_256>()
+		transcript.seal()
 	}
 
 	/// The CMS transcript hash of a key exchange followed by server Finished
@@ -478,7 +573,7 @@ mod tests {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	#[test]
 	fn a_sha3_512_transcript_hash_is_the_whole_digest() -> TestResult {
-		let wide = Transcript::digest::<Sha3_512>(b"transcript")?;
+		let wide = Transcript::<Sha3_512>::digest(b"transcript")?;
 		let expected = unhex(
 			"7a035048df98b557e4a6772a7b5f781794cc4fdec816394f566d204a689fe1f1\
 				3670ca106d8a7a82c4f8d7eaba53043e2325d82e924fc137c2077c0a9a0c8f5b",
@@ -533,7 +628,7 @@ mod tests {
 	#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 	#[test]
 	fn a_digest_info_names_the_digest_of_its_hash() -> TestResult {
-		let info = Transcript::digest::<Sha3_512>(b"transcript")?.digest_info()?;
+		let info = Transcript::<Sha3_512>::digest(b"transcript")?.digest_info()?;
 		assert_eq!(info.algorithm.oid, HASH_SHA3_512);
 		Ok(())
 	}

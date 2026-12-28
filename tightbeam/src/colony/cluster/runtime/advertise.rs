@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::builder::TypeBuilder;
 use crate::colony::cluster::runtime::bounds::{ClusterPool, ColonyConfig, ColonyDialProtocol};
 use crate::colony::cluster::ClusterError;
-use crate::colony::protocol::{ClusterRequest, PeerAdvertisement, PeerAdvertisementResponse};
+use crate::colony::protocol::{LentAdvertisement, LentRequest, PeerAdvertisementResponse};
 use crate::policy::TransitStatus;
 use crate::transport::{PooledClient, Protocol};
 use crate::urn::Urn;
@@ -54,14 +54,10 @@ impl<P: ColonyDialProtocol> ColonyConfig<P> {
 	) -> Result<SignedAdvertisement, ClusterError> {
 		let gateway_addr = gateway_addr.as_ref();
 		let types: Vec<Urn<'static>> = types.into_iter().collect();
-		// The message type owns its bytes, so the encode boundary takes an
-		// owned copy of the address.
-		let request = ClusterRequest::AdvertisePeer(PeerAdvertisement {
-			gateway_addr: gateway_addr.to_vec(),
-			advertised_types: types,
-		});
+		let advertisement = LentAdvertisement { gateway_addr, advertised_types: &types };
+		let request = LentRequest::AdvertisePeer(advertisement);
 
-		let builder = self.control_frame(b"peer-advertise", self.issue_order(), request);
+		let builder = self.lent_request_frame(b"peer-advertise", self.issue_order(), &request);
 		let mut signed_frame = builder.build()?;
 
 		signed_frame.sign_with_provider(self.tls.identity()).await?;

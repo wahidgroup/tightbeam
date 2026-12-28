@@ -167,20 +167,20 @@ impl<'a> crate::der::DecodeValue<'a> for MatrixDyn {
 
 impl crate::der::EncodeValue for MatrixDyn {
 	fn value_len(&self) -> crate::der::Result<crate::der::Length> {
-		use crate::der::asn1::OctetString;
+		use crate::der::asn1::OctetStringRef;
 		use crate::der::Encode;
 
 		let n_len = self.n.encoded_len()?;
-		let data_len = OctetString::new(self.data.as_slice())?.encoded_len()?;
+		let data_len = OctetStringRef::new(&self.data)?.encoded_len()?;
 		n_len + data_len
 	}
 
 	fn encode_value(&self, encoder: &mut impl crate::der::Writer) -> crate::der::Result<()> {
-		use crate::der::asn1::OctetString;
+		use crate::der::asn1::OctetStringRef;
 		use crate::der::Encode;
 
 		self.n.encode(encoder)?;
-		OctetString::new(self.data.as_slice())?.encode(encoder)
+		OctetStringRef::new(&self.data)?.encode(encoder)
 	}
 }
 

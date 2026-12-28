@@ -1111,10 +1111,12 @@ impl WireEnvelope {
 	/// Returns the frame of a cleartext request, which a refused exchange
 	/// hands back for its retry. Any other envelope returns `None`, a sealed
 	/// request among them, because its frame travels inside the record.
-	pub(crate) fn cleartext_request(&self) -> Option<Arc<Frame>> {
+	///
+	/// The envelope gives up its handle, so the caller holds the last one.
+	pub(crate) fn into_cleartext_request(self) -> Option<Arc<Frame>> {
 		match self {
-			Self::Cleartext(envelope) => envelope.request_frame().map(Arc::clone),
-			Self::Encrypted(_) => None,
+			Self::Cleartext(TransportEnvelope::Request(package)) => Some(package.message),
+			Self::Cleartext(_) | Self::Encrypted(_) => None,
 		}
 	}
 

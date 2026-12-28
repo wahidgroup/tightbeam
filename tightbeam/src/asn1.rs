@@ -15,6 +15,8 @@ pub use crate::version::GatedField;
 pub use syntax::{AuthEnvelopedData, CmsOriForKemOtherInfo, GcmParameters, KemRecipientInfo};
 pub use wire_der::WireDer;
 
+#[cfg(all(feature = "hpke", feature = "signature"))]
+pub(crate) use syntax::ArrivedElement;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 pub(crate) use syntax::GcmParametersRef;
 #[cfg(feature = "aead")]

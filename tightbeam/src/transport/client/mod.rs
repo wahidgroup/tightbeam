@@ -87,8 +87,8 @@ pub trait ConnectionBuilder<P: Protocol>: sealed::Sealed + Sized {
 	///
 	/// [`SigningIdentity::from_spec`] decodes a certificate specification
 	/// into one and checks the key against it, so the fallible step happens
-	/// once, before the builder. A clone of the identity clones its `Arc`
-	/// handles and copies the `sid`, so every dial shares one certificate.
+	/// once, before the builder. A clone of the identity shares its one
+	/// checked value, so every dial shares one certificate and one `sid`.
 	///
 	/// [`SigningIdentity::from_spec`]: crate::crypto::sign::SigningIdentity::from_spec
 	fn with_client_identity(self, identity: SigningIdentity) -> Self;

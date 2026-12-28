@@ -121,8 +121,18 @@ impl<D: Digest> Fingerprint<D> {
 	///
 	/// - [`CertificateValidationError::EncodingError`] -- the certificate fails to DER-encode.
 	pub fn from_certificate(cert: &Certificate) -> Result<Self, CertificateValidationError> {
+		Ok(Self::of_encoding(cert)?)
+	}
+
+	/// Digest the DER of `value` under `D`, streamed as
+	/// [`Self::from_certificate`] streams a certificate.
+	///
+	/// # Errors
+	///
+	/// - [`der::Error`](crate::der::Error) -- `value` fails to DER-encode.
+	pub(crate) fn of_encoding(value: &(impl Encode + ?Sized)) -> crate::der::Result<Self> {
 		let mut digest = DigestWriter(D::new());
-		cert.encode(&mut digest)?;
+		value.encode(&mut digest)?;
 
 		let bytes = digest.0.finalize();
 		Ok(Self { bytes })
@@ -623,7 +633,7 @@ impl<P: Profile> CertificateExt for CertificateInner<P> {
 	/// [`CertificateExt::recipient_identifier`] owns the RFC 9629 §3 contract.
 	fn recipient_identifier(&self) -> Result<RecipientIdentifier, CertificateValidationError> {
 		let sid = self.signer_identifier()?;
-		Ok(recipient_identifier_of(&sid))
+		Ok(recipient_identifier_of(sid))
 	}
 
 	/// Match `sid` against this certificate.
@@ -904,10 +914,10 @@ impl<C: Clock + ?Sized> Debug for ValidityClock<C> {
 ///
 /// A `rid` and a `sid` share their two arms (RFC 9629 §3, RFC 5652 §5.3), so
 /// one rule names a certificate as a signer and as a recipient.
-pub(crate) fn recipient_identifier_of(sid: &SignerIdentifier) -> RecipientIdentifier {
+pub(crate) fn recipient_identifier_of(sid: SignerIdentifier) -> RecipientIdentifier {
 	match sid {
-		SignerIdentifier::SubjectKeyIdentifier(skid) => RecipientIdentifier::SubjectKeyIdentifier(skid.clone()),
-		SignerIdentifier::IssuerAndSerialNumber(issuer) => RecipientIdentifier::IssuerAndSerialNumber(issuer.clone()),
+		SignerIdentifier::SubjectKeyIdentifier(skid) => RecipientIdentifier::SubjectKeyIdentifier(skid),
+		SignerIdentifier::IssuerAndSerialNumber(issuer) => RecipientIdentifier::IssuerAndSerialNumber(issuer),
 	}
 }
 

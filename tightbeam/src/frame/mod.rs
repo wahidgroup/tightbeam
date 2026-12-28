@@ -31,7 +31,7 @@ mod signed;
 
 #[cfg(feature = "aead")]
 mod aead;
-#[cfg(feature = "digest")]
+#[cfg(any(feature = "digest", feature = "colony-wire"))]
 mod integrity;
 #[cfg(any(feature = "digest", feature = "signature"))]
 mod scaffold;
@@ -39,6 +39,8 @@ mod scaffold;
 mod signature;
 
 pub use install::InstallStep;
+#[cfg(any(feature = "digest", feature = "colony-wire"))]
+pub(crate) use integrity::HeldOctets;
 #[cfg(feature = "digest")]
 pub(crate) use scaffold::FrameIntegrityScaffold;
 pub use sealer::Sealer;

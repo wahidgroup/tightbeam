@@ -54,9 +54,9 @@ use crate::crypto::secret::SecretSlice;
 use crate::der::asn1::{BitString, ObjectIdentifier, OctetString};
 use crate::der::oid::db::rfc5912::{ID_EC_DH, ID_EC_MQV, ID_EC_PUBLIC_KEY};
 use crate::der::oid::AssociatedOid;
-use crate::der::{Decode, Sequence};
+use crate::der::{Any, Sequence};
 use crate::random::CryptoRngCore;
-use crate::spki::{AlgorithmIdentifierOwned, EncodePublicKey, SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef};
+use crate::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoRef};
 use crate::zeroize::{ZeroizeOnDrop, Zeroizing};
 use crate::Errorizable;
 
@@ -221,7 +221,7 @@ pub trait KeyShare<X: KeyExchange>: Sized + Send + Sync + 'static {
 	/// - [`KeyExchangeError::Encoding`] -- the share fails to encode as a BIT STRING.
 	fn to_originator_key(&self) -> Result<OriginatorPublicKey, KeyExchangeError> {
 		let algorithm = AlgorithmIdentifierOwned { oid: X::OID, parameters: None };
-		let public_key = BitString::from_bytes(&self.to_octets()).map_err(|_| KeyExchangeError::Encoding)?;
+		let public_key = BitString::new(0, self.to_octets()).map_err(|_| KeyExchangeError::Encoding)?;
 		Ok(OriginatorPublicKey { algorithm, public_key })
 	}
 }
@@ -468,11 +468,12 @@ impl<C: HandshakeCurve> KeyShare<Ecdhe<C>> for EcdheShare<C> {
 	/// The SPKI encoding of the point: `id-ecPublicKey` on the curve `C`, with
 	/// the uncompressed point.
 	fn to_originator_key(&self) -> Result<OriginatorPublicKey, KeyExchangeError> {
-		let spki_der = self.0.to_public_key_der().map_err(|_| KeyExchangeError::Encoding)?;
-		let spki = SubjectPublicKeyInfoOwned::from_der(spki_der.as_bytes()).map_err(|_| KeyExchangeError::Encoding)?;
-		let public_key = BitString::from_bytes(spki.subject_public_key.raw_bytes());
+		let algorithm = AlgorithmIdentifierOwned { oid: ID_EC_PUBLIC_KEY, parameters: Some(Any::from(C::OID)) };
+		let point = self.0.to_encoded_point(false);
+		let public_key = BitString::from_bytes(point.as_bytes());
 		let public_key = public_key.map_err(|_| KeyExchangeError::Encoding)?;
-		Ok(OriginatorPublicKey { algorithm: spki.algorithm, public_key })
+
+		Ok(OriginatorPublicKey { algorithm, public_key })
 	}
 }
 
@@ -561,6 +562,7 @@ mod tests {
 	use super::*;
 	use crate::crypto::k256::Secp256k1;
 	use crate::der::referenced::OwnedToRef;
+	use crate::spki::SubjectPublicKeyInfoOwned;
 	use crate::testing::fixtures::TestAlgorithm;
 	use crate::testing::{SeededStream, TestResult};
 
@@ -662,6 +664,18 @@ mod tests {
 
 		let parse = EcdheShare::<Secp256k1>::from_originator_key;
 		assert_eq!((parse(&uncompressed)?, parse(&compressed)?), (share, share));
+		Ok(())
+	}
+
+	/// The originator key of a share is the SPKI of its point: `id-ecPublicKey`
+	/// on the curve, with the uncompressed point.
+	#[test]
+	fn an_originator_key_is_the_spki_of_its_point() -> TestResult {
+		let point = point_of(0x11);
+		let key = EcdheShare::<Secp256k1>::from(point).to_originator_key()?;
+		let spki = SubjectPublicKeyInfoOwned::from_key(point)?;
+
+		assert_eq!((key.algorithm, key.public_key), (spki.algorithm, spki.subject_public_key));
 		Ok(())
 	}
 

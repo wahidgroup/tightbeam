@@ -131,13 +131,6 @@ fn lookup_of(spki: &SubjectPublicKeyInfoOwned) -> (bool, usize) {
 	counted(|| index.find(spki).is_some())
 }
 
-/// A key whose canonical form exceeds the stack buffer goes on the heap.
-#[test]
-fn a_lookup_past_the_stack_bound_allocates() {
-	let lookup = lookup_of(&long_key());
-	assert!(matches!(lookup, (true, allocations) if allocations > 0));
-}
-
 /// Whether a store of the fixed key's house certificate finds the canonical
 /// form of that key, beside the count of allocations the lookup makes.
 fn canonical_lookup_on_the_house_store() -> (bool, usize) {
@@ -265,16 +258,61 @@ fn inflations_with_the_detail_off() -> (usize, usize) {
 	(through_delivery, inflate)
 }
 
-/// A frame of a sample message, sealed to a bare recipient of the house KEM.
-fn kem_sealed_frame() -> Frame {
+/// An encryptor that seals to a bare recipient of the house KEM.
+fn kem_encryptor() -> HpkeEncryptor<DefaultCryptoProvider> {
 	let backend = Secp256k1KeyProvider::from(TestKey::insecure_fixed_signing());
 	let public_key = backend.to_public_key_bytes().expect("the fixed key has a public key");
 	let recipient = KemRecipient::bare(public_key).expect("a secp256k1 public key is a KEM recipient");
-	let encryptor = HpkeEncryptor::<DefaultCryptoProvider>::new(recipient);
+	HpkeEncryptor::<DefaultCryptoProvider>::new(recipient)
+}
+
+/// A frame of a sample message, sealed to a bare recipient of the house KEM.
+fn kem_sealed_frame() -> Frame {
+	let encryptor = kem_encryptor();
 	let message = TestMessage::sample(None);
 
 	let composed = compose! { V1: id: "kem-shape", order: 1u64, message: message, encryptor: encryptor };
 	composed.expect("a sample message seals to a KEM recipient")
+}
+
+/// A frame of a sample message, sealed to a bare recipient of the house KEM,
+/// whose frame integrity (FI) digest covers that envelope.
+fn kem_sealed_frame_with_integrity() -> Frame {
+	let encryptor = kem_encryptor();
+	let message = TestMessage::sample(None);
+
+	let composed = compose! {
+		V1: id: "fi-check", order: 1u64, message: message, encryptor: encryptor, frame_integrity: type Sha3_256
+	};
+	composed.expect("a sealed sample message carries a frame integrity digest")
+}
+
+/// Whether the frame integrity (FI) digest of a sealed frame verifies, beside
+/// the count of the allocations that the check makes.
+fn integrity_check_of_a_sealed_frame() -> (bool, usize) {
+	let frame = kem_sealed_frame_with_integrity();
+	let (verified, allocations) = counted(|| frame.verify_frame_integrity::<Sha3_256>());
+	(verified.expect("the view of a sealed frame encodes"), allocations)
+}
+
+/// The counts of the allocations of a build of a sample frame with a frame
+/// integrity (FI) digest, and of the same build without it beside one digest
+/// of no octets.
+fn builds_with_and_without_integrity() -> (usize, usize) {
+	let (with, with_integrity) = counted(|| {
+		let message = TestMessage::sample(None);
+		compose! { V1: id: "fi-build", order: 1u64, message: message, frame_integrity: type Sha3_256 }
+	});
+	let ((without, digest), without_integrity) = counted(|| {
+		let message = TestMessage::sample(None);
+		let built = compose! { V1: id: "fi-build", order: 1u64, message: message };
+		(built, tightbeam::utils::digest::<Sha3_256>([]))
+	});
+
+	with.expect("a sample message carries a frame integrity digest");
+	without.expect("a sample message builds");
+	digest.expect("no octets digest");
+	(with_integrity, without_integrity)
 }
 
 /// The allocation count of the requirement check of a frame sealed to one
@@ -597,6 +635,9 @@ tb_cases! {
 			|| lookup_of(&spki_of(CURVE_NIST_P521, &TestKey::RFC6979_P521_UNCOMPRESSED)),
 			(true, 0),
 		),
+		/// A lookup of a key whose canonical form exceeds the stack buffer
+		/// streams that form into a digest, with no allocation.
+		long_key_lookup => (|| lookup_of(&long_key()), (true, 0)),
 		/// The house store finds the canonical key a session holds in its key
 		/// index with no decode, so a session classification lookup allocates
 		/// nothing.
@@ -611,6 +652,10 @@ tb_cases! {
 		/// The divergent states of a process with no hidden event cost no
 		/// allocation.
 		divergent_states_of_a_process_with_no_hidden_event => (divergent_states_of_the_ring, (false, 0)),
+		/// The frame integrity check streams the view it covers, the envelope
+		/// included, into the digest, so the one allocation of the check is
+		/// the digest it recomputes.
+		sealed_integrity_check => (integrity_check_of_a_sealed_frame, (true, 1)),
 	}
 }
 
@@ -664,6 +709,10 @@ tb_cases! {
 		/// The read half of a split transport keeps its sleep as the whole
 		/// transport does, so the deadline of a later wait allocates nothing.
 		deadlined_split_wait => split_waits_with_and_without_a_deadline,
+		/// A build streams the view that its frame integrity digest covers
+		/// into the digest, so it allocates what a build without the digest
+		/// and one digest allocate.
+		integrity_build => builds_with_and_without_integrity,
 	}
 }
 

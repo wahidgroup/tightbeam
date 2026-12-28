@@ -2,7 +2,9 @@
 //! [`CryptoProvider`].
 
 #[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
+use alloc::{borrow::Cow, vec, vec::Vec};
+#[cfg(feature = "std")]
+use std::borrow::Cow;
 
 use core::ops::{Range, RangeInclusive};
 
@@ -737,7 +739,8 @@ impl<A: ContentEncryption> Draw<A> {
 		//    A zero tag of the cipher's length holds the tag's place in `mac`.
 		let recipient_infos = RecipientInfos(SetOfVec::try_from(vec![recipient_info])?);
 		let auth_attrs = authenticated_attributes(content_type, auth_attrs)?;
-		let associated_data = auth_attrs.to_der()?;
+		let mut inline = [0u8; INLINE_ASSOCIATED_DATA];
+		let associated_data = encoded_in(&auth_attrs, &mut inline)?;
 		let parameters = Some(A::parameters(&self.nonce)?);
 
 		let oid = <A::Oid as AssociatedOid>::OID;
@@ -986,6 +989,28 @@ impl Region {
 		let start = self.start.checked_sub(whole.start)?;
 		let end = start.checked_add(self.len)?;
 		(end <= whole.len).then_some(start..end)
+	}
+}
+
+/// The size in octets of the stack buffer that the associated data of a seal
+/// encodes into. It holds the attributes of a record, and those of a sealed
+/// frame whose sealer its key identifier names.
+const INLINE_ASSOCIATED_DATA: usize = 256;
+
+/// The DER of `value`, written into `inline` when it fits and onto the heap
+/// when it is longer.
+///
+/// # Errors
+///
+/// - [`der::Error`](crate::der::Error) -- `value` fails to encode, or is past a DER length.
+pub(super) fn encoded_in<'b, const N: usize>(
+	value: &(impl Encode + ?Sized),
+	inline: &'b mut [u8; N],
+) -> crate::der::Result<Cow<'b, [u8]>> {
+	let length = usize::try_from(value.encoded_len()?)?;
+	match inline.get_mut(..length) {
+		Some(buffer) => Ok(Cow::Borrowed(value.encode_to_slice(buffer)?)),
+		None => Ok(Cow::Owned(value.to_der()?)),
 	}
 }
 

@@ -119,10 +119,10 @@ impl RevocationChecker for NoRevocation {
 #[cfg(feature = "std")]
 pub struct StaticRevocationList<D: OutputSizeUser> {
 	fingerprints: HashSet<Fingerprint<D>>,
-	/// The revoked serial numbers, keyed by the DER of the issuer DN. A serial
-	/// is unique only within one CA (RFC 5280 §4.1.2.2), so an unscoped serial
-	/// would revoke unrelated certificates.
-	serials: HashMap<Vec<u8>, HashSet<Vec<u8>>>,
+	/// The revoked serial numbers, keyed by the digest under `D` of the DER of
+	/// the issuer DN. A serial is unique only within one CA (RFC 5280
+	/// §4.1.2.2), so an unscoped serial would revoke unrelated certificates.
+	serials: HashMap<Fingerprint<D>, HashSet<Vec<u8>>>,
 }
 
 #[cfg(feature = "std")]
@@ -171,7 +171,7 @@ where
 	/// - [`CertificateValidationError::EncodingError`] -- the issuer name fails to DER-encode.
 	pub fn with_serial(mut self, issuer: &Name, serial: impl AsRef<[u8]>) -> Result<Self, CertificateValidationError> {
 		self.serials
-			.entry(issuer.to_der()?)
+			.entry(Fingerprint::of_encoding(issuer)?)
 			.or_default()
 			.insert(serial.as_ref().to_vec());
 		Ok(self)
@@ -199,11 +199,11 @@ where
 			return Ok(());
 		}
 
-		let issuer_der = cert.tbs_certificate.issuer.to_der();
-		let issuer_der = issuer_der.map_err(|_| CertificateValidationError::RevocationStatusUnknown)?;
+		let issuer = Fingerprint::<D>::of_encoding(&cert.tbs_certificate.issuer);
+		let issuer = issuer.map_err(|_| CertificateValidationError::RevocationStatusUnknown)?;
 		let revoked = self
 			.serials
-			.get(issuer_der.as_slice())
+			.get(&issuer)
 			.is_some_and(|serials| serials.contains(cert.tbs_certificate.serial_number.as_bytes()));
 		if revoked {
 			return Err(CertificateValidationError::CertificateRevoked);

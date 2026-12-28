@@ -152,66 +152,73 @@ impl<'a> EnvelopeBuilder<'a> {
 		let EnvelopeBuilder { payload, limits, sealing } = self;
 
 		let envelope = payload.materialize();
-		let with_frame = Self::frame_error_context(&envelope);
+		let request_frame = envelope.request_frame().map(Arc::clone);
 
+		Self::wire_form(envelope, sealing, limits).map_err(|failure| Self::refusal(failure, request_frame))
+	}
+
+	/// The wire form of `envelope`, sealed as `sealing` names, within the
+	/// envelope ceiling that `limits` sets for its mode.
+	///
+	/// A refusal drops the envelope and its wire form before the call returns,
+	/// so the caller holds the last handle on the request frame.
+	///
+	/// # Errors
+	///
+	/// - [`TransportFailure::EncodingFailed`] -- the envelope does not encode.
+	/// - [`TransportFailure::SizeExceeded`] -- the wire form passes the ceiling.
+	/// - The failures of [`Self::encrypt`].
+	fn wire_form(
+		envelope: TransportEnvelope,
+		sealing: Sealing<'_>,
+		limits: CheckedLimits,
+	) -> Result<WireEnvelope, TransportFailure> {
 		let wire = match sealing {
 			Sealing::Cleartext => WireEnvelope::Cleartext(envelope),
-			Sealing::Encrypted(cipher) => {
-				let encrypted = Self::encrypt(envelope, cipher, &with_frame)?;
-				WireEnvelope::Encrypted(encrypted)
-			}
+			Sealing::Encrypted(cipher) => WireEnvelope::Encrypted(Self::encrypt(envelope, cipher)?),
 		};
 
 		// The ceiling names the wire form, so the tag and wrapper are inside
 		// the measurement. `encoded_len` computes it without building a
 		// buffer.
 		let ceiling = limits.envelope_ceiling(sealing.mode());
-		let wire_len = u32::from(wire.encoded_len().map_err(|_| with_frame(TransportFailure::EncodingFailed))?);
+		let wire_len = u32::from(wire.encoded_len().map_err(|_| TransportFailure::EncodingFailed)?);
 		if wire_len as usize > ceiling {
-			return Err(with_frame(TransportFailure::SizeExceeded));
+			return Err(TransportFailure::SizeExceeded);
 		}
 
 		Ok(wire)
 	}
 
-	/// Error constructor that returns the caller's frame with the failure, so a
-	/// refused request need not be reconstructed to retry.
-	fn frame_error_context(envelope: &TransportEnvelope) -> impl Fn(TransportFailure) -> TransportError {
-		let request_frame = envelope.request_frame().map(Arc::clone);
-
-		move |failure: TransportFailure| -> TransportError {
-			request_frame
-				.as_ref()
-				.map(Arc::clone)
-				.map(|arc| {
-					// The clone runs on the error path alone, off the hot path.
-					let frame = Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
-					failure.with_frame(frame)
-				})
-				.unwrap_or_else(|| failure.into())
-		}
+	/// The error of `failure`, which carries the frame of a refused request,
+	/// so the caller need not reconstruct the request to retry it.
+	fn refusal(failure: TransportFailure, request_frame: Option<Arc<Frame>>) -> TransportError {
+		// The builder dropped its envelope, so the frame moves out of its
+		// last handle unless the caller kept one of its own.
+		let frame = request_frame.map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()));
+		failure.with_optional_frame(frame)
 	}
 
 	/// Encode and seal one envelope with the session's send cipher.
 	///
 	/// The encoded envelope moves into the record, which encrypts it in place.
-	fn encrypt(
-		envelope: TransportEnvelope,
-		cipher: &SendCipher,
-		with_frame: &impl Fn(TransportFailure) -> TransportError,
-	) -> TransportResult<AuthEnvelopedData> {
-		let encoded = envelope.to_der().map_err(|_| with_frame(TransportFailure::EncodingFailed))?;
-
+	///
+	/// # Errors
+	///
+	/// - [`TransportFailure::EncodingFailed`] -- the envelope does not encode.
+	/// - [`TransportFailure::RekeyRequired`] -- the cipher is at its record limit.
+	/// - [`TransportFailure::EncryptionFailed`] -- the seal fails.
+	fn encrypt(envelope: TransportEnvelope, cipher: &SendCipher) -> Result<AuthEnvelopedData, TransportFailure> {
+		let encoded = envelope.to_der().map_err(|_| TransportFailure::EncodingFailed)?;
 		// The send cipher owns the record sequence and draws each record's
 		// content key.
 		cipher.encrypt_next(encoded).map_err(|error| {
 			// Rekey exhaustion stays distinguishable: the caller must
 			// reestablish the session, not retry the write.
-			let failure = match error {
+			match error {
 				TightBeamError::RekeyRequired => TransportFailure::RekeyRequired,
 				_ => TransportFailure::EncryptionFailed,
-			};
-			with_frame(failure)
+			}
 		})
 	}
 }

@@ -80,14 +80,13 @@ mod handshake {
 	#[cfg(not(feature = "std"))]
 	pub use alloc::borrow::ToOwned;
 
-	pub use crate::cms::cert::CertificateChoices;
-	pub use crate::cms::signed_data::{CertificateSet, SignedAttributes, SignerInfo};
+	pub use crate::cms::signed_data::{SignedAttributes, SignerInfo};
 	pub use crate::crypto::hash::Digest;
 	pub use crate::crypto::profiles::SigningProvider;
 	pub(crate) use crate::crypto::sign::{CertifiedSigner, SignedDataSigners};
 	pub use crate::crypto::sign::{CmsSigner, SignedContent, SignedDataExt, SigningIdentity};
 	pub use crate::crypto::x509::{PeerCertificate, Signing};
-	pub use crate::der::asn1::{ObjectIdentifier, SetOfVec};
+	pub use crate::der::asn1::ObjectIdentifier;
 	pub use crate::der::{Any, Decode, Encode};
 	pub use crate::oids::{RECEIPT_ANSWER, RECEIPT_ROLE, SESSION_RECEIPT_CONTENT};
 	pub use crate::spki::{Error as SpkiError, SubjectPublicKeyInfoRef};
@@ -107,9 +106,6 @@ pub(crate) use owners::{CountersignedReceipt, IssuedReceipt, PendingReceipt, Set
 
 use crate::transport::handshake::Arc;
 use crate::x509::Certificate;
-
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use crate::transport::handshake::negotiation::TransportAuthorizer;
 
 /// The session agreement body that the server issues for every
 /// budget-bearing session.
@@ -428,7 +424,7 @@ impl StoredReceipt {
 	///
 	/// - [`HandshakeError::ReceiptMissing`] -- the artifact holds no server signer.
 	/// - [`HandshakeError::CountersignatureMissing`] -- the artifact holds no client signer.
-	/// - [`HandshakeError::DerError`] -- the receipt body fails to encode.
+	/// - [`HandshakeError::DerError`] -- a signed attribute fails to encode.
 	/// - [`HandshakeError::SignatureVerificationFailed`] -- a signer names
 	///   another certificate, or its signature fails to verify.
 	/// - [`HandshakeError::ReceiptMismatch`] -- the role or the answer attribute is malformed.
@@ -441,14 +437,14 @@ impl StoredReceipt {
 		P: SigningProvider,
 		P::VerifyingKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = SpkiError>,
 	{
-		let receipt = &self.receipt;
+		let body = self.artifact.body()?;
 		let server_role = ReceiptRole::Server;
 		let server_signer = self
 			.artifact
 			.signer_for_role(server_role)?
 			.ok_or(HandshakeError::ReceiptMissing)?;
 
-		receipt.verify_signer::<P>(server_signer, server_role, server)?;
+		body.verify_signer::<P>(server_signer, server_role, server)?;
 
 		let client_role = ReceiptRole::Client;
 		let client_signer = self
@@ -456,7 +452,7 @@ impl StoredReceipt {
 			.signer_for_role(client_role)?
 			.ok_or(HandshakeError::CountersignatureMissing)?;
 
-		receipt.verify_signer::<P>(client_signer, client_role, client)?;
+		body.verify_signer::<P>(client_signer, client_role, client)?;
 
 		Ok(())
 	}
@@ -631,6 +627,9 @@ impl fmt::Debug for SessionOutcome {
 ///   hook fast or bound it.
 /// - The outcome is borrowed, so call `to_owned` on what you retain.
 /// - Stamp your own clock, and persist to your own ledger for your dispute window.
+///
+/// [`TransportAuthorizer`]:
+/// crate::transport::handshake::negotiation::TransportAuthorizer
 pub trait SessionObserver: MaybeSend + MaybeSync {
 	/// Observes a terminal receipt outcome.
 	fn on_outcome<'a>(&'a self, outcome: &'a SessionOutcome) -> MaybeSendFuture<'a, ()>;
@@ -737,86 +736,6 @@ impl Settled {
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 impl SessionReceipt {
-	/// Builds the [`SessionReceipt`] body and the server-signed `SignedData`
-	/// artifact around it.
-	///
-	/// Both handshake carriages share this function, so they build the body
-	/// and the signed attributes identically.
-	pub(crate) async fn issue(
-		transcript_hash: TranscriptHash,
-		budgets: MuxBudgets,
-		credit_unit: u32,
-		challenge: Option<OctetString>,
-		identity: &SigningIdentity,
-	) -> Result<(Self, Signed<SignedData>), HandshakeError> {
-		let receipt = Self {
-			transcript_hash: transcript_hash.digest_info()?,
-			budgets,
-			credit_unit,
-			ancillary: challenge,
-		};
-
-		let receipt_der = receipt.to_der()?;
-		let server_role = ReceiptRole::Server;
-		let server_signer = signer_info_over_receipt(&receipt_der, server_role, None, identity).await?;
-		let content = SignedContent::new(SESSION_RECEIPT_CONTENT, &receipt_der);
-
-		// The artifact carries the server's certificate, so it verifies from
-		// itself alone. A `CertificateSet` owns each certificate it holds, so
-		// the artifact takes its own copy.
-		let certificate = CertificateChoices::Certificate(identity.certificate().clone());
-		let certificates = CertificateSet(SetOfVec::try_from(vec![certificate])?);
-		let artifact = CmsSigner::signed_data(content, server_signer, Some(certificates))?;
-
-		Ok((receipt, artifact))
-	}
-
-	/// Verifies one receipt `SignerInfo` against the receipt body, the
-	/// expected role, and the expected signer.
-	///
-	/// - The CMS signer requires the signed attributes to equal the set for
-	///   the role byte for byte: the content type, the message digest, the
-	///   algorithm protection, the role, and, for the client, its answer.
-	/// - The `sid` must name `certificate`, and the signature must verify
-	///   under the certificate's key, over the attributes DER.
-	///
-	/// It returns the normalized settlement answer for the client role.
-	///
-	/// # Errors
-	///
-	/// - [`HandshakeError::SignatureVerificationFailed`] -- a parse or verify
-	///   step of the CMS signer failed. Those failures collapse to this one
-	///   variant, so both carriages report the same error.
-	/// - [`HandshakeError::ReceiptMismatch`] -- the answer attribute repeats,
-	///   does not carry exactly one value, or does not decode.
-	/// - [`HandshakeError::DerError`] -- the receipt body or a signed attribute fails to encode.
-	pub(crate) fn verify_signer<P>(
-		&self,
-		signer: &SignerInfo,
-		role: ReceiptRole,
-		certificate: &PeerCertificate<Signing<P>>,
-	) -> Result<Option<OctetString>, HandshakeError>
-	where
-		P: SigningProvider,
-		P::VerifyingKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = SpkiError>,
-	{
-		let receipt_der = self.to_der()?;
-		let answer = match role {
-			ReceiptRole::Server => None,
-			ReceiptRole::Client => signer_answer(signer)?,
-		};
-
-		let answer_bytes = answer.as_ref().map(OctetString::as_bytes);
-		let content = receipt_content(&receipt_der, role, answer_bytes)?;
-
-		// The receipt pins this session's transcript hash, so its verified
-		// signature is the key of no ledger and drops here.
-		let verified = CmsSigner::verify_signer::<P>(signer, certificate, content);
-		verified.map(drop).map_err(|_| HandshakeError::SignatureVerificationFailed)?;
-
-		Ok(normalize_answer(answer))
-	}
-
 	/// Checks the terms this receipt states against the terms the verifier
 	/// expects: the transcript it pins, the budgets, and the credit unit.
 	///
@@ -904,29 +823,6 @@ impl SessionReceipt {
 		let normalized = normalize_answer(answer);
 		Ok(normalized)
 	}
-
-	/// Creates the client half of the receipt's dual signature, which proves
-	/// that the caller accepted the session terms this receipt states.
-	///
-	/// The role is fixed to `Client`, so a caller creates its own half here and
-	/// [`Self::issue`] creates the server's. `answer` is the settlement
-	/// answer, normalized and bound through the [`RECEIPT_ANSWER`] signed
-	/// attribute. The half returns beside the certificate of `identity`.
-	///
-	/// # Errors
-	///
-	/// - [`HandshakeError`] -- the receipt fails to encode, or the key provider fails to sign.
-	pub(crate) async fn countersign(
-		&self,
-		answer: Option<&[u8]>,
-		identity: &SigningIdentity,
-	) -> Result<CertifiedSigner, HandshakeError> {
-		let receipt_der = self.to_der()?;
-		let client_role = ReceiptRole::Client;
-		let normalized_answer = normalize_answer(answer);
-		let signer = signer_info_over_receipt(&receipt_der, client_role, normalized_answer, identity).await?;
-		Ok(CertifiedSigner::new(signer, identity.certificate_arc())?)
-	}
 }
 
 /// The reads of a CMS receipt artifact.
@@ -941,6 +837,15 @@ pub(crate) trait ReceiptArtifact: Sized {
 	/// - [`HandshakeError::DerError`] -- the body fails to decode.
 	fn receipt(&self) -> Result<SessionReceipt, HandshakeError>;
 
+	/// The DER of the receipt body this artifact carries, which each receipt
+	/// signature covers.
+	///
+	/// # Errors
+	///
+	/// - [`HandshakeError::ReceiptMismatch`] -- the artifact carries a foreign
+	///   `eContentType` or a detached body.
+	fn body(&self) -> Result<ReceiptBody<'_>, HandshakeError>;
+
 	/// Finds the `SignerInfo` of this artifact for `role`.
 	///
 	/// # Errors
@@ -951,14 +856,17 @@ pub(crate) trait ReceiptArtifact: Sized {
 
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 impl ReceiptArtifact for SignedData {
+	fn receipt(&self) -> Result<SessionReceipt, HandshakeError> {
+		let body = self.body()?;
+		let receipt = SessionReceipt::from_der(body.0)?;
+		Ok(receipt)
+	}
+
 	/// The body is the content of the receipt content type, read through the
 	/// CMS signer's `SignedData` checks (RFC 5652 §5.1).
-	fn receipt(&self) -> Result<SessionReceipt, HandshakeError> {
+	fn body(&self) -> Result<ReceiptBody<'_>, HandshakeError> {
 		let content = self.content(SESSION_RECEIPT_CONTENT);
-		let body_bytes = content.map_err(|_| HandshakeError::ReceiptMismatch)?;
-
-		let receipt = SessionReceipt::from_der(body_bytes)?;
-		Ok(receipt)
+		content.map(ReceiptBody).map_err(|_| HandshakeError::ReceiptMismatch)
 	}
 
 	fn signer_for_role(&self, role: ReceiptRole) -> Result<Option<&SignerInfo>, HandshakeError> {
@@ -978,55 +886,79 @@ impl ReceiptArtifact for SignedData {
 	}
 }
 
+/// The DER of a receipt body, lent from the `eContent` of its artifact. Each
+/// receipt `SignerInfo` signs these octets.
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-impl SessionReceipt {
-	/// Verifies the client's countersignature `ack` under `certificate` and
-	/// settles into a terminal verdict, beside the settlement answer and the
-	/// countersignature that verified.
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptBody<'a>(&'a [u8]);
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
+impl ReceiptBody<'_> {
+	/// Verifies one receipt `SignerInfo` against the receipt body, the
+	/// expected role, and the expected signer.
 	///
-	/// - A countersignature that fails is a verdict instead of an early error,
-	///   so the attempt reaches the observer as evidence.
-	/// - With no authorizer installed, the session activates once the signature verifies.
-	/// - A verified countersignature returns beside `certificate`, which its `sid` names.
-	/// - The authorizer settles with `certificate`, so it reads the client that spends the token.
-	pub(crate) async fn settle_ack<P>(
-		&self,
-		ack: Option<Signed<SignerInfo>>,
+	/// - The CMS signer requires the signed attributes to equal the set for
+	///   the role byte for byte: the content type, the message digest, the
+	///   algorithm protection, the role, and, for the client, its answer.
+	/// - The `sid` must name `certificate`, and the signature must verify
+	///   under the certificate's key, over the attributes DER.
+	///
+	/// It returns the normalized settlement answer for the client role.
+	///
+	/// # Errors
+	///
+	/// - [`HandshakeError::SignatureVerificationFailed`] -- a parse or verify
+	///   step of the CMS signer failed. Those failures collapse to this one
+	///   variant, so both carriages report the same error.
+	/// - [`HandshakeError::ReceiptMismatch`] -- the answer attribute repeats,
+	///   does not carry exactly one value, or does not decode.
+	/// - [`HandshakeError::DerError`] -- a signed attribute fails to encode.
+	pub(crate) fn verify_signer<P>(
+		self,
+		signer: &SignerInfo,
+		role: ReceiptRole,
 		certificate: &PeerCertificate<Signing<P>>,
-		authorizer: Option<&dyn TransportAuthorizer>,
-	) -> Result<(SessionVerdict, Option<OctetString>, Option<CertifiedSigner>), HandshakeError>
+	) -> Result<Option<OctetString>, HandshakeError>
 	where
 		P: SigningProvider,
 		P::VerifyingKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = SpkiError>,
 	{
-		let Some(ack) = ack else {
-			return Ok((SessionVerdict::CountersignatureMissing, None, None));
-		};
-
-		let client_role = ReceiptRole::Client;
-		let verified = self.verify_signer::<P>(&ack, client_role, certificate);
-		// A bad signature and a malformed answer attribute are peer faults, so
-		// they settle into a verdict. Any other error is local and propagates.
-		let answer = match verified {
-			Ok(answer) => answer,
-			Err(HandshakeError::SignatureVerificationFailed | HandshakeError::ReceiptMismatch) => {
-				return Ok((SessionVerdict::CountersignatureInvalid, None, None));
-			}
-			Err(local) => return Err(local),
-		};
-
-		let countersigner = Some(CertifiedSigner::new(ack, Arc::clone(certificate.certificate()))?);
-		let Some(authorizer) = authorizer else {
-			return Ok((SessionVerdict::Activated, answer, countersigner));
+		let answer = match role {
+			ReceiptRole::Server => None,
+			ReceiptRole::Client => signer_answer(signer)?,
 		};
 
 		let answer_bytes = answer.as_ref().map(OctetString::as_bytes);
-		let client = certificate.certificate();
-		let settlement = authorizer.settle(self, answer_bytes, client).await;
-		match settlement {
-			Ok(()) => Ok((SessionVerdict::Activated, answer, countersigner)),
-			Err(refusal) => Ok((SessionVerdict::SettlementRejected { code: refusal.code }, answer, countersigner)),
-		}
+		let content = receipt_content(self.0, role, answer_bytes)?;
+
+		// The receipt pins this session's transcript hash, so its verified
+		// signature is the key of no ledger and drops here.
+		let verified = CmsSigner::verify_signer::<P>(signer, certificate, content);
+		verified.map(drop).map_err(|_| HandshakeError::SignatureVerificationFailed)?;
+
+		Ok(normalize_answer(answer))
+	}
+
+	/// Creates the client half of the receipt's dual signature, which proves
+	/// that the caller accepted the session terms this receipt states.
+	///
+	/// The role is fixed to `Client`, so a caller creates its own half here and
+	/// [`SessionReceipt::issue`] creates the server's. `answer` is the
+	/// settlement answer, normalized and bound through the [`RECEIPT_ANSWER`]
+	/// signed attribute. The half returns beside the certificate of `identity`.
+	///
+	/// # Errors
+	///
+	/// - [`HandshakeError`] -- a signed attribute fails to encode, or the key provider fails to sign.
+	pub(crate) async fn countersign(
+		self,
+		answer: Option<&[u8]>,
+		identity: &SigningIdentity,
+	) -> Result<CertifiedSigner, HandshakeError> {
+		let client_role = ReceiptRole::Client;
+		let normalized_answer = normalize_answer(answer);
+		let signer = signer_info_over_receipt(self.0, client_role, normalized_answer, identity).await?;
+		Ok(CertifiedSigner::new(signer, identity.certificate_arc())?)
 	}
 }
 
@@ -1180,8 +1112,9 @@ mod tests {
 	#[cfg(feature = "transport-hpke")]
 	mod artifact {
 		use super::*;
+		use crate::cms::cert::CertificateChoices;
 		use crate::cms::content_info::CmsVersion;
-		use crate::cms::signed_data::SignerInfo;
+		use crate::cms::signed_data::{CertificateSet, SignerInfo};
 		use crate::crypto::profiles::DefaultCryptoProvider;
 		use crate::crypto::sign::{Signed, SigningIdentity};
 		use crate::crypto::x509::utils::CertificateExt;
@@ -1190,6 +1123,7 @@ mod tests {
 		use crate::oids::{ATTR_CMS_ALGORITHM_PROTECTION, ATTR_CONTENT_TYPE, ATTR_MESSAGE_DIGEST};
 		use crate::testing::fixtures::flip_last;
 		use crate::testing::{TestAttributes, TestIdentity, TestKey};
+		use crate::transport::handshake::negotiation::TransportAuthorizer;
 		use crate::transport::handshake::tests::RefusingAuthorizer;
 		use crate::x509::attr::Attribute;
 		use crate::x509::Certificate;
@@ -1227,8 +1161,8 @@ mod tests {
 		}
 
 		/// The receipt the server party issues over the fixture transcript with
-		/// `challenge`, beside the artifact it signed and that party.
-		async fn server_signed(challenge: Option<&[u8]>) -> (SessionReceipt, Signed<SignedData>, Party) {
+		/// `challenge`, held with the artifact it signed, beside that party.
+		async fn server_issued(challenge: Option<&[u8]>) -> (IssuedReceipt, Party) {
 			let server = Party::server();
 			let challenge = challenge.map(OctetString::new).transpose().expect("the challenge encodes");
 			let issuing = SessionReceipt::issue(
@@ -1239,23 +1173,37 @@ mod tests {
 				&server.identity,
 			);
 
-			let (receipt, artifact) = issuing.await.expect("the server key signs the receipt");
+			let issued = issuing.await.expect("the server key signs the receipt");
+			(issued, server)
+		}
+
+		/// The receipt the server party issues over the fixture transcript with
+		/// `challenge`, beside the artifact it signed and that party.
+		async fn server_signed(challenge: Option<&[u8]>) -> (SessionReceipt, Signed<SignedData>, Party) {
+			let (issued, server) = server_issued(challenge).await;
+			let (receipt, artifact) = issued.into_parts();
 			(receipt, artifact, server)
 		}
 
-		/// The countersignature the client party makes over `receipt` with
-		/// `answer`, beside that party.
-		async fn countersigned(receipt: &SessionReceipt, answer: Option<&[u8]>) -> (Party, CertifiedSigner) {
+		/// The receipt body that `artifact` carries.
+		fn body_of(artifact: &Signed<SignedData>) -> ReceiptBody<'_> {
+			let body = artifact.body();
+			body.expect("the artifact carries the receipt body")
+		}
+
+		/// The countersignature the client party makes over the receipt body of
+		/// `artifact` with `answer`, beside that party.
+		async fn countersigned(artifact: &Signed<SignedData>, answer: Option<&[u8]>) -> (Party, CertifiedSigner) {
 			let client = Party::client();
-			let countersignature = receipt.countersign(answer, &client.identity).await;
+			let countersignature = body_of(artifact).countersign(answer, &client.identity).await;
 			(client, countersignature.expect("the client key countersigns the receipt"))
 		}
 
 		/// The receipt both parties signed, with `answer` to the challenge of
 		/// the server, beside the server and the client.
 		async fn dual_signed(answer: Option<&[u8]>) -> (StoredReceipt, Party, Party) {
-			let (receipt, artifact, server) = server_signed(Some(b"challenge")).await;
-			let (client, countersignature) = countersigned(&receipt, answer).await;
+			let (_, artifact, server) = server_signed(Some(b"challenge")).await;
+			let (client, countersignature) = countersigned(&artifact, answer).await;
 			let completed = artifact.with_certified_signer(countersignature);
 			let completed = completed.expect("the countersignature joins the artifact");
 
@@ -1404,11 +1352,11 @@ mod tests {
 		/// RFC 5652 §5.3 rule.
 		#[tokio::test]
 		async fn a_receipt_signer_of_the_wrong_version_is_refused() {
-			let (receipt, artifact, server) = server_signed(None).await;
+			let (_, artifact, server) = server_signed(None).await;
 			let signer = server_signer(&artifact);
 
 			let downgraded = SignerInfo { version: CmsVersion::V1, ..signer.clone() };
-			let refused = receipt.verify_signer(&downgraded, ReceiptRole::Server, &server.signer);
+			let refused = body_of(&artifact).verify_signer(&downgraded, ReceiptRole::Server, &server.signer);
 			assert!(matches!(refused, Err(HandshakeError::SignatureVerificationFailed)));
 		}
 
@@ -1438,10 +1386,10 @@ mod tests {
 		/// so a splice of one signer into the other role is refused.
 		#[tokio::test]
 		async fn a_server_signer_is_refused_in_the_client_role() {
-			let (receipt, artifact, server) = server_signed(None).await;
+			let (_, artifact, server) = server_signed(None).await;
 			let signer = server_signer(&artifact);
 
-			let spliced = receipt.verify_signer(signer, ReceiptRole::Client, &server.signer);
+			let spliced = body_of(&artifact).verify_signer(signer, ReceiptRole::Client, &server.signer);
 			assert!(matches!(spliced, Err(HandshakeError::SignatureVerificationFailed)));
 		}
 
@@ -1469,7 +1417,7 @@ mod tests {
 		#[tokio::test]
 		async fn the_debug_form_of_an_outcome_redacts_its_countersignature() -> TestResult {
 			let (receipt, artifact, _) = server_signed(Some(b"challenge")).await;
-			let (_, countersignature) = countersigned(&receipt, Some(b"preimage")).await;
+			let (_, countersignature) = countersigned(&artifact, Some(b"preimage")).await;
 			let countersignature_der = OctetString::new(countersignature.signer().to_der()?)?;
 			let raw_debug = format!("{countersignature_der:?}");
 			let countersignature_len = countersignature_der.as_bytes().len();
@@ -1531,13 +1479,13 @@ mod tests {
 			async fn a_forged_acknowledgement_settles_as_an_invalid_countersignature(
 				forge: fn(&mut SignerInfo)
 			) -> TestResult {
-				let (receipt, _, _) = server_signed(None).await;
-				let (client, countersignature) = countersigned(&receipt, Some(b"preimage")).await;
+				let (issued, _) = server_issued(None).await;
+				let (client, countersignature) = countersigned(issued.artifact(), Some(b"preimage")).await;
 				let mut ack = countersignature.signer().to_owned().into_inner();
 				forge(&mut ack);
 
 				let received = Signed::<SignerInfo>::from_der(&ack.to_der()?)?;
-				let settled = receipt.settle_ack(Some(received), &client.signer, None).await?;
+				let settled = issued.settle_ack(Some(received), &client.signer, None).await?;
 				assert!(matches!(settled, (SessionVerdict::CountersignatureInvalid, None, None)));
 				Ok(())
 			}
@@ -1552,12 +1500,12 @@ mod tests {
 		/// then joins.
 		#[tokio::test]
 		async fn a_verified_ack_activates_beside_its_countersigner() -> TestResult {
-			let (receipt, _, _) = server_signed(None).await;
-			let (client, countersignature) = countersigned(&receipt, None).await;
+			let (issued, _) = server_issued(None).await;
+			let (client, countersignature) = countersigned(issued.artifact(), None).await;
 			let received = countersignature.signer().to_owned();
 			let expected = (SessionVerdict::Activated, Some(received.to_owned()));
 
-			let (verdict, _, countersigner) = receipt.settle_ack(Some(received), &client.signer, None).await?;
+			let (verdict, _, countersigner) = issued.settle_ack(Some(received), &client.signer, None).await?;
 			let joined = countersigner.map(|countersigner| countersigner.signer().to_owned());
 			assert_eq!((verdict, joined), expected);
 			Ok(())
@@ -1568,14 +1516,14 @@ mod tests {
 		/// as the evidence of the dispute.
 		#[tokio::test]
 		async fn a_refused_settlement_returns_beside_its_countersigner() -> TestResult {
-			let (receipt, _, _) = server_signed(Some(b"challenge")).await;
-			let (client, countersignature) = countersigned(&receipt, Some(b"preimage")).await;
+			let (issued, _) = server_issued(Some(b"challenge")).await;
+			let (client, countersignature) = countersigned(issued.artifact(), Some(b"preimage")).await;
 			let received = countersignature.signer().to_owned();
 			let rejected = SessionVerdict::SettlementRejected { code: SETTLEMENT_UNSUPPORTED_CODE };
 			let expected = (rejected, Some(received.to_owned()));
 
 			let authorizer: &dyn TransportAuthorizer = &RefusingAuthorizer;
-			let settling = receipt.settle_ack(Some(received), &client.signer, Some(authorizer));
+			let settling = issued.settle_ack(Some(received), &client.signer, Some(authorizer));
 			let (verdict, _, countersigner) = settling.await?;
 
 			let joined = countersigner.map(|countersigner| countersigner.signer().to_owned());

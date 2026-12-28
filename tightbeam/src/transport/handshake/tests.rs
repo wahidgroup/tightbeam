@@ -1473,7 +1473,7 @@ pub fn signed_reply_under(
 	let content = handshake.to_der().expect("the content encodes");
 	let certificates = certificates_field([server.certificate.to_owned()]);
 	let transcript = [opening.der(), content.as_slice(), certificates.as_slice()].concat();
-	let transcript_hash = Transcript::digest::<Sha3_256>(transcript).expect("the transcript hashes");
+	let transcript_hash = Transcript::<Sha3_256>::digest(transcript).expect("the transcript hashes");
 	signed_reply_over(server, handshake, &transcript_hash, content_type)
 }
 
@@ -1588,7 +1588,7 @@ pub fn server_finished_selecting(
 /// `attrs` and the certificate of `server`.
 #[cfg(feature = "transport-cms")]
 pub fn signed_server_finished(server: &HandshakeCertificate, transcript: &[u8], attrs: Attributes) -> SignedData {
-	let transcript_hash = Transcript::digest::<Sha3_256>(transcript).expect("the transcript hashes");
+	let transcript_hash = Transcript::<Sha3_256>::digest(transcript).expect("the transcript hashes");
 	let signed = signed_finished(FinishedRole::Server, &server.signing_key, &transcript_hash, &server.certificate);
 	let signed = with_unsigned_attrs(signed, |_| attrs.into_vec());
 	with_certificate_set(signed, Some(TestCertificate::set_of([server.certificate.to_owned()])))

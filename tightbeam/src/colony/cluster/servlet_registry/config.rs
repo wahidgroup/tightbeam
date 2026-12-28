@@ -97,21 +97,21 @@ impl ClusterConfig {
 	///   the one beside it.
 	pub(crate) fn servlet_slate(
 		&self,
-		servlets: impl AsRef<[ServletInfo]>,
+		servlets: impl IntoIterator<Item = ServletInfo>,
 		hive_addr: &SharedId,
 	) -> Result<HiveSlate, ClusterError> {
-		let servlets = servlets.as_ref();
-		let mut entries = Vec::with_capacity(servlets.len());
+		let servlets = servlets.into_iter();
+		let mut entries = Vec::with_capacity(servlets.size_hint().0);
 		for info in servlets {
-			if !self.namespace.locator_matches(info) {
-				return Err(ClusterError::InvalidAddress(info.address.clone()));
+			if !self.namespace.locator_matches(&info) {
+				return Err(ClusterError::InvalidAddress(info.address));
 			}
 
 			let route = LocalRoute {
 				address: Arc::from(info.address.as_slice()),
 				servlet_type: Arc::from(info.servlet_id.type_canonical_bytes().as_slice()),
 				hive_id: Arc::clone(hive_addr),
-				signer: info.signer.clone(),
+				signer: info.signer,
 			};
 
 			let PheromoneConfig { initial_pheromone, abandonment_limit, .. } = self.pheromone;

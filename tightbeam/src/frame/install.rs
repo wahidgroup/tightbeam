@@ -19,9 +19,9 @@ use crate::version::GatedField;
 use crate::TightBeamError;
 
 #[cfg(feature = "digest")]
-use super::FrameIntegrityScaffold;
+use super::{FrameIntegrityScaffold, HeldOctets};
 #[cfg(feature = "digest")]
-use crate::der::{Encode, Writer};
+use crate::der::Writer;
 
 /// The steps of a frame built by hand, in the order they run.
 ///
@@ -237,10 +237,11 @@ impl Frame {
 		Ok(self)
 	}
 
-	/// Feed the preimage of the Frame Integrity digest, which covers the
-	/// version and the metadata, to `sink`, part by part and in order, for a
-	/// caller that hashes outside this crate. The parts encode into `sink`
-	/// with no buffer between the two.
+	/// Feed the preimage of the Frame Integrity digest to `sink`, part by part
+	/// and in order, for a caller that hashes outside this crate.
+	///
+	/// The preimage is the DER that [`crate::encode`] writes for the version
+	/// and the metadata, which [`Frame::verify_frame_integrity`] digests.
 	///
 	/// # Errors
 	///
@@ -248,7 +249,7 @@ impl Frame {
 	#[cfg(feature = "digest")]
 	pub fn witness_preimage(&self, sink: impl FnMut(&[u8])) -> Result<()> {
 		let scaffold = FrameIntegrityScaffold { version: &self.version, metadata: &self.metadata };
-		Ok(scaffold.encode(&mut SinkWriter(sink))?)
+		Ok(scaffold.encode_arranged(&mut SinkWriter(sink))?)
 	}
 
 	/// Install the Frame Integrity digest, hashed over the preimage that
@@ -300,6 +301,9 @@ mod tests {
 	use crate::crypto::commitment::CommitmentSalt;
 	use crate::crypto::hash::{Digest, DigestInfoExt, Sha3_256};
 	use crate::der::asn1::{Any, OctetString};
+	use crate::der::oid::AssociatedOid;
+	use crate::der::Tag;
+	use crate::spki::AlgorithmIdentifier;
 	use crate::testing::fixtures::TestIdentity;
 	use crate::testing::{TestFrame, TestResult};
 	use crate::{encode, tb_cases, Frame, Opaque, TightBeamError};
@@ -462,6 +466,25 @@ mod tests {
 		let witness = DigestInfo::of_hasher(witness)?;
 		let frame = frame.with_frame_integrity(witness)?;
 		assert_eq!(encode(&frame)?, encode(&built)?);
+		Ok(())
+	}
+
+	/// A witness over the preimage verifies when a value of the metadata
+	/// carries a SET out of DER order, because the preimage is the encoding
+	/// that the verify arranges.
+	#[test]
+	fn a_witness_over_a_set_out_of_der_order_verifies() -> TestResult {
+		// Two one-octet OCTET STRINGs, the greater first.
+		let descending = [0x04, 0x01, 0x02, 0x04, 0x01, 0x01];
+		let parameters = Any::new(Tag::Set, descending)?;
+		let algorithm = AlgorithmIdentifier { oid: Sha3_256::OID, parameters: Some(parameters) };
+		let commitment = DigestInfo { algorithm, digest: OctetString::new([0u8; 32])? };
+		let frame = structural(Version::V1)?.with_message_integrity(commitment)?;
+		let mut witness = Sha3_256::new();
+		frame.witness_preimage(|part| witness.update(part))?;
+
+		let frame = frame.with_frame_integrity(DigestInfo::of_hasher(witness)?)?;
+		assert!(frame.verify_frame_integrity::<Sha3_256>()?);
 		Ok(())
 	}
 

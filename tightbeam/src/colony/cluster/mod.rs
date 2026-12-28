@@ -106,7 +106,7 @@ use crate::transport::{Protocol, TightBeamAddress, TransportEncryptionConfig};
 use crate::urn::{Urn, UrnValidationError};
 use crate::TightBeamError;
 
-use super::protocol::ServletAddressUpdate;
+use super::protocol::ServletInfo;
 use super::urn::{ColonyNamespace, ColonyResource, ServletTypeKey};
 
 pub(crate) const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 5;
@@ -389,22 +389,6 @@ impl ClusterTlsConfig {
 	/// which a control frame names as its audience.
 	pub(crate) fn audience(&self) -> &SignerIdentifier {
 		self.identity.signer_identifier()
-	}
-
-	/// Refuses a control frame whose `audience` names another gateway than
-	/// this one. A hive or a relaying peer names the [`Self::audience`] of the
-	/// gateway that it dialed, so a frame signed for one gateway applies at
-	/// that gateway alone.
-	///
-	/// # Errors
-	///
-	/// - [`ClusterError::AudienceMismatch`] -- `audience` names another gateway.
-	pub(crate) fn refuse_other_audience(&self, audience: &SignerIdentifier) -> Result<(), ClusterError> {
-		if audience != self.audience() {
-			return Err(ClusterError::AudienceMismatch);
-		}
-
-		Ok(())
 	}
 
 	/// The encryption config the colony and edge listeners share, so an edge
@@ -814,8 +798,9 @@ impl ClusterConfig {
 		Ok(Some(parsed?))
 	}
 
-	/// Parse the hive identity, the added entries, and the removed instance
-	/// locators, whole, so the registry applies all of the delta or none of it.
+	/// Parse the identity `hive_id` of an updated hive, its `added` entries,
+	/// and the locators of the instances it `removed`, whole, so the registry
+	/// applies all of the delta or none of it.
 	///
 	/// # Errors
 	///
@@ -824,16 +809,19 @@ impl ClusterConfig {
 	/// - [`ClusterError::InvalidAddress`] -- an added locator names an address other than the one beside it.
 	pub(crate) fn parse_address_update<'a>(
 		&self,
-		update: &'a ServletAddressUpdate,
+		hive_id: &Urn<'_>,
+		added: impl IntoIterator<Item = ServletInfo>,
+		removed: &'a (impl AsRef<[Urn<'static>]> + ?Sized),
 	) -> Result<ParsedAddressUpdate<'a>, ClusterError> {
-		let hive = self.namespace.validate(&update.hive_id).map_err(ClusterError::InvalidUrn)?;
+		let hive = self.namespace.validate(hive_id).map_err(ClusterError::InvalidUrn)?;
 		let ColonyResource::Hive { addr } = hive else {
 			let named = UrnValidationError::InvalidFormat { field: "resource-type", pattern: None };
 			return Err(ClusterError::InvalidUrn(named));
 		};
 
-		let mut removed = Vec::with_capacity(update.removed.len());
-		for urn in &update.removed {
+		let removed_urns = removed.as_ref();
+		let mut removed = Vec::with_capacity(removed_urns.len());
+		for urn in removed_urns {
 			let resource = self.namespace.validate(urn).map_err(ClusterError::InvalidUrn)?;
 			let ColonyResource::Servlet { instance: Some(locator), .. } = resource else {
 				return Err(ClusterError::InvalidUrn(UrnValidationError::RequiredFieldMissing("instance")));
@@ -843,7 +831,7 @@ impl ClusterConfig {
 		}
 
 		let hive_id: Arc<[u8]> = Arc::from(addr.decoded().as_ref());
-		let added = self.servlet_slate(&update.added, &hive_id)?;
+		let added = self.servlet_slate(added, &hive_id)?;
 		Ok((added, removed))
 	}
 
@@ -1147,7 +1135,7 @@ pub trait ClusterHeartbeat: Cluster {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::colony::protocol::ServletInfo;
+	use crate::colony::protocol::{ServletAddressUpdate, ServletInfo};
 	use crate::colony::urn::ColonyNamespace;
 	use crate::crypto::profiles::DefaultCryptoProvider;
 	use crate::crypto::x509::error::CertificateValidationError::ExcludedKeyPurpose;
@@ -1273,7 +1261,7 @@ mod tests {
 			gateway: config.tls.audience().clone(),
 		};
 
-		let (slate, removed) = config.parse_address_update(&update)?;
+		let (slate, removed) = config.parse_address_update(&update.hive_id, update.added, &update.removed)?;
 
 		let hive: &[u8] = slate.hive_id().as_ref();
 		let removed: Vec<&[u8]> = removed.iter().map(AsRef::as_ref).collect();

@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 
 use super::EncryptionConfig;
 use crate::crypto::profiles::CryptoProvider;
+use crate::transport::error::TransportError;
 use crate::transport::handshake::HandshakeProtocolKind;
 use crate::transport::TransportResult;
 
@@ -21,8 +22,6 @@ use super::Arc;
 use crate::clock::Clock;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::crypto::x509::utils::ValidityClock;
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-use crate::transport::error::TransportError;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 use crate::transport::handshake::negotiation::RunnableProfile;
 #[cfg(feature = "transport-cms")]
@@ -71,10 +70,23 @@ impl<P: CryptoProvider> DialableEncryption<P> {
 	/// - [`TransportError::HandshakeError`] -- an identity names a key purpose
 	///   other than its role's, or its extended key usage fails to decode.
 	pub fn new(encryption: EncryptionConfig<P>) -> TransportResult<Self> {
-		encryption.check_dial_permitted()?;
-		#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-		encryption.admit_own_identities().map_err(HandshakeError::from)?;
-		Ok(Self(encryption))
+		Self::admit(encryption).map_err(|(refusal, _refused)| refusal)
+	}
+
+	/// Checks `encryption` as [`Self::new`] does, and hands it back beside
+	/// the refusal, so a caller that keeps a refused provisioning moves it.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::new`], with `encryption`.
+	// The refusal hands back the provisioning that the caller moved in, so the
+	// error is the size of the input.
+	#[allow(clippy::result_large_err)]
+	pub(crate) fn admit(encryption: EncryptionConfig<P>) -> Result<Self, (TransportError, EncryptionConfig<P>)> {
+		match encryption.check_dialable() {
+			Ok(()) => Ok(Self(encryption)),
+			Err(refusal) => Err((refusal, encryption)),
+		}
 	}
 
 	/// Names cleartext as a choice, with no peer authority and no encryption.

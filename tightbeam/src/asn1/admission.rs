@@ -34,6 +34,10 @@
 //! order with [`DerAdmission::arrange`], and the IMPLICIT SET OF fields that
 //! only its schema names with [`DerAdmission::arrange_fields`].
 //!
+//! [`DerAdmission::is_arranged`] reads in place whether the arrangement
+//! leaves a run as it is, so a digest streams an encoding that needs no
+//! arrangement.
+//!
 //! # Arrival
 //!
 //! Each reader of peer CMS below holds its decoded value to the octets it
@@ -89,7 +93,7 @@
 //! [`Frame::decode_message`]: crate::Frame::decode_message
 
 #[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
+use alloc::vec;
 
 use core::cmp::Ordering;
 
@@ -286,9 +290,39 @@ impl DerAdmission {
 		Ok(())
 	}
 
-	/// Write the contents octets of `value` to `writer` in DER order: every
-	/// universal SET, as [`Self::arrange`] puts it, and the elements of each
-	/// field whose tag is one of `sets`, as [`Self::arrange_fields`] puts them.
+	/// Whether, for each element of `fields` (a run of DER elements) whose tag
+	/// is one of `sets`, the elements of its contents are in the DER order that
+	/// [`Self::arrange_fields`] puts them in, read in place.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Element::first`], for each element read.
+	pub(crate) fn fields_in_order(fields: &[u8], sets: &[Tag]) -> DerResult<bool> {
+		for element in Run(fields) {
+			let element = element?;
+			if sets.contains(&element.tag) && !Element::is_sorted_run(element.contents())? {
+				return Ok(false);
+			}
+		}
+
+		Ok(true)
+	}
+
+	/// Put `contents`, the contents octets of one value, in DER order, in
+	/// place: every universal SET, as [`Self::arrange`] puts it, and the
+	/// elements of each field whose tag is one of `sets`, as
+	/// [`Self::arrange_fields`] puts them.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::arrange`].
+	pub(crate) fn arrange_contents(contents: &mut [u8], sets: &[Tag]) -> DerResult<()> {
+		Self::arrange(contents)?;
+		Self::arrange_fields(contents, sets)
+	}
+
+	/// Write the contents octets of `value` to `writer` in the DER order that
+	/// [`Self::arrange_contents`] puts them in.
 	///
 	/// The contents pass through one buffer of their length.
 	///
@@ -306,8 +340,7 @@ impl DerAdmission {
 		let written = contents_writer.finish()?.len();
 		contents.truncate(written);
 
-		Self::arrange(&mut contents)?;
-		Self::arrange_fields(&mut contents, sets)?;
+		Self::arrange_contents(&mut contents, sets)?;
 		writer.write(&contents)
 	}
 
@@ -340,6 +373,54 @@ impl DerAdmission {
 		}
 
 		Ok(moved)
+	}
+
+	/// Whether [`Self::arrange`] leaves `der`, a run of DER elements, as it
+	/// is. The check reads `der` in place, header by header, as one pass of
+	/// the arrangement reads it.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::arrange`], where it refuses `der` before it moves an element.
+	#[cfg(any(feature = "digest", feature = "colony-wire"))]
+	pub(crate) fn is_arranged(der: &[u8]) -> DerResult<bool> {
+		let mut at = 0usize;
+		while let Some(rest) = der.get(at..).filter(|rest| !rest.is_empty()) {
+			let element = Element::first(rest)?;
+			if element.tag == Tag::Set && !Element::is_sorted_run(element.contents())? {
+				return Ok(false);
+			}
+
+			let step = if element.tag.is_constructed() {
+				element.header_len
+			} else {
+				element.encoding.len()
+			};
+
+			at = at.checked_add(step).ok_or(ErrorKind::Overflow)?;
+		}
+
+		Ok(true)
+	}
+
+	/// Whether [`Self::arrange`] leaves the element of `tag` around `contents`
+	/// as it is, read in place.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::is_arranged`], for `contents`.
+	#[cfg(any(feature = "digest", feature = "colony-wire"))]
+	pub(crate) fn is_arranged_element(tag: Tag, contents: &[u8]) -> DerResult<bool> {
+		if tag == Tag::Set && !Element::is_sorted_run(contents)? {
+			return Ok(false);
+		}
+
+		// The arrangement steps over the contents of a primitive element.
+		if !tag.is_constructed() {
+			return Ok(true);
+		}
+
+		Self::is_arranged(contents)
 	}
 }
 
@@ -376,7 +457,9 @@ impl<'a> Element<'a> {
 	}
 
 	/// Sort the run of elements that fills `run` by their octets, in place,
-	/// and report whether an element moved. A run in order allocates nothing.
+	/// and report whether an element moved. Each pass rotates the least
+	/// element of the rest of `run` to the front of that rest, so the sort
+	/// allocates nothing.
 	///
 	/// # Errors
 	///
@@ -386,13 +469,41 @@ impl<'a> Element<'a> {
 			return Ok(false);
 		}
 
-		let elements = Run(run).map(|element| element.map(|element| element.encoding));
-		let mut elements = elements.collect::<DerResult<Vec<&[u8]>>>()?;
-		elements.sort_unstable();
+		let mut at = 0usize;
+		while let Some(rest) = run.get_mut(at..) {
+			let Some((least_at, least_len)) = Self::least_of_run(rest)? else {
+				break;
+			};
 
-		let sorted = elements.concat();
-		run.copy_from_slice(&sorted);
+			let end = least_at.checked_add(least_len).ok_or(ErrorKind::Overflow)?;
+			let span = rest.get_mut(..end).ok_or(ErrorKind::Overflow)?;
+			span.rotate_right(least_len);
+
+			at = at.checked_add(least_len).ok_or(ErrorKind::Overflow)?;
+		}
+
 		Ok(true)
+	}
+
+	/// The offset and the length of the least element of `run` by its octets,
+	/// the first of equal ones, or `None` for an empty run.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::first`], for each element of `run`.
+	fn least_of_run(run: &[u8]) -> DerResult<Option<(usize, usize)>> {
+		let mut least: Option<(usize, &[u8])> = None;
+		let mut offset = 0usize;
+		for element in Run(run) {
+			let encoding = element?.encoding;
+			if least.is_none_or(|(_, held)| held > encoding) {
+				least = Some((offset, encoding));
+			}
+
+			offset = offset.checked_add(encoding.len()).ok_or(ErrorKind::Overflow)?;
+		}
+
+		Ok(least.map(|(at, encoding)| (at, encoding.len())))
 	}
 
 	/// Whether the elements of `run` are in octet order.
@@ -618,7 +729,6 @@ mod tests {
 	#[test]
 	fn a_set_out_of_der_order_is_arranged_into_it() -> TestResult {
 		let mut arranged = tlv(Tag::Set, &[0x04, 0x01, 0x02, 0x04, 0x01, 0x01]);
-
 		DerAdmission::arrange(&mut arranged)?;
 		assert_eq!(arranged, tlv(Tag::Set, &[0x04, 0x01, 0x01, 0x04, 0x01, 0x02]));
 		Ok(())
@@ -638,6 +748,105 @@ mod tests {
 		let first_sorted = tlv(Tag::Sequence, &tlv(Tag::Set, &[0x04, 0x01, 0x01, 0x04, 0x01, 0x03]));
 		assert_eq!(nested, tlv(Tag::Set, &[first_sorted, sibling].concat()));
 		Ok(())
+	}
+
+	/// The arrangement moves elements of unequal lengths into DER order.
+	#[test]
+	fn a_set_of_unequal_elements_is_arranged_into_der_order() -> TestResult {
+		let mut arranged = tlv(Tag::Set, &[0x04, 0x02, 0x05, 0x05, 0x04, 0x01, 0x07, 0x04, 0x01, 0x03]);
+		DerAdmission::arrange(&mut arranged)?;
+		assert_eq!(
+			arranged,
+			tlv(Tag::Set, &[0x04, 0x01, 0x03, 0x04, 0x01, 0x07, 0x04, 0x02, 0x05, 0x05])
+		);
+		Ok(())
+	}
+
+	/// A constructed `[number]` around `contents`.
+	fn constructed(number: TagNumber, contents: &[u8]) -> Vec<u8> {
+		tlv(Tag::ContextSpecific { constructed: true, number }, contents)
+	}
+
+	// The field check reads the order of each field it names in place, and
+	// passes a field it does not name: (the fields, whether they are in order).
+	crate::tb_cases! {
+		fn the_named_fields_are_read_for_their_order((fields, in_order): (Vec<u8>, bool)) -> TestResult {
+			let named = Tag::ContextSpecific { constructed: true, number: TagNumber::N0 };
+			assert_eq!(DerAdmission::fields_in_order(&fields, &[named])?, in_order);
+			Ok(())
+		}
+		cases {
+			ascending_in_a_named_field => (constructed(TagNumber::N0, &[0x04, 0x01, 0x01, 0x04, 0x01, 0x02]), true),
+			descending_in_a_named_field => (constructed(TagNumber::N0, &[0x04, 0x01, 0x02, 0x04, 0x01, 0x01]), false),
+			descending_in_another_field => (constructed(TagNumber::N1, &[0x04, 0x01, 0x02, 0x04, 0x01, 0x01]), true),
+		}
+	}
+
+	/// The check that reads whether the arrangement leaves DER as it is.
+	#[cfg(any(feature = "digest", feature = "colony-wire"))]
+	mod arranged {
+		use crate::asn1::admission::fixtures::descending_values;
+
+		use super::*;
+
+		/// Whether [`DerAdmission::arrange`] leaves `der` as it is, or its
+		/// refusal.
+		fn arrangement_of(der: &[u8]) -> DerResult<bool> {
+			let mut arranged = der.to_vec();
+			DerAdmission::arrange(&mut arranged).map(|()| arranged == der)
+		}
+
+		/// A SET OF three values in descending order.
+		fn short_descending_set() -> Vec<u8> {
+			tlv(Tag::Set, &descending_values(3))
+		}
+
+		// The check of a run agrees with the arrangement of it: it reads the
+		// run as arranged where the arrangement leaves it as it is, and
+		// refuses it with the refusal of the arrangement.
+		crate::tb_cases! {
+			fn the_check_of_a_run_agrees_with_the_arrangement(der: Vec<u8>) {
+				assert_eq!(DerAdmission::is_arranged(&der), arrangement_of(&der));
+			}
+			cases {
+				a_set_in_der_order => ascending_set(),
+				a_descending_set => short_descending_set(),
+				/// The check reads a set at any depth, inside sequences and
+				/// tagged elements.
+				a_nested_descending_set => tlv(Tag::Sequence, &constructed(TagNumber::N3, &short_descending_set())),
+				/// The arrangement steps over the contents of an OCTET STRING.
+				a_set_in_an_octet_string => tlv(Tag::OctetString, &short_descending_set()),
+				an_element_past_its_parent => vec![0x30, 0x03, 0x30, 0x05, 0x05, 0x00, 0x05, 0x00],
+			}
+		}
+
+		// The check of one element agrees with the arrangement of its DER:
+		// (its tag, its contents).
+		crate::tb_cases! {
+			fn the_check_of_an_element_agrees_with_the_arrangement((tag, contents): (Tag, Vec<u8>)) {
+				let checked = DerAdmission::is_arranged_element(tag, &contents);
+				assert_eq!(checked, arrangement_of(&tlv(tag, &contents)));
+			}
+			cases {
+				a_set_in_der_order => (Tag::Set, vec![0x04, 0x01, 0x01, 0x04, 0x01, 0x02]),
+				a_descending_set => (Tag::Set, descending_values(3)),
+				a_sequence_around_a_descending_set => (Tag::Sequence, short_descending_set()),
+				/// The arrangement steps over the contents of an OCTET STRING.
+				an_octet_string_around_a_descending_set => (Tag::OctetString, short_descending_set()),
+				/// `der` 0.7 reads no tag number past 30.
+				a_sequence_around_a_tag_number_past_30 => (Tag::Sequence, vec![0x1F, 0x00]),
+			}
+		}
+
+		/// The check agrees with the arrangement on every SET of two SETs of
+		/// two values of [`every_draw`].
+		#[test]
+		fn the_check_agrees_with_the_arrangement_on_every_set_of_sets() {
+			for [first, second, third, fourth] in every_draw::<4>() {
+				let sent = set_of(&[set_of_values(&[first, second]), set_of_values(&[third, fourth])]);
+				assert_eq!(DerAdmission::is_arranged(&sent), arrangement_of(&sent));
+			}
+		}
 	}
 
 	/// Each array of `N` values from 0 to 3, which take two bits each from one
@@ -684,6 +893,10 @@ mod tests {
 	/// The arrangement orders every SET of two one-octet values, and the SET
 	/// order admits it when no value repeats.
 	#[test]
+	#[cfg_attr(
+		miri,
+		ignore = "Miri takes about two hours over the 65 536 cases, and the native run covers each one"
+	)]
 	fn every_set_of_two_is_arranged_and_admitted_without_a_repeat() -> TestResult {
 		for first in 0..=u8::MAX {
 			for second in 0..=u8::MAX {
@@ -790,6 +1003,10 @@ mod tests {
 	/// octet of [`SHORT_INPUT_TAGS`] and a length octet of
 	/// [`SHORT_INPUT_LENGTHS`], which hold each form of a header.
 	#[test]
+	#[cfg_attr(
+		miri,
+		ignore = "Miri takes hours over the 3.5 million walks, and the native run covers each one"
+	)]
 	fn the_walk_refuses_each_child_past_its_parent_on_short_input() {
 		// Bit 6 of an identifier octet marks a constructed encoding (X.690
 		// § 8.1.2.5). A header holds the short form when its tag fits the

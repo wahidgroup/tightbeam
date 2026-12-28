@@ -9,12 +9,15 @@ use crate::asn1::Frame;
 use crate::constants::DEFAULT_HOP_BUDGET;
 use crate::der::asn1::ContextSpecificRef;
 use crate::der::{Encode, EncodeValue, FixedTag, Length, Tag, TagMode, TagNumber, Writer};
+use crate::frame::HeldOctets;
 use crate::policy::TransitStatus;
 use crate::urn::Urn;
 use crate::utils::{decode, encode};
 use crate::wire::{default_field, octets_ref, wire_sequence};
 use crate::{Beamable, TightBeamError};
 
+#[cfg(feature = "colony")]
+use crate::colony::protocol::ArrivedMessage;
 #[cfg(feature = "colony")]
 use crate::der::asn1::OctetStringRef;
 
@@ -52,6 +55,26 @@ pub struct ClusterWorkRequest {
 wire_sequence!(ClusterWorkRequest {
 	servlet_type: plain,
 	payload: octets,
+	hops_remaining: default(DEFAULT_HOP_BUDGET),
+});
+
+/// A [`ClusterWorkRequest`] that the gateway reads in place, with the payload
+/// borrowed from the body of its frame.
+#[cfg(feature = "colony")]
+#[derive(Debug, PartialEq)]
+pub(crate) struct ClusterWorkRequestRef<'a> {
+	/// The target servlet type URN.
+	pub(crate) servlet_type: Urn<'static>,
+	/// The DER bytes of the complete end-to-end frame of the client.
+	pub(crate) payload: OctetStringRef<'a>,
+	/// The count of gateway forwards that remain for this work.
+	pub(crate) hops_remaining: u8,
+}
+
+#[cfg(feature = "colony")]
+wire_sequence!(ClusterWorkRequestRef<'a> {
+	servlet_type: plain,
+	payload: plain,
 	hops_remaining: default(DEFAULT_HOP_BUDGET),
 });
 
@@ -211,9 +234,9 @@ impl<P> FixedTag for LentWork<'_, P> {
 	const TAG: Tag = Tag::Sequence;
 }
 
-/// A frame as the content of an `OCTET STRING`, which encodes the frame into
-/// its writer with no buffer between the two.
-struct FrameOctets<'a>(&'a Frame);
+/// A frame as the content of an `OCTET STRING`, which encodes into its writer
+/// as [`crate::encode`] encodes the frame.
+pub(crate) struct FrameOctets<'a>(pub(crate) &'a Frame);
 
 impl EncodeValue for FrameOctets<'_> {
 	fn value_len(&self) -> crate::der::Result<Length> {
@@ -221,7 +244,7 @@ impl EncodeValue for FrameOctets<'_> {
 	}
 
 	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
-		self.0.encode(writer)
+		self.0.encode_arranged(writer)
 	}
 }
 
@@ -247,6 +270,59 @@ pub struct ClusterWorkResponse {
 }
 
 wire_sequence!(ClusterWorkResponse { status: plain, payload: octets_opt });
+
+/// A [`ClusterWorkResponse`] that the gateway reads in place from the reply
+/// of a peer.
+#[cfg(feature = "colony")]
+#[derive(Debug, PartialEq)]
+pub(crate) struct ClusterWorkResponseRef<'a> {
+	/// The status of the routing and the execution.
+	pub(crate) status: TransitStatus,
+	/// The DER bytes of the complete response frame of the servlet.
+	pub(crate) payload: Option<OctetStringRef<'a>>,
+}
+
+#[cfg(feature = "colony")]
+wire_sequence!(ClusterWorkResponseRef<'a> { status: plain, payload: plain });
+
+#[cfg(feature = "colony")]
+impl<'a> ArrivedMessage<'a> for ClusterWorkResponseRef<'a> {
+	type Owned = ClusterWorkResponse;
+}
+
+/// The `Ok` [`ClusterWorkResponse`] of a servlet's reply frame, which encodes
+/// the frame into the payload in place of its encoded bytes.
+///
+/// It encodes the layout that `wire_sequence!` gives the owned response.
+#[cfg(feature = "colony")]
+pub(crate) struct LentWorkResponse<'a> {
+	reply: FrameOctets<'a>,
+}
+
+#[cfg(feature = "colony")]
+impl<'a> LentWorkResponse<'a> {
+	/// The `Ok` response that carries `reply`, the frame a servlet answered.
+	pub(crate) fn served(reply: &'a Frame) -> Self {
+		Self { reply: FrameOctets(reply) }
+	}
+}
+
+#[cfg(feature = "colony")]
+impl EncodeValue for LentWorkResponse<'_> {
+	fn value_len(&self) -> crate::der::Result<Length> {
+		TransitStatus::Ok.encoded_len()? + self.reply.encoded_len()?
+	}
+
+	fn encode_value(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		TransitStatus::Ok.encode(writer)?;
+		self.reply.encode(writer)
+	}
+}
+
+#[cfg(feature = "colony")]
+impl FixedTag for LentWorkResponse<'_> {
+	const TAG: Tag = Tag::Sequence;
+}
 
 impl ClusterWorkResponse {
 	/// Creates a successful response that carries the servlet's encoded

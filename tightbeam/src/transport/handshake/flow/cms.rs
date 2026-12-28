@@ -100,9 +100,9 @@ pub struct CmsClientSettings {
 }
 
 /// What a CMS client keeps from its opening to read the reply against.
-pub struct CmsOpening {
+pub struct CmsOpening<P: HandshakeProvider> {
 	/// The transcript, open over the opening as it was sent.
-	transcript: Transcript,
+	transcript: Transcript<P::Digest>,
 	/// The key-agreement certificate the opening sealed to.
 	server: PinnedKeyAgreement,
 }
@@ -250,7 +250,7 @@ impl<T> ReceivedAttribute<T> {
 impl<P: HandshakeProvider> ClientLegs<P> for Cms {
 	type Settings = CmsClientSettings;
 	type Trust = ProvisionedTrust;
-	type Opening = CmsOpening;
+	type Opening = CmsOpening<P>;
 	type Pending = Box<CmsPending<P>>;
 
 	fn identity(settings: &Self::Settings) -> Option<&SigningIdentity> {
@@ -303,12 +303,11 @@ impl<P: HandshakeProvider> ClientLegs<P> for Cms {
 
 		// 5. Encode the opening once, so the transcript binds the bytes sent.
 		let opening = WireDer::new(sealed)?;
-		let mut transcript = Transcript::new();
+		let mut transcript = Transcript::<P::Digest>::new();
 		transcript.append(opening.der())?;
 
 		let message = HandshakeMessage::AuthEnvelopedData(Box::new(opening));
 		let opening = CmsOpening { transcript, server };
-
 		// The two secrets wait in the phase for the reply, and they cross the
 		// receipt approval in the orchestrator. They are boxed, so each of
 		// those moves copies a pointer.
@@ -335,12 +334,13 @@ impl<P: HandshakeProvider> ClientLegs<P> for Cms {
 		let received_transport = ReceivedAttribute::<TransportAccept>::extract(finished)?;
 		let (transport_accept, transport_accept_bytes) = received_transport.map(ReceivedAttribute::into_parts).unzip();
 		let (server_ephemeral, server_ephemeral_bytes) = ReplyAttribute::extract(finished)?;
-		let received_artifact = ReceivedAttribute::<Signed<SignedData>>::extract(finished)?;
-		let receipt = received_artifact.map(|received| received.into_parts().0);
+		let receipt = finished.find_unsigned_attr(<Signed<SignedData> as AttributePayload>::OID)?;
+		let receipt = receipt.map(|attribute| attribute.decode::<Signed<SignedData>>()).transpose()?;
 
-		// 3. Build the path the Finished's signer presents, parsed from the bytes it arrived as.
+		// 3. Take the path the Finished's signer presents out of the reply,
+		//    parsed from the bytes it arrived as.
 		let presented = reply.signer_path()?;
-		let (signing, certificates) = presented.ok_or(HandshakeError::MissingServerCertificate)?;
+		let presented = presented.ok_or(HandshakeError::MissingServerCertificate)?;
 
 		// 4. Append the received encodings and seal the transcript. A tampered
 		//    attribute, a reordered `SET OF`, or a certificate swapped for one
@@ -350,13 +350,14 @@ impl<P: HandshakeProvider> ClientLegs<P> for Cms {
 			security_accept: security_accept_bytes,
 			transport_accept: transport_accept_bytes,
 			server_ephemeral: server_ephemeral_bytes,
-			certificates,
+			certificates: presented.certificates(),
 		};
 
 		transcript.append_server_finished(legs)?;
-		let transcript_hash = transcript.seal::<P::Digest>()?;
+		let transcript_hash = transcript.seal()?;
 
 		// 5. Return the facts of the reply, with the share in its carrier until the signature verifies.
+		let (signing, reply) = presented.into_parts();
 		Ok(ReplyIntake {
 			server: CmsNamedServer { signing, key_agreement: server },
 			security_accept,
@@ -366,7 +367,7 @@ impl<P: HandshakeProvider> ClientLegs<P> for Cms {
 			client_cert_required: false,
 			transcript_hash,
 			salt: Salt::transcript_hash(),
-			reply: reply.into_value(),
+			reply,
 		})
 	}
 
@@ -403,11 +404,11 @@ impl<P: HandshakeProvider> ClientAgreement<P> for Box<CmsPending<P>> {
 pub struct CmsServerSettings;
 
 /// A decoded opening that awaits the static open.
-pub struct CmsSealed {
+pub struct CmsSealed<P: HandshakeProvider> {
 	/// The opening, whose `KEMRecipientInfo` wraps the content key.
 	opening: WireDer<AuthEnvelopedData>,
 	/// The transcript, open over the opening as it arrived.
-	transcript: Transcript,
+	transcript: Transcript<P::Digest>,
 }
 
 /// What a CMS server holds from the static open to its Finished.
@@ -417,7 +418,7 @@ pub struct CmsOpened<P: HandshakeProvider> {
 	/// The client's share `R`, parsed once at the open.
 	client_ephemeral: OpenedShare<ClientShare<P>>,
 	/// The transcript, open over the opening.
-	transcript: Transcript,
+	transcript: Transcript<P::Digest>,
 }
 
 /// A server Finished that awaits its signature and its receipt.
@@ -436,7 +437,7 @@ pub struct CmsReplyDraft {
 impl<P: HandshakeProvider> ServerLegs<P> for Cms {
 	type Settings = CmsServerSettings;
 	type Identity = CmsIdentityPair<P::Kem>;
-	type Sealed = CmsSealed;
+	type Sealed = CmsSealed<P>;
 	type Opened = Box<CmsOpened<P>>;
 	type Draft = CmsReplyDraft;
 
@@ -446,7 +447,7 @@ impl<P: HandshakeProvider> ServerLegs<P> for Cms {
 	) -> Result<OpeningIntake<Self, P>, HandshakeError> {
 		// 1. Open the transcript over the opening as it arrived.
 		let opening = opening.auth_enveloped()?;
-		let mut transcript = Transcript::new();
+		let mut transcript = Transcript::<P::Digest>::new();
 		transcript.append(opening.der())?;
 
 		// 2. Refuse an abort alert before any negotiation or key agreement runs.
@@ -519,9 +520,10 @@ impl<P: HandshakeProvider> ServerLegs<P> for Cms {
 			server_ephemeral: server_ephemeral.transcript_bytes()?,
 			certificates: presented.field(),
 		};
+
 		opened.transcript.append_server_finished(legs)?;
 
-		let transcript_hash = opened.transcript.seal::<P::Digest>()?;
+		let transcript_hash = opened.transcript.seal()?;
 
 		// 3. Draft the Finished's SignerInfo, which names the digest the server
 		//    signs. The Finished carries its own copy of the certificates,
@@ -1166,7 +1168,7 @@ mod tests {
 		let ephemeral = ephemeral.ok_or("the server Finished carries its ephemeral")?;
 		let ephemeral = HandshakeAttribute::transcript_bytes(&ephemeral.decode::<OriginatorPublicKey>()?)?;
 		let certificates = certificates_field([identity.signing.to_owned()]);
-		let expected = Transcript::digest::<Sha3_256>([sent, accept, ephemeral, certificates].concat())?;
+		let expected = Transcript::<Sha3_256>::digest([sent, accept, ephemeral, certificates].concat())?;
 		let server_content = FinishedRole::Server.content::<Sha3_256>(&expected, &identity.signing)?;
 		assert_eq!(content, server_content);
 		Ok(())

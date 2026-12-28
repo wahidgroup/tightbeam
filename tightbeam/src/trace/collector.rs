@@ -24,8 +24,12 @@ use crate::clock::SystemClock;
 use crate::clock::UnixMillis;
 #[cfg(feature = "instrument")]
 use crate::clock::{Clock, MonotonicInstant, UnixMillis};
+#[cfg(all(pooled_mux, feature = "instrument"))]
+use crate::crypto::hash::DigestWriter;
 #[cfg(feature = "instrument")]
 use crate::crypto::hash::{Digest, Sha3_256};
+#[cfg(all(pooled_mux, feature = "instrument"))]
+use crate::der::Encode;
 #[cfg(any(test, feature = "testing"))]
 use crate::error::TightBeamError;
 #[cfg(feature = "instrument")]
@@ -1421,7 +1425,7 @@ impl TraceCollector {
 	/// writes one with every flag clear. The event API sets
 	/// [`TbEvent::FROM_EVENT_API`] through it, in every build.
 	#[cfg(feature = "instrument")]
-	fn write_record<E: AsRef<[u8]>>(
+	fn write_record<E: EventEvidence>(
 		&self,
 		urn: Urn<'static>,
 		label: impl FnOnce() -> Option<Cow<'static, str>>,
@@ -1443,7 +1447,7 @@ impl TraceCollector {
 	///   the sink refuses costs no allocation.
 	#[cfg(feature = "instrument")]
 	#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
-	fn event_record<E: AsRef<[u8]>>(
+	fn event_record<E: EventEvidence>(
 		&self,
 		urn: Urn<'static>,
 		label: impl FnOnce() -> Option<Cow<'static, str>>,
@@ -1461,7 +1465,7 @@ impl TraceCollector {
 		let label = label();
 
 		let payload_hash = if cfg.enable_payloads {
-			evidence().map(hash_payload)
+			evidence().and_then(|evidence| evidence.payload_hash())
 		} else {
 			None
 		};
@@ -1500,7 +1504,7 @@ impl TraceCollector {
 	/// - The event API is the one caller, so the record of `urn` carries [`TbEvent::FROM_EVENT_API`].
 	/// - The origin record has every flag clear.
 	#[cfg(feature = "instrument")]
-	fn emit_stamped<E: AsRef<[u8]>>(
+	fn emit_stamped<E: EventEvidence>(
 		&self,
 		urn: Urn<'static>,
 		label: impl FnOnce() -> Option<Cow<'static, str>>,
@@ -1683,6 +1687,32 @@ impl TraceCollector {
 		self.emit_rendered_event(event, || label, value, evidence)
 	}
 
+	/// Dual-writes `event` with `value` and the DER of the value that
+	/// `evidence` lends as its payload, as
+	/// [`Self::emit_event_with_value_and_rendered_evidence`] writes rendered
+	/// octets.
+	///
+	/// The encode streams into the payload hash, so no buffer holds the DER. A
+	/// value that does not encode names no one, so its event carries no hash.
+	///
+	/// # Errors
+	///
+	/// - The injected error, when the runtime fault model injects a fault at `event`.
+	#[cfg(all(pooled_mux, feature = "instrument"))]
+	pub(crate) fn emit_event_with_value_and_encoded_evidence<'e, V, T>(
+		&self,
+		event: Urn<'static>,
+		label: impl Into<Cow<'static, str>>,
+		value: V,
+		evidence: impl FnOnce() -> Option<&'e T>,
+	) -> Result<(), crate::TightBeamError>
+	where
+		V: Into<EventValue>,
+		T: Encode + 'e,
+	{
+		self.emit_rendered_event(event, || label, value, || evidence().map(EncodedEvidence))
+	}
+
 	/// Dual-writes `event` with `value`, and with the label that `label`
 	/// renders, as [`Self::emit_event_with_value`] writes a label in hand.
 	///
@@ -1732,7 +1762,7 @@ impl TraceCollector {
 	where
 		V: Into<EventValue>,
 		L: Into<Cow<'static, str>>,
-		E: AsRef<[u8]>,
+		E: EventEvidence,
 	{
 		self.emit_tagged_event(event, &[], label, value, evidence)
 	}
@@ -1756,7 +1786,7 @@ impl TraceCollector {
 	where
 		V: Into<EventValue>,
 		L: Into<Cow<'static, str>>,
-		E: AsRef<[u8]>,
+		E: EventEvidence,
 	{
 		self.dual_write(event, tags, value, || Some(label().into()), evidence)
 	}
@@ -1780,7 +1810,7 @@ impl TraceCollector {
 	) -> Result<(), crate::TightBeamError>
 	where
 		V: Into<EventValue>,
-		E: AsRef<[u8]>,
+		E: EventEvidence,
 	{
 		#[cfg(feature = "testing")]
 		self.assert_dual_write(&event, tags, value)?;
@@ -1994,6 +2024,45 @@ fn hash_payload(payload: impl AsRef<[u8]>) -> [u8; 32] {
 	let mut arr = [0u8; 32];
 	arr.copy_from_slice(&out);
 	arr
+}
+
+/// The payload of an event, which the trace records as its SHA3-256 hash.
+///
+/// Octets hash as they are, and the DER of a value streams into the hasher
+/// as it encodes.
+#[cfg(any(feature = "instrument", feature = "colony"))]
+#[cfg_attr(any(test, feature = "testing-fdr"), visibility::make(pub), doc(hidden))]
+pub(crate) trait EventEvidence {
+	/// The SHA3-256 hash of the payload, or `None` for a payload that does
+	/// not render.
+	#[cfg(feature = "instrument")]
+	fn payload_hash(&self) -> Option<[u8; 32]>;
+}
+
+#[cfg(any(feature = "instrument", feature = "colony"))]
+impl<T: AsRef<[u8]>> EventEvidence for T {
+	#[cfg(feature = "instrument")]
+	fn payload_hash(&self) -> Option<[u8; 32]> {
+		Some(hash_payload(self))
+	}
+}
+
+/// The DER of a value as the payload of an event. Its encode streams into
+/// the hasher, so no buffer holds the DER.
+#[cfg(all(pooled_mux, feature = "instrument"))]
+struct EncodedEvidence<'a, T>(&'a T);
+
+#[cfg(all(pooled_mux, feature = "instrument"))]
+impl<T: Encode> EventEvidence for EncodedEvidence<'_, T> {
+	/// A value that does not encode names no one, so it renders no hash.
+	fn payload_hash(&self) -> Option<[u8; 32]> {
+		let mut writer = DigestWriter(Sha3_256::new());
+		self.0.encode(&mut writer).ok()?;
+
+		let mut hash = [0u8; 32];
+		hash.copy_from_slice(&writer.0.finalize());
+		Some(hash)
+	}
 }
 
 /// How the peer of a scenario answered one request, as the client saw it.
@@ -2675,6 +2744,25 @@ mod tests {
 		use crate::instrumentation::TbInstrumentationConfig;
 		use crate::testing::fixtures::TestTrace;
 		use crate::testing::TestResult;
+
+		#[cfg(pooled_mux)]
+		use super::super::{EncodedEvidence, EventEvidence};
+		#[cfg(pooled_mux)]
+		use crate::der::asn1::OctetString;
+		#[cfg(pooled_mux)]
+		use crate::der::Encode;
+
+		/// The hash of an encoded value is the hash of its DER, so the event
+		/// records what an event that carries the DER records.
+		#[cfg(pooled_mux)]
+		#[test]
+		fn an_encoded_value_hashes_as_its_der() -> TestResult {
+			let value = OctetString::new([7u8; 4])?;
+			let der = value.to_der()?;
+
+			assert_eq!(EncodedEvidence(&value).payload_hash(), der.payload_hash());
+			Ok(())
+		}
 
 		// A trace whose config keeps payloads renders the evidence of an emit,
 		// and a trace whose config drops them renders nothing.

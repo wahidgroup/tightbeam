@@ -14,9 +14,14 @@ use crate::spki::AlgorithmIdentifierOwned;
 use crate::wire::wire_sequence;
 
 #[cfg(feature = "aead")]
-use crate::der::asn1::{AnyRef, OctetStringRef};
+use crate::der::asn1::OctetStringRef;
+#[cfg(feature = "aead")]
+use crate::der::{Decode, Encode, Length, Reader, Writer};
 #[cfg(feature = "aead")]
 use crate::spki::AlgorithmIdentifierRef;
+
+#[cfg(all(feature = "hpke", feature = "signature"))]
+use crate::asn1::admission::Comparing;
 
 /// `AuthEnvelopedData` ([RFC 5083 §2.1][rfc5083-2.1]): a content encrypted
 /// under an authenticated cipher for one or more recipients.
@@ -121,7 +126,7 @@ pub(crate) struct KemRecipientInfoRef<'a> {
 	/// The syntax version, which RFC 9629 §3 sets to 0.
 	pub(crate) version: CmsVersion,
 	/// The `RecipientIdentifier` element.
-	pub(crate) rid: AnyRef<'a>,
+	pub(crate) rid: ArrivedElement<'a>,
 	/// The KEM and its parameters.
 	pub(crate) kem: AlgorithmIdentifierRef<'a>,
 	/// The ciphertext the KEM's `Encapsulate` produced.
@@ -137,6 +142,62 @@ pub(crate) struct KemRecipientInfoRef<'a> {
 	pub(crate) wrap: AlgorithmIdentifierRef<'a>,
 	/// The wrapped content key.
 	pub(crate) encrypted_key: OctetStringRef<'a>,
+}
+
+/// One DER element of any tag, borrowed as the TLV it arrived as.
+///
+/// A reader compares the element with the DER of a value it holds, and
+/// decodes the element only when the two differ.
+#[cfg(feature = "aead")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ArrivedElement<'a>(&'a [u8]);
+
+#[cfg(all(feature = "hpke", feature = "signature"))]
+impl<'a> ArrivedElement<'a> {
+	/// The DER of the element, its tag and length included.
+	#[cfg(feature = "colony")]
+	pub(crate) fn as_der(&self) -> &'a [u8] {
+		self.0
+	}
+
+	/// The `T` that the element is the DER of.
+	///
+	/// # Errors
+	///
+	/// - [`crate::der::Error`] -- the element is no DER of a `T`.
+	pub(crate) fn decode_as<T: Decode<'a>>(&self) -> crate::der::Result<T> {
+		T::from_der(self.0)
+	}
+
+	/// Whether the element is the DER that `value` encodes, compared as it
+	/// writes.
+	///
+	/// # Errors
+	///
+	/// - The encode error of `value`.
+	pub(crate) fn is_encoding_of(&self, value: &impl Encode) -> crate::der::Result<bool> {
+		Comparing::is_written_by(self.0, |writer| value.encode(writer))
+	}
+}
+
+/// The element reads as the next TLV of the reader, of any tag.
+#[cfg(feature = "aead")]
+impl<'a> Decode<'a> for ArrivedElement<'a> {
+	fn decode<R: Reader<'a>>(reader: &mut R) -> crate::der::Result<Self> {
+		reader.tlv_bytes().map(Self)
+	}
+}
+
+/// The element encodes as the TLV it arrived as.
+#[cfg(feature = "aead")]
+impl Encode for ArrivedElement<'_> {
+	fn encoded_len(&self) -> crate::der::Result<Length> {
+		Length::try_from(self.0.len())
+	}
+
+	fn encode(&self, writer: &mut impl Writer) -> crate::der::Result<()> {
+		writer.write(self.0)
+	}
 }
 
 /// `CMSORIforKEMOtherInfo` ([RFC 9629 §5][rfc9629-5]): the `info` the KDF of
