@@ -31,6 +31,10 @@ mod instrumentation;
 #[cfg(all(feature = "full", feature = "testing"))]
 mod tightbeam_core;
 
+// The bundle codec against the bundles of another implementation.
+#[cfg(feature = "bundle")]
+mod bundle;
+
 // The transport tests.
 #[cfg(feature = "transport")]
 mod transport;

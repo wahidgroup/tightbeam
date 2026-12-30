@@ -144,6 +144,9 @@ mod docs_transport {}
 #[cfg(doctest)]
 #[doc = include_str!("../../docs/handshake.md")]
 mod docs_handshake {}
+#[cfg(all(doctest, feature = "bundle"))]
+#[doc = include_str!("../../docs/bundle.md")]
+mod docs_bundle {}
 #[cfg(doctest)]
 #[doc = include_str!("../../docs/colony.md")]
 mod docs_colony {}
@@ -181,6 +184,8 @@ pub mod utils;
 
 #[cfg(feature = "builder")]
 pub mod builder;
+#[cfg(feature = "bundle")]
+pub mod bundle;
 #[cfg(feature = "colony-wire")]
 pub mod colony;
 #[cfg(feature = "compress")]

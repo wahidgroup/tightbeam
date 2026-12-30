@@ -81,6 +81,7 @@ visibility = { workspace = true, optional = true }
 # `make test-all` runs both.
 tightbeam-rs = { path = ".", features = [
 	"full",
+	"bundle",
 	"zstd",
 	"testing",
 	"testing-csp",
@@ -148,6 +149,7 @@ crypto = ["random", "dep:crypto-common", "dep:subtle", "zeroize"]
 builder = ["x509-cert/builder", "crypto"]
 policy = []
 router = []
+bundle = []
 transport = [
 	"builder",
 	"transport-policy",
@@ -343,6 +345,11 @@ required-features = ["full", "testing-fuzz"]
 name = "fuzz_frame_der"
 path = "fuzz/frame_der.rs"
 required-features = ["std", "testing-fuzz"]
+
+[[bin]]
+name = "fuzz_bundle"
+path = "fuzz/bundle.rs"
+required-features = ["std", "bundle", "testing-fuzz"]
 
 [[bin]]
 name = "fuzz_envelope_der"

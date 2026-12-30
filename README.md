@@ -106,6 +106,7 @@ tightbeam is a Layer-5 messaging framework. Frames use Abstract Syntax Notation 
   - 8.6.5. [Serving and Pooling](#865-serving-and-pooling)
 - 8.7. [Connection Pooling](#87-connection-pooling)
 - 8.8. [Audit](#88-audit)
+- 8.9. [Delay-Tolerant Bundles](#89-delay-tolerant-bundles)
 
 9. [Network Theory](#9-network-theory)
 
@@ -1506,6 +1507,7 @@ The transport layer moves Frame bytes between endpoints. It establishes connecti
 - Handshakes: [§8.5](#85-handshake-protocols)
 - Multiplexing: [§8.6](#86-multiplexing)
 - Pooling: [§8.7](#87-connection-pooling)
+- Bundles for links that are not always up: [§8.9](#89-delay-tolerant-bundles)
 
 ### 8.1 Transport Architecture
 
@@ -2822,6 +2824,16 @@ Event timestamps count nanoseconds on the trace's clock since its origin:
 
 - The origin is the reading the trace takes of a clock when it adopts that clock: the system clock at construction, or a clock the deployment supplies later.
 - Once per origin, a `urn:tightbeam:event:trace/clock-origin` event records the origin as Unix-epoch nanoseconds, at the millisecond precision of the clock, so offline tools can map relative timestamps to absolute times.
+
+### 8.9 Delay-Tolerant Bundles
+
+A link can be down when a Frame is ready, as between a spacecraft and the ground. The Bundle Protocol, version 7 ([RFC 9171][rfc9171]), covers that case: a node stores a bundle until the next link is up, and a Frame travels as the payload of the bundle. Implementation: [docs/bundle.md](docs/bundle.md).
+
+The `bundle` feature is the codec of these bundles, and three rules hold:
+
+- A node refuses each bundle that breaks a format rule of RFC 9171 § 4 in the fields that it reads.
+- A node that sends a bundle on keeps the octets of its addresses, its lifetime, and its payload.
+- The codec authenticates nothing. A Frame that is signed or encrypted keeps that protection from its source to its destination.
 
 ## 9. Network Theory
 
@@ -7542,6 +7554,7 @@ tb_scenario! {
 - [RFC 8141][rfc8141]: Uniform Resource Names (URNs)
 - [RFC 8174][rfc8174]: Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words
 - [RFC 8439][rfc8439]: ChaCha20 and Poly1305 for IETF Protocols
+- [RFC 9171][rfc9171]: Bundle Protocol Version 7
 - [RFC 9180][rfc9180]: Hybrid Public Key Encryption
 - [RFC 9629][rfc9629]: Using Key Encapsulation Mechanism (KEM) Algorithms in the Cryptographic Message Syntax (CMS)
 - [RFC 9688][rfc9688]: Use of the SHA3 One-Way Hash Functions in the Cryptographic Message Syntax (CMS)
@@ -7660,6 +7673,7 @@ The official tightbeam extensions live in [tightbeam-ext](https://github.com/wah
 [rfc9113-5.1.2]: https://datatracker.ietf.org/doc/html/rfc9113#section-5.1.2
 [rfc9113-7]: https://datatracker.ietf.org/doc/html/rfc9113#section-7
 [rfc9113-8.1]: https://datatracker.ietf.org/doc/html/rfc9113#section-8.1
+[rfc9171]: https://datatracker.ietf.org/doc/html/rfc9171
 [rfc9180]: https://datatracker.ietf.org/doc/html/rfc9180
 [rfc9629]: https://datatracker.ietf.org/doc/html/rfc9629
 [rfc9688]: https://datatracker.ietf.org/doc/html/rfc9688
