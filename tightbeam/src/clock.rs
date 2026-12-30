@@ -735,7 +735,7 @@ impl Clock for BlockingClock {
 }
 
 /// Whole milliseconds in `span`, saturating where they exceed a `u64`.
-fn saturating_millis(span: Duration) -> u64 {
+pub(crate) fn saturating_millis(span: Duration) -> u64 {
 	u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
 }
 
