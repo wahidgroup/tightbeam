@@ -235,8 +235,8 @@ fn a_record_under_the_outside_provider_names_its_algorithms() -> TestResult {
 /// an HSM holds it: AES-256 key wrap under its own key, through the `aes-kw`
 /// crate.
 #[derive(Debug)]
-struct OutsideKekHolder {
-	kek: [u8; 32],
+pub(super) struct OutsideKekHolder {
+	pub(super) kek: [u8; 32],
 }
 
 impl OutsideKekHolder {

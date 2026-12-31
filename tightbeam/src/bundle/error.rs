@@ -3,6 +3,9 @@
 use crate::bundle::BlockType;
 use crate::Errorizable;
 
+#[cfg(feature = "policy")]
+use crate::policy::TransitStatus;
+
 /// Why the codec refuses octets, a URI, a time, or a request.
 ///
 /// A variant that enforces a clause of a standard names that clause.
@@ -42,8 +45,12 @@ pub enum BundleRefusal {
 	#[error("An item has the wrong CBOR type for its field, or a text string is not UTF-8")]
 	UnexpectedItem,
 
+	/// A value of a security block has more levels than the codec reads.
+	#[error("A value of a security block has too many levels")]
+	TooDeep,
+
 	/// An array has another count of items than its structure takes (RFC 9171
-	/// §4.3.1 and §4.3.2).
+	/// §4.3.1 and §4.3.2, RFC 9172 §3.6).
 	#[error("An array has the wrong count of items")]
 	ItemCount,
 
@@ -85,8 +92,8 @@ pub enum BundleRefusal {
 	#[error("The endpoint ID does not name one node")]
 	NotANode,
 
-	/// A bundle that leaves its node holds a LocalNode endpoint ID (RFC 9758
-	/// §5.4).
+	/// A bundle that goes to another node, or that comes from one, holds a
+	/// LocalNode endpoint ID (RFC 9758 §5.4).
 	#[error("A LocalNode endpoint ID must not leave its node")]
 	LocalNode,
 
@@ -130,6 +137,35 @@ pub enum BundleRefusal {
 	#[error("The bundle has two blocks of type {0:?}")]
 	DuplicateBlock(BlockType),
 
+	/// A security block has no target (RFC 9172 §3.6).
+	#[error("A security block has no target")]
+	NoTarget,
+
+	/// A security block targets a block that the bundle does not have (RFC 9172
+	/// §3.6).
+	#[error("A security block targets block {0}, which does not exist")]
+	UnknownTarget(u64),
+
+	/// An integrity block targets a security block, or a confidentiality block
+	/// targets the primary block or another confidentiality block (RFC 9172
+	/// §3.7 and §3.8).
+	///
+	/// A decrypted integrity block whose targets were all in the clear breaks
+	/// the same rule, because nothing permits its encryption (RFC 9172 §3.8).
+	#[error("A security block must not target block {0}")]
+	ForbiddenTarget(u64),
+
+	/// Two security operations on one block exclude each other: they apply one
+	/// service twice, or a readable integrity block signs an encrypted block
+	/// (RFC 9172 §3.2 and §3.9).
+	#[error("Two security operations on block {0} conflict")]
+	ConflictingOperations(u64),
+
+	/// A confidentiality block can be removed when a node cannot process it, or
+	/// it encrypts the payload and is not in each fragment (RFC 9172 §3.8).
+	#[error("Confidentiality block {0} has forbidden processing flags")]
+	ForbiddenBlockFlags(u64),
+
 	/// The creation time is unknown, and no readable Bundle Age Block states
 	/// the age.
 	///
@@ -169,4 +205,36 @@ pub enum BundleRefusal {
 	/// The bundle has no source, so no report can name it (RFC 9171 §4.2.3).
 	#[error("A bundle with no source has no identity")]
 	NoIdentity,
+}
+
+#[cfg(feature = "policy")]
+impl From<BundleRefusal> for TransitStatus {
+	/// The status that answers the peer whose bundle is refused.
+	///
+	/// The two refusals of a time of this node are internal, and each other one
+	/// is an invalid argument.
+	fn from(refusal: BundleRefusal) -> Self {
+		match refusal {
+			BundleRefusal::BeforeEpoch | BundleRefusal::LifetimeRange => Self::Internal,
+			_ => Self::InvalidArgument,
+		}
+	}
+}
+
+#[cfg(all(test, feature = "policy"))]
+mod tests {
+	use super::*;
+	use crate::tb_cases;
+
+	tb_cases! {
+		fn a_refusal_answers_with_its_status((refusal, status): (BundleRefusal, TransitStatus)) {
+			assert_eq!(TransitStatus::from(refusal), status);
+		}
+		cases {
+			of_octets_outside_the_format => (BundleRefusal::Truncated, TransitStatus::InvalidArgument),
+			of_an_exceeded_hop_limit => (BundleRefusal::HopLimitExceeded, TransitStatus::InvalidArgument),
+			of_a_time_before_the_epoch => (BundleRefusal::BeforeEpoch, TransitStatus::Internal),
+			of_a_span_that_is_too_long => (BundleRefusal::LifetimeRange, TransitStatus::Internal),
+		}
+	}
 }

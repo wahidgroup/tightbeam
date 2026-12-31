@@ -1,0 +1,278 @@
+theory TightbeamBpsec
+begin
+
+/*
+ * The security operations of bundle/security/protect.rs, and the admission of
+ * bundle/security/admission.rs under a policy with a demand.
+ *
+ * A node signs a payload with BIB-HMAC-SHA2 or encrypts it with BCB-AES-GCM.
+ * The bundle then crosses a network that the attacker controls, so the
+ * attacker can change, remove, and replace each block. The node is the source
+ * of the bundle, or a gateway on the path. The destination admits a bundle
+ * when an operation of the bundle source verifies, and the operation covers
+ * the primary block. A node has one pair of keys for one destination, or one
+ * pair for each destination that has no pair of its own. Each integrity key and
+ * each confidentiality key leaks on its own.
+ *
+ * A primary block is its source, its destination, and a fresh number for the
+ * creation time and the sequence number. Both keys are symmetric, so the
+ * destination can forge what it admits, and the model holds it honest. Each
+ * integrity key is a shared one, and each confidentiality key is a wrapping one.
+ *
+ * These sit outside the model:
+ *
+ *   - the encoding, the other kind of each key, and a repeated initialization
+ *     vector
+ *   - a demand that names another node or another block
+ *   - an anonymous bundle, a fragment, and a second copy of a bundle
+ *   - the admission of an opened bundle, and so a signature that a gateway
+ *     encrypts
+ *
+ * Each control removes one protection, and each must give an attack:
+ *
+ *   UNBOUND_PRIMARY       an operation with each scope flag leaves out the
+ *                         primary block
+ *   NO_COVERAGE           a signature that covers the payload alone meets a
+ *                         demand
+ *   NO_SEALED_COVERAGE    an encryption that covers the payload alone meets a
+ *                         demand
+ *   ANY_SOURCE            the operation of any node meets the demand for one of
+ *                         the bundle source
+ *   SHARED_KEY            two nodes have one integrity key
+ *   NO_DEMAND             the policy accepts a bundle with no operation
+ *   SIGNED_AS_ENCRYPTED   a signature meets a demand for encryption
+ *   UNWRAPPED_KEY         the security block carries the content key in clear
+ *
+ * Fields of SecurityScope in bundle/security/context.rs:
+ *
+ *   source        N
+ *   destination   D
+ *   primary       prim
+ *   target        'payload'
+ *   security      header
+ *
+ * Fields of Protection in bundle/security/context.rs:
+ *
+ *   parameters   'each_part'
+ *   results      tag
+ */
+
+builtins: symmetric-encryption
+
+functions: mac/2, aead/4, adec/4
+
+equations: adec(k, n, a, aead(k, n, a, m)) = m
+
+#ifdef UNBOUND_PRIMARY
+macros: covered(prim, header) = <'each_part', 'payload', header>
+#else
+macros: covered(prim, header) = <'each_part', prim, 'payload', header>
+#endif
+
+#ifdef ANY_SOURCE
+macros: demanded(N, S) = N
+#else
+macros: demanded(N, S) = S
+#endif
+
+#ifdef UNWRAPPED_KEY
+macros: wrap(k, kek) = k, unwrap(wrapped, kek) = wrapped
+#else
+macros: wrap(k, kek) = senc(k, kek), unwrap(wrapped, kek) = sdec(wrapped, kek)
+#endif
+
+restriction Equality:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction OneKeyPerRoute:
+  "All N D #i #j. Route(N, D) @ i & Route(N, D) @ j ==> #i = #j"
+
+restriction OnePairForEachDestination:
+  "All N #i #j. OnePairForEach(N) @ i & OnePairForEach(N) @ j ==> #i = #j"
+
+rule Share_Keys:
+    [ Fr(~ik), Fr(~ck) ]
+  --[ Route($N, $D) ]->
+    [ !IntegrityKey($N, $D, <'one', $D>, ~ik), !ConfidentialityKey($N, $D, <'one', $D>, ~ck) ]
+
+// The keys of a node for each destination that has no keys of its own.
+rule Make_Keys_Of_Each_Destination:
+    [ Fr(~ik), Fr(~ck) ]
+  --[ OnePairForEach($N) ]->
+    [ !KeysOfEach($N, ~ik, ~ck) ]
+
+rule Share_Keys_Of_Each_Destination:
+    [ !KeysOfEach($N, ik, ck) ]
+  --[ Route($N, $D) ]->
+    [ !IntegrityKey($N, $D, 'each', ik), !ConfidentialityKey($N, $D, 'each', ck) ]
+
+#ifdef SHARED_KEY
+rule Share_One_Key:
+    [ Fr(~ik) ]
+  --[ Route($N, $D), Route($M, $D) ]->
+    [ !IntegrityKey($N, $D, <'one', $D>, ~ik), !IntegrityKey($M, $D, <'one', $D>, ~ik) ]
+#endif
+
+rule Leak_Integrity_Key:
+    [ !IntegrityKey(N, D, use, ik) ]
+  --[ LeakedIntegrityKey(N, use) ]->
+    [ Out(ik) ]
+
+rule Leak_Confidentiality_Key:
+    [ !ConfidentialityKey(N, D, use, ck) ]
+  --[ LeakedConfidentialityKey(N, use) ]->
+    [ Out(ck) ]
+
+rule Sign_As_Source:
+  let prim = <$S, $D, ~number>
+      tag = mac(<covered(prim, 'integrity_block'), ~b>, ik)
+  in
+    [ !IntegrityKey($S, $D, use, ik), Fr(~number), Fr(~b) ]
+  --[ Protected($S, $D, prim, ~b) ]->
+    [ Out(<prim, $S, tag, ~b>) ]
+
+rule Sign_As_Gateway:
+  let prim = <S, $D, number>
+      tag = mac(<covered(prim, 'integrity_block'), b>, ik)
+  in
+    [ In(<prim, b>), !IntegrityKey($N, $D, use, ik) ]
+  --[ Protected($N, $D, prim, b) ]->
+    [ Out(<prim, $N, tag, b>) ]
+
+// A signature whose scope flags leave out the primary block and the headers.
+rule Sign_Payload_Alone:
+  let prim = <$S, $D, ~number>
+      tag = mac(<'payload_alone', ~b>, ik)
+  in
+    [ !IntegrityKey($S, $D, use, ik), Fr(~number), Fr(~b) ]
+  --[ Protected($S, $D, prim, ~b) ]->
+    [ Out(<prim, $S, tag, ~b>) ]
+
+rule Encrypt_As_Source:
+  let prim = <$S, $D, ~number>
+      c = aead(~k, ~iv, covered(prim, 'confidentiality_block'), ~b)
+  in
+    [ !ConfidentialityKey($S, $D, use, ck), Fr(~number), Fr(~b), Fr(~k), Fr(~iv) ]
+  --[ Protected($S, $D, prim, ~b), Encrypted($S, $D, prim, ~b), Secret($S, $D, ~b) ]->
+    [ Out(<prim, $S, ~iv, wrap(~k, ck), c>) ]
+
+// An encryption whose scope flags leave out the primary block and the headers.
+rule Encrypt_Payload_Alone:
+  let prim = <$S, $D, ~number>
+      c = aead(~k, ~iv, 'payload_alone', ~b)
+  in
+    [ !ConfidentialityKey($S, $D, use, ck), Fr(~number), Fr(~b), Fr(~k), Fr(~iv) ]
+  --[ Protected($S, $D, prim, ~b), Encrypted($S, $D, prim, ~b), Secret($S, $D, ~b) ]->
+    [ Out(<prim, $S, ~iv, wrap(~k, ck), c>) ]
+
+rule Encrypt_As_Gateway:
+  let prim = <S, $D, number>
+      c = aead(~k, ~iv, covered(prim, 'confidentiality_block'), b)
+  in
+    [ In(<prim, b>), !ConfidentialityKey($N, $D, use, ck), Fr(~k), Fr(~iv) ]
+  --[ Protected($N, $D, prim, b), Encrypted($N, $D, prim, b) ]->
+    [ Out(<prim, $N, ~iv, wrap(~k, ck), c>) ]
+
+rule Admit_Signed:
+  let prim = <S, $D, number>
+      tag = mac(<covered(prim, 'integrity_block'), b>, ik)
+  in
+    [ In(<prim, N, tag, b>), !IntegrityKey(N, $D, use, ik) ]
+  --[ Eq(N, demanded(N, S)), Admitted($D, S, prim, b) ]->
+    [ ]
+
+#ifdef SIGNED_AS_ENCRYPTED
+rule Admit_Signed_As_Encrypted:
+  let prim = <S, $D, number>
+      tag = mac(<covered(prim, 'integrity_block'), b>, ik)
+  in
+    [ In(<prim, N, tag, b>), !IntegrityKey(N, $D, use, ik) ]
+  --[ Eq(N, demanded(N, S)), AdmittedAsEncrypted($D, S, prim, b) ]->
+    [ ]
+#endif
+
+#ifdef NO_COVERAGE
+rule Admit_Signed_Payload_Alone:
+  let prim = <S, $D, number>
+      tag = mac(<'payload_alone', b>, ik)
+  in
+    [ In(<prim, N, tag, b>), !IntegrityKey(N, $D, use, ik) ]
+  --[ Eq(N, demanded(N, S)), Admitted($D, S, prim, b) ]->
+    [ ]
+#endif
+
+rule Admit_Encrypted:
+  let prim = <S, $D, number>
+      k = unwrap(wrapped, ck)
+      b = adec(k, iv, covered(prim, 'confidentiality_block'), c)
+  in
+    [ In(<prim, N, iv, wrapped, c>), !ConfidentialityKey(N, $D, use, ck) ]
+  --[ Eq(aead(k, iv, covered(prim, 'confidentiality_block'), b), c),
+      Eq(N, demanded(N, S)),
+      Admitted($D, S, prim, b),
+      AdmittedAsEncrypted($D, S, prim, b) ]->
+    [ ]
+
+#ifdef NO_SEALED_COVERAGE
+rule Admit_Encrypted_Payload_Alone:
+  let prim = <S, $D, number>
+      k = unwrap(wrapped, ck)
+      b = adec(k, iv, 'payload_alone', c)
+  in
+    [ In(<prim, N, iv, wrapped, c>), !ConfidentialityKey(N, $D, use, ck) ]
+  --[ Eq(aead(k, iv, 'payload_alone', b), c),
+      Eq(N, demanded(N, S)),
+      Admitted($D, S, prim, b) ]->
+    [ ]
+#endif
+
+#ifdef NO_DEMAND
+rule Admit_Unprotected:
+  let prim = <S, $D, number>
+  in
+    [ In(<prim, b>) ]
+  --[ Admitted($D, S, prim, b) ]->
+    [ ]
+#endif
+
+// A signed bundle and an encrypted one are each admitted, with no leak.
+lemma executable: exists-trace
+  "Ex D S p1 p2 b1 b2 #i #j.
+     Admitted(D, S, p1, b1) @ i & AdmittedAsEncrypted(D, S, p2, b2) @ j
+     & (Ex #k. Protected(S, D, p1, b1) @ k)
+     & (Ex #l. Secret(S, D, b2) @ l)
+     & not (b1 = b2)
+     & not (Ex N use #r. LeakedIntegrityKey(N, use) @ r)
+     & not (Ex N use #r. LeakedConfidentialityKey(N, use) @ r)"
+
+// The source of an admitted bundle protected this payload in this bundle for
+// this destination, unless a key of that source leaked, for this destination or
+// for each one. A removed operation therefore ends the admission.
+lemma admitted_bundle_comes_from_its_source:
+  "All D S prim b #i.
+     Admitted(D, S, prim, b) @ i
+     ==> (Ex #j. Protected(S, D, prim, b) @ j & #j < #i)
+       | (Ex #r. LeakedIntegrityKey(S, <'one', D>) @ r)
+       | (Ex #r. LeakedIntegrityKey(S, 'each') @ r)
+       | (Ex #r. LeakedConfidentialityKey(S, <'one', D>) @ r)
+       | (Ex #r. LeakedConfidentialityKey(S, 'each') @ r)"
+
+// The source of a bundle that meets a demand for encryption encrypted it,
+// unless the confidentiality key of that source leaked. A signature therefore
+// never stands in for encryption.
+lemma encrypted_bundle_was_encrypted:
+  "All D S prim b #i.
+     AdmittedAsEncrypted(D, S, prim, b) @ i
+     ==> (Ex #j. Encrypted(S, D, prim, b) @ j & #j < #i)
+       | (Ex #r. LeakedConfidentialityKey(S, <'one', D>) @ r)
+       | (Ex #r. LeakedConfidentialityKey(S, 'each') @ r)"
+
+// An encrypted payload stays secret until the confidentiality key of its
+// source leaks.
+lemma encrypted_payload_stays_secret:
+  "All S D b #i #k.
+     Secret(S, D, b) @ i & K(b) @ k
+     ==> (Ex #r. LeakedConfidentialityKey(S, <'one', D>) @ r)
+       | (Ex #r. LeakedConfidentialityKey(S, 'each') @ r)"
+
+end

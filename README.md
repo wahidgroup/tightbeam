@@ -2827,13 +2827,15 @@ Event timestamps count nanoseconds on the trace's clock since its origin:
 
 ### 8.9 Delay-Tolerant Bundles
 
-A link can be down when a Frame is ready, as between a spacecraft and the ground. The Bundle Protocol, version 7 ([RFC 9171][rfc9171]), covers that case: a node stores a bundle until the next link is up, and a Frame travels as the payload of the bundle. Implementation: [docs/bundle.md](docs/bundle.md).
+A link can be down when a Frame is ready, as between a spacecraft and the ground. The Bundle Protocol, version 7 ([RFC 9171][rfc9171]), covers that case: a node stores a bundle until the next link is up, and a Frame travels as the payload of the bundle. Implementation: [docs/bundle.md](docs/bundle.md) and [docs/bundle-security.md](docs/bundle-security.md).
 
-The `bundle` feature is the codec of these bundles, and three rules hold:
+The `bundle` feature is the codec of these bundles. The `bpsec` feature adds Bundle Protocol Security ([RFC 9172][rfc9172]), which signs and encrypts them. These rules hold:
 
-- A node refuses each bundle that breaks a format rule of RFC 9171 § 4 in the fields that it reads.
-- A node that sends a bundle on keeps the octets of its addresses, its lifetime, and its payload.
-- The codec authenticates nothing. A Frame that is signed or encrypted keeps that protection from its source to its destination.
+- A node refuses each bundle that breaks a format rule of RFC 9171 § 4 or RFC 9172 § 3 in the fields that it reads.
+- A node that sends a bundle on keeps the octets of its addresses and its lifetime. It also keeps the octets of the payload, unless it encrypts or decrypts it.
+- A Frame that is signed or encrypted keeps that protection from its source to its destination.
+- With `bpsec`, the policy of a node decides which bundles it admits. Only an operation that the node verified, and that binds its target to the bundle, meets a demand of that policy.
+- Without `bpsec`, each field of a bundle is an unproven claim.
 
 ## 9. Network Theory
 
@@ -7555,6 +7557,7 @@ tb_scenario! {
 - [RFC 8174][rfc8174]: Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words
 - [RFC 8439][rfc8439]: ChaCha20 and Poly1305 for IETF Protocols
 - [RFC 9171][rfc9171]: Bundle Protocol Version 7
+- [RFC 9172][rfc9172]: Bundle Protocol Security (BPSec)
 - [RFC 9180][rfc9180]: Hybrid Public Key Encryption
 - [RFC 9629][rfc9629]: Using Key Encapsulation Mechanism (KEM) Algorithms in the Cryptographic Message Syntax (CMS)
 - [RFC 9688][rfc9688]: Use of the SHA3 One-Way Hash Functions in the Cryptographic Message Syntax (CMS)
@@ -7674,6 +7677,7 @@ The official tightbeam extensions live in [tightbeam-ext](https://github.com/wah
 [rfc9113-7]: https://datatracker.ietf.org/doc/html/rfc9113#section-7
 [rfc9113-8.1]: https://datatracker.ietf.org/doc/html/rfc9113#section-8.1
 [rfc9171]: https://datatracker.ietf.org/doc/html/rfc9171
+[rfc9172]: https://datatracker.ietf.org/doc/html/rfc9172
 [rfc9180]: https://datatracker.ietf.org/doc/html/rfc9180
 [rfc9629]: https://datatracker.ietf.org/doc/html/rfc9629
 [rfc9688]: https://datatracker.ietf.org/doc/html/rfc9688

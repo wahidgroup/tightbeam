@@ -248,6 +248,11 @@ impl Primary {
 		self.checksum
 	}
 
+	/// The kind of the CRC that this node gives to a block that it writes.
+	pub(super) fn block_checksum(&self) -> Checksum {
+		self.checksum.unwrap_or_default()
+	}
+
 	pub(super) const fn destination(&self) -> &EndpointId {
 		&self.destination
 	}

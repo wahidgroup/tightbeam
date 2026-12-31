@@ -1,34 +1,99 @@
-//! `Bundle::decode` against arbitrary bytes.
+//! `Bundle::decode`, `Bundle::admit`, and `Bundle::open` against arbitrary
+//! bytes.
 //!
-//! Every byte that a neighbor node sends reaches the bundle decoder before any
-//! check of its source. The target asserts five properties of each bundle that
-//! decodes:
+//! Every byte that a neighbor node sends reaches the bundle decoder and the
+//! security contexts before any check of its source succeeds. Each source has
+//! the keys of the seeds, so the bytes choose which operations verify.
 //!
-//! - Its encoding is the input.
-//! - Its departure form is a bundle, with the same identity and payload.
-//! - The departure is one hop further, or the bundle had no hop count.
+//! # Properties of each bundle that decodes
+//!
+//! - Its encoding is the input, also after an admission or a refusal.
+//! - Its departure is a bundle of the same identity and payload, one hop further.
 //! - A departure is refused for the hop limit or a LocalNode endpoint alone.
 //! - A status report that it carries survives a second bundle.
+//! - Once opened, it has the same identity and nothing encrypted.
+//! - One call opens it as an admission and an opening do, or refuses it as one of them does.
+//! - A payload in the clear survives a signature, and an encryption with its decryption.
+//! - An encryption is refused for a LocalNode endpoint alone.
 //!
-//! Run with:
-//!   cargo afl build --bin fuzz_bundle --features "std,bundle,testing-fuzz"
+//! # Run
+//!
+//!   cargo afl build --bin fuzz_bundle --features "std,bpsec,testing-fuzz"
 //!   cargo afl fuzz -i tightbeam/fuzz/bundle/seeds -o fuzz_out \
 //!     target/debug/fuzz_bundle
 
 #![allow(unexpected_cfgs)]
-#![cfg(all(feature = "std", feature = "bundle", feature = "testing-fuzz"))]
+#![cfg(all(feature = "std", feature = "bpsec", feature = "testing-fuzz"))]
 
 use core::time::Duration;
+use std::sync::{Arc, LazyLock};
 
+use tightbeam::bundle::security::{
+	Arrival, BcbAesGcm, BibHmacSha2, ConfidentialityKey, ContextKeys, Demand, Destinations, IntegrityKey, KeyRing,
+	RulePolicy, SecurityRefusal, SecurityService,
+};
 use tightbeam::bundle::{
 	Birth, Bundle, BundleBuilder, BundleLimits, BundleRefusal, EndpointId, HopCount, Lifetime, NodeId, StatusReport,
 };
+use tightbeam::runtime::ParkingExecutor;
 use tightbeam::tb_scenario;
+use tightbeam::testing::SeededStream;
+
+/// The HMAC key and the wrapping key of the seeds.
+fn seed_keys() -> (IntegrityKey, ConfidentialityKey) {
+	let integrity = IntegrityKey::shared([0x42; 48]).expect("the key fits HMAC with SHA-384");
+	let confidentiality = ConfidentialityKey::wrapping([0x42; 32]).expect("the key fits AES key wrap");
+	(integrity, confidentiality)
+}
+
+/// A key store that gives each source the keys of the seeds.
+struct EachSource(Arc<IntegrityKey>, Arc<ConfidentialityKey>);
+
+impl ContextKeys for EachSource {
+	fn integrity_key(&self, _source: &NodeId, _destination: &EndpointId) -> Option<Arc<IntegrityKey>> {
+		Some(Arc::clone(&self.0))
+	}
+
+	fn confidentiality_key(&self, _source: &NodeId, _destination: &EndpointId) -> Option<Arc<ConfidentialityKey>> {
+		Some(Arc::clone(&self.1))
+	}
+}
+
+/// The policy that accepts each bundle whose operations verify under the keys
+/// of the seeds.
+static EACH_SOURCE: LazyLock<RulePolicy> = LazyLock::new(|| {
+	let (integrity, confidentiality) = seed_keys();
+	let keys: Arc<dyn ContextKeys> = Arc::new(EachSource(Arc::new(integrity), Arc::new(confidentiality)));
+	RulePolicy::without_demand()
+		.with_integrity_context(BibHmacSha2::new(Arc::clone(&keys)))
+		.with_confidentiality_context(BcbAesGcm::new(keys))
+});
+
+/// The contexts under the keys of the relay alone.
+static RELAY: LazyLock<(BibHmacSha2, BcbAesGcm)> = LazyLock::new(|| {
+	let (integrity, confidentiality) = seed_keys();
+	let mut keys = KeyRing::default();
+	keys.add_integrity_key(relay(), Destinations::Each, integrity)
+		.expect("the ring is empty");
+	keys.add_confidentiality_key(relay(), Destinations::Each, confidentiality)
+		.expect("the two keys differ");
+
+	let keys: Arc<dyn ContextKeys> = Arc::new(keys);
+	(BibHmacSha2::new(Arc::clone(&keys)), BcbAesGcm::new(keys))
+});
 
 /// The node that sends each departure.
 fn relay() -> NodeId {
-	let endpoint: EndpointId = "ipn:4294967294.0".parse().expect("the URI is valid");
-	endpoint.node().expect("an ipn endpoint names one node")
+	"ipn:4294967294.0".parse().expect("the URI names one node")
+}
+
+/// The bundle that `octets` hold. This target made them from an accepted
+/// bundle, so they can have one block more than the default limits allow.
+fn decode_made(octets: Vec<u8>) -> Bundle {
+	let limits = BundleLimits::default()
+		.with_max_octets(usize::MAX)
+		.with_max_extension_blocks(usize::MAX);
+	Bundle::decode(octets, &limits).expect("this target made a bundle")
 }
 
 /// Asserts that `bundle` leaves the relay as the same bundle, one hop further.
@@ -39,12 +104,7 @@ fn assert_departure(bundle: &Bundle) {
 		Err(refusal) => panic!("a departure is refused: {refusal}"),
 	};
 
-	// A departure adds one block at most, so its limits are wider.
-	let limits = BundleLimits::default()
-		.with_max_octets(usize::MAX)
-		.with_max_extension_blocks(usize::MAX);
-
-	let next = Bundle::decode(departure.to_vec(), &limits).expect("a departure is a bundle");
+	let next = decode_made(departure.to_vec());
 	let stepped = bundle.hop_count().map(|hops| hops.step().expect("the departure stepped it"));
 	assert_eq!(next.hop_count().map(HopCount::count), stepped.map(HopCount::count));
 	assert_eq!(next.id(), bundle.id());
@@ -67,6 +127,71 @@ fn assert_report(bundle: &Bundle) {
 	assert_eq!(StatusReport::try_from(&carrier), Ok(report));
 }
 
+/// Asserts that an admission keeps the octets `data` of `bundle`, that the
+/// opened bundle has nothing encrypted, and that one call gives the same
+/// bundle.
+async fn assert_admission(bundle: Bundle, data: &[u8]) {
+	let id = bundle.id();
+	let at_once = decode_made(data.to_vec()).open(&*EACH_SOURCE, Arrival::Link).await;
+	let admitted = match bundle.admit(&*EACH_SOURCE, Arrival::Link).await {
+		Ok(admitted) => admitted,
+		Err(refused) => {
+			assert_eq!(refused.into_bundle().encoding().to_vec(), data, "a refusal keeps the octets");
+			assert!(at_once.is_err(), "one call opens a bundle that no admission takes");
+			return;
+		}
+	};
+	assert_eq!(admitted.bundle().encoding().to_vec(), data, "an admission keeps the octets");
+
+	let Ok(opened) = admitted.open(&*EACH_SOURCE).await else {
+		assert!(at_once.is_err(), "one call opens a bundle that two calls refuse");
+		return;
+	};
+	let at_once = at_once.expect("two calls open the bundle");
+	assert_eq!(at_once.bundle().encoding().to_vec(), opened.bundle().encoding().to_vec());
+
+	let opened = decode_made(opened.bundle().encoding().to_vec());
+	let mut services = opened.security_operations().map(|operation| operation.service());
+	assert!(services.all(|service| service == SecurityService::Integrity));
+	assert_eq!(opened.id(), id);
+}
+
+/// Asserts that the relay can protect the payload of the bundle `data`, and
+/// that the protected bundle gives the payload back.
+async fn assert_protection(data: &[u8]) {
+	let plain = || decode_made(data.to_vec());
+	let bundle = plain();
+	let takes_operation = bundle
+		.security_operations()
+		.all(|operation| operation.target() != 1 && *operation.source() != relay());
+	if bundle.extent().is_some() || !takes_operation {
+		return;
+	}
+
+	let (hmac, gcm) = &*RELAY;
+	let signed = plain().with_integrity(hmac, &relay(), None).await;
+	let signed = signed.expect("the relay has a key");
+	let policy = RulePolicy::new(Demand::integrity().by(relay())).with_integrity_context(hmac.clone());
+	let admitted = decode_made(signed.encoding().to_vec()).admit(&policy, Arrival::Local).await;
+	let admitted = admitted.expect("the signature matches");
+	assert_eq!(admitted.bundle().payload(), bundle.payload());
+
+	let rng = &mut SeededStream(0);
+	let sealed = match plain().with_confidentiality(gcm, &relay(), Some(rng)).await {
+		Ok(sealed) => sealed,
+		Err(refused) => {
+			assert_eq!(refused.refusal(), SecurityRefusal::Bundle(BundleRefusal::LocalNode));
+			assert_eq!(refused.into_bundle().encoding().to_vec(), data, "a refusal keeps the octets");
+			return;
+		}
+	};
+	let policy = RulePolicy::new(Demand::confidentiality().by(relay())).with_confidentiality_context(gcm.clone());
+	let opened = decode_made(sealed.encoding().to_vec()).open(&policy, Arrival::Local).await;
+	let opened = opened.expect("the relay has the key");
+	assert_eq!(opened.bundle().payload(), bundle.payload());
+	assert_eq!(opened.bundle().id(), bundle.id());
+}
+
 tb_scenario! {
 	fuzz: afl,
 	raw: |data: &[u8]| {
@@ -74,6 +199,10 @@ tb_scenario! {
 			assert_eq!(bundle.encoding().to_vec(), data, "a bundle keeps its octets");
 			assert_departure(&bundle);
 			assert_report(&bundle);
+			ParkingExecutor::on_current_thread().block_on(async {
+				assert_protection(data).await;
+				assert_admission(bundle, data).await;
+			});
 		}
 	}
 }

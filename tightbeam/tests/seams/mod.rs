@@ -38,6 +38,11 @@
 //! - [`urn`]: a URN spec with components of its own, which `Urn::verify` reads a URN through.
 //! - [`worker`]: a worker with no house runtime, which a servlet that drains ends through its kill.
 //!
+//! One suite brings the parts of the bundle security:
+//!
+//! - [`bundle`]: a security context of each kind, a key store, and a policy,
+//!   which admit and open a bundle.
+//!
 //! These suites bring one part of the trace or the test harness:
 //!
 //! - [`clock`]: a clock, which a trace stamps its events on and a validator reads validity periods on.
@@ -50,6 +55,8 @@
 
 #[cfg(all(feature = "transport-hpke", feature = "tcp"))]
 mod blocking;
+#[cfg(feature = "bpsec")]
+mod bundle;
 #[cfg(feature = "instrument")]
 mod clock;
 #[cfg(feature = "transport-cms")]

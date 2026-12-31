@@ -82,6 +82,7 @@ visibility = { workspace = true, optional = true }
 tightbeam-rs = { path = ".", features = [
 	"full",
 	"bundle",
+	"bpsec",
 	"zstd",
 	"testing",
 	"testing-csp",
@@ -150,6 +151,7 @@ builder = ["x509-cert/builder", "crypto"]
 policy = []
 router = []
 bundle = []
+bpsec = ["bundle", "aead", "kdf", "secp256k1"]
 transport = [
 	"builder",
 	"transport-policy",
@@ -349,7 +351,7 @@ required-features = ["std", "testing-fuzz"]
 [[bin]]
 name = "fuzz_bundle"
 path = "fuzz/bundle.rs"
-required-features = ["std", "bundle", "testing-fuzz"]
+required-features = ["std", "bpsec", "testing-fuzz"]
 
 [[bin]]
 name = "fuzz_envelope_der"

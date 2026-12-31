@@ -131,9 +131,11 @@ pub enum KeyError {
 	#[error("Key wrap length mismatch: {0}")]
 	WrapLength(crate::error::ReceivedExpectedError<usize, usize>),
 
-	/// An AES key wrap or unwrap failed. On unwrap it marks a failed integrity
-	/// check (RFC 3394 § 2.2.2), so the wrapped key was altered or another KEK
-	/// wrapped it.
+	/// An AES key wrap or unwrap failed. [`IntegrityCheckFailed`] marks a
+	/// failed integrity check on unwrap (RFC 3394 § 2.2.2), so the wrapped key
+	/// was altered or another KEK wrapped it.
+	///
+	/// [`IntegrityCheckFailed`]: crate::crypto::aead::aes_kw::Error::IntegrityCheckFailed
 	#[cfg(feature = "aead")]
 	#[error("AES key wrap operation failed: {0}")]
 	WrapFailed(crate::crypto::aead::aes_kw::Error),
@@ -519,6 +521,7 @@ pub trait EncryptingKeyProvider: Send + Sync + Debug {
 	///
 	/// - [`KeyError::WrapLength`] -- `content_key` is no length the algorithm wraps.
 	/// - [`KeyError::WrapFailed`] -- the algorithm refused the key.
+	/// - Each other error -- the provider gives no answer.
 	fn encrypt(&self, content_key: &[u8]) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, KeyError>> + Send + '_>>;
 
 	/// Decrypts `encrypted_key`, the `encryptedKey` of a `KEKRecipientInfo`
@@ -529,7 +532,13 @@ pub trait EncryptingKeyProvider: Send + Sync + Debug {
 	/// # Errors
 	///
 	/// - [`KeyError::WrapLength`] -- `encrypted_key` is no length the algorithm unwraps.
-	/// - [`KeyError::WrapFailed`] -- `encrypted_key` fails the integrity check of the algorithm.
+	/// - [`KeyError::WrapFailed`] with [`IntegrityCheckFailed`] -- `encrypted_key` fails the integrity check.
+	/// - Each other error -- the provider gives no answer about `encrypted_key`.
+	///
+	/// An outage has no variant of its own, so a provider returns any error but
+	/// `IntegrityCheckFailed` for it.
+	///
+	/// [`IntegrityCheckFailed`]: crate::crypto::aead::aes_kw::Error::IntegrityCheckFailed
 	fn decrypt(
 		&self,
 		encrypted_key: &[u8],

@@ -334,20 +334,20 @@ impl Source {
 /// # Examples
 ///
 /// ```
-/// use tightbeam::bundle::{BundleRefusal, EndpointId};
+/// use tightbeam::bundle::{BundleRefusal, EndpointId, NodeId};
 ///
+/// let node: NodeId = "ipn:12.0".parse()?;
 /// let telemetry: EndpointId = "ipn:12.7".parse()?;
-/// let commands: EndpointId = "ipn:12.9".parse()?;
 ///
-/// assert_eq!(telemetry.node(), commands.node());
+/// assert_eq!(telemetry.node(), Some(node));
 /// assert_eq!(EndpointId::Null.node(), None);
 /// # Ok::<(), BundleRefusal>(())
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(NodeName);
 
 /// The name of a node in its scheme.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum NodeName {
 	Ipn(NonZeroU64),
 	Dtn(String),
@@ -384,6 +384,21 @@ impl NodeId {
 			NodeName::Ipn(node) => EndpointId::write_ipn(writer, *node, 0),
 			NodeName::Dtn(name) => EndpointId::write_dtn(writer, name, ""),
 		}
+	}
+}
+
+/// Reads the URI of an endpoint of the node, which is the administrative
+/// endpoint or another one.
+///
+/// # Errors
+///
+/// - [`BundleRefusal::InvalidEndpoint`] -- the text is no URI of the two schemes.
+/// - [`BundleRefusal::NotANode`] -- the URI names the null endpoint or a group of nodes.
+impl FromStr for NodeId {
+	type Err = BundleRefusal;
+
+	fn from_str(uri: &str) -> Result<Self, Self::Err> {
+		uri.parse::<EndpointId>()?.node().ok_or(BundleRefusal::NotANode)
 	}
 }
 
@@ -435,6 +450,23 @@ mod tests {
 			of_a_dtn_service => ("dtn://n1/in", "8201672f2f6e312f696e"),
 			of_a_dtn_node => ("dtn://n1/", "8201652f2f6e312f"),
 			of_an_empty_node_name => ("dtn:///in", "8201652f2f2f696e"),
+		}
+	}
+
+	tb_cases! {
+		fn a_node_reads_from_the_uri_of_an_endpoint(
+			(uri, node): (&str, Result<&str, BundleRefusal>)
+		) {
+			let read = uri.parse::<NodeId>().map(|node| node.to_string());
+			assert_eq!(read, node.map(str::to_string));
+		}
+		cases {
+			that_is_administrative => ("ipn:10.0", Ok("ipn:10.0")),
+			of_an_application => ("ipn:10.7", Ok("ipn:10.0")),
+			of_the_other_scheme => ("dtn://n1/in", Ok("dtn://n1/")),
+			and_not_from_the_null_endpoint => ("dtn:none", Err(BundleRefusal::NotANode)),
+			and_not_from_a_group => ("dtn://n1/~all", Err(BundleRefusal::NotANode)),
+			and_not_from_another_scheme => ("urn:n1", Err(BundleRefusal::InvalidEndpoint)),
 		}
 	}
 

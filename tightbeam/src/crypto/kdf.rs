@@ -68,9 +68,10 @@
 mod zeroizing;
 
 pub use crate::crypto::hkdf::Hkdf;
-#[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
-pub(crate) use zeroizing::ZeroizingHmac;
 pub(crate) use zeroizing::{ZeroizingHash, ZeroizingHkdf};
+
+#[cfg(any(feature = "transport-cms", feature = "transport-hpke", feature = "bpsec"))]
+pub(crate) use zeroizing::ZeroizingHmac;
 
 use crate::constants::{MAX_HKDF_OUTPUT_SIZE, MIN_KEY_SIZE, MIN_SALT_ENTROPY_BYTES};
 use crate::crypto::hash::{Digest, Sha3_256};

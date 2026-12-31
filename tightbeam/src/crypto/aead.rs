@@ -14,6 +14,13 @@ pub use aes_gcm::{Aes128Gcm, Aes256Gcm, Key as Aes256GcmKey, Nonce as Aes256GcmN
 #[cfg(feature = "aead")]
 pub use aes_kw;
 
+#[cfg(feature = "bpsec")]
+pub(crate) use aes;
+#[cfg(feature = "bpsec")]
+pub(crate) use aes_gcm::AesGcm;
+#[cfg(feature = "bpsec")]
+pub(crate) use ghash;
+
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 use core::marker::PhantomData;
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]

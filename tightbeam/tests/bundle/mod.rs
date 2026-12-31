@@ -1,5 +1,8 @@
-//! The bundles that `bp7-rs` writes, and the bundle of this crate with a Frame
-//! that `bp7-rs` reads. Each one is a seed of `fuzz/bundle/seeds`.
+//! The bundles that other encoders write, and the bundle of this crate with a
+//! Frame that `bp7-rs` reads. Each one is a seed of `fuzz/bundle/seeds`.
+
+#[cfg(feature = "bpsec")]
+mod security;
 
 use core::num::NonZeroU64;
 use core::time::Duration;

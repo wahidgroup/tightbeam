@@ -6,6 +6,7 @@
 pub mod ml_kem;
 pub mod rfc3394;
 pub mod rfc5869;
+pub mod rfc9173;
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;

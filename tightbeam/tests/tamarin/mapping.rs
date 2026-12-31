@@ -36,7 +36,7 @@ const LEFT_OUT: [&str; 4] = [
 
 /// The messages that the models map, each a struct beside its path under
 /// `src/`.
-const MESSAGES: [(&str, &str); 15] = [
+const MESSAGES: [(&str, &str); 17] = [
 	("ClientHello", "transport/handshake/mod.rs"),
 	("ServerHandshake", "transport/handshake/mod.rs"),
 	("SessionReceipt", "transport/handshake/receipt.rs"),
@@ -52,6 +52,8 @@ const MESSAGES: [(&str, &str); 15] = [
 	("GossipPublish", "colony/protocol.rs"),
 	("GossipRumor", "colony/protocol.rs"),
 	("GossipRelay", "colony/protocol.rs"),
+	("SecurityScope", "bundle/security/context.rs"),
+	("Protection", "bundle/security/context.rs"),
 ];
 
 /// The text of the file at `path` under the crate folder.
@@ -212,15 +214,16 @@ fn code_labels() -> BTreeSet<String> {
 /// The field names of `name` in the source at `path` under `src/`.
 fn struct_fields(path: &str, name: &str) -> BTreeSet<String> {
 	let source = read(&format!("src/{path}"));
-	let opening = format!(" struct {name} {{");
+	let openings = [format!(" struct {name} {{"), format!(" struct {name}<'a> {{")];
+	let opens = |line: &str| openings.iter().any(|opening| line.ends_with(opening));
 
-	let after = source.lines().skip_while(|line| !line.ends_with(&opening)).skip(1);
+	let after = source.lines().skip_while(|line| !opens(line)).skip(1);
 	let body = after.take_while(|line| line.trim() != "}");
 	let fields = body.map(str::trim).filter(|line| declares_a_field(line));
 
 	let names = fields.filter_map(|line| line.split(':').next());
-	let visible = names.map(|name| name.trim_start_matches("pub(crate) "));
-	visible.map(|name| name.trim_start_matches("pub ").to_owned()).collect()
+	let bare = names.map(|name| name.rsplit(' ').next().unwrap_or(name));
+	bare.map(str::to_owned).collect()
 }
 
 /// Whether a trimmed line of a struct body declares a field: it holds text,

@@ -8,43 +8,89 @@ use std::borrow::Cow;
 
 use core::fmt;
 
-use crate::bundle::block::BlockHeader;
+use crate::bundle::block::OpenPayload;
 use crate::bundle::cbor::{Span, Writer};
-use crate::bundle::Checksum;
+
+/// A payload, and the buffer that it arrived in or was made in.
+pub(super) struct HeldPayload {
+	buffer: Vec<u8>,
+	/// The place of the payload in `buffer`.
+	span: Span,
+}
+
+/// The payload of a bundle that this node makes, which fills its buffer.
+impl From<Vec<u8>> for HeldPayload {
+	fn from(buffer: Vec<u8>) -> Self {
+		let span = Span::whole(&buffer);
+		Self { buffer, span }
+	}
+}
+
+impl HeldPayload {
+	pub(super) fn octets(&self) -> &[u8] {
+		self.span.of(&self.buffer)
+	}
+
+	/// The first `len` octets of the payload, in the same buffer.
+	#[cfg(feature = "bpsec")]
+	pub(super) fn first(self, len: usize) -> Self {
+		Self { span: self.span.first(len), ..self }
+	}
+}
 
 /// The octets that a bundle holds.
 pub(super) enum HeldOctets {
-	/// The buffer that arrived.
-	Arrived {
-		octets: Vec<u8>,
-		/// The place of the payload in `octets`.
-		payload: Span,
-	},
-	/// The parts of a bundle that this node made.
-	Made { head: Vec<u8>, payload: Vec<u8>, tail: Vec<u8> },
+	/// The buffer that arrived, which holds the whole bundle.
+	Arrived(HeldPayload),
+	/// The parts of a bundle that this node wrote.
+	Made { head: Vec<u8>, payload: HeldPayload, tail: Vec<u8> },
 }
 
 impl HeldOctets {
-	/// The bundle of the blocks in `head` and a payload block after them, which
-	/// holds `payload` and a CRC of the kind `checksum`.
-	pub(super) fn made(mut head: Writer, payload: Vec<u8>, checksum: Option<Checksum>) -> Self {
-		let start = head.position();
-		BlockHeader::payload(checksum).write(&mut head, payload.len());
+	/// The bundle that arrived in `buffer`, with its payload at `span`.
+	pub(super) const fn arrived(buffer: Vec<u8>, span: Span) -> Self {
+		Self::Arrived(HeldPayload { buffer, span })
+	}
 
+	/// The bundle of the blocks in `head`, whose last one is `open` and holds
+	/// `payload`.
+	pub(super) fn made(head: Vec<u8>, open: &OpenPayload, payload: HeldPayload) -> Self {
 		let mut tail = Writer::default();
-		if let Some(checksum) = checksum {
-			tail.encoded(checksum.field([head.since(start), &payload]));
+		if let Some(checksum) = open.header().checksum {
+			tail.encoded(checksum.field([open.head().of(&head), payload.octets()]));
 		}
+
 		tail.close_bundle();
 
-		Self::Made { head: head.into_octets(), payload, tail: tail.into_octets() }
+		Self::Made { head, payload, tail: tail.into_octets() }
 	}
 
 	/// The octets before the payload, the payload, and the octets after it.
 	fn parts(&self) -> [&[u8]; 3] {
 		match self {
-			Self::Arrived { octets, payload } => payload.split(octets),
-			Self::Made { head, payload, tail } => [head, payload, tail],
+			Self::Arrived(held) => held.span.split(&held.buffer),
+			Self::Made { head, payload, tail } => [head, payload.octets(), tail],
+		}
+	}
+
+	/// The octets before the payload, and the payload, which a security context
+	/// changes in place.
+	#[cfg(feature = "bpsec")]
+	pub(super) fn split_mut(&mut self) -> (&[u8], &mut [u8]) {
+		match self {
+			Self::Arrived(held) => held.span.split_mut(&mut held.buffer),
+			Self::Made { head, payload, .. } => {
+				let (_, octets) = payload.span.split_mut(&mut payload.buffer);
+				(head, octets)
+			}
+		}
+	}
+
+	/// The payload, in the buffer that holds it.
+	#[cfg(feature = "bpsec")]
+	pub(super) fn into_payload(self) -> HeldPayload {
+		match self {
+			Self::Arrived(payload) | Self::Made { payload, .. } => payload,
 		}
 	}
 
@@ -83,13 +129,12 @@ impl HeldOctets {
 ///
 /// ```
 /// # use core::time::Duration;
-/// # use tightbeam::bundle::{Birth, BundleBuilder, BundleRefusal, EndpointId, Lifetime};
+/// # use tightbeam::bundle::{Birth, BundleBuilder, BundleRefusal, Lifetime};
 /// # let birth = Birth::Unclocked { sequence: 0, age: Duration::ZERO };
-/// # let source: EndpointId = "ipn:10.1".parse()?;
-/// # let sender = source.node().ok_or(BundleRefusal::NotANode)?;
 /// # let bundle = BundleBuilder::new("ipn:20.1".parse()?, birth)
-/// #     .with_source(source)
+/// #     .with_source("ipn:10.1".parse()?)
 /// #     .build(Lifetime::from_millis(3_600_000), b"telemetry")?;
+/// let sender = "ipn:10.0".parse()?;
 /// let departure = bundle.departure(&sender, Duration::ZERO)?;
 ///
 /// let mut link = Vec::new();

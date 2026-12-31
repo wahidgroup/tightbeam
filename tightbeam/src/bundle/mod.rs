@@ -8,19 +8,25 @@
 //!
 //! # Guarantees
 //!
-//! - Each [`Bundle`], arrived or made here, meets RFC 9171 §4 in the fields that the codec reads.
-//! - A hop changes the Previous Node, the Bundle Age, and the Hop Count Block alone.
+//! - Each [`Bundle`] meets RFC 9171 §4 and RFC 9172 §3 in the fields that the codec reads.
+//! - A hop replaces the Previous Node Block, changes an age and a hop count in
+//!   the clear, and removes the operations on these blocks that it can read.
 //! - The payload stays in one buffer, which a [`Bundle`] owns and a [`BundleOctets`] borrows.
 //!
 //! # What a bundle does not prove
 //!
 //! A CRC finds accidental damage alone. The source, the payload, and the hop
-//! count of a bundle are claims of the nodes that it came through. A signature
-//! inside the payload proves the payload, and leaves the other two unproven.
+//! count of a bundle are claims of the nodes that it came through. With the
+//! feature `bpsec`, a bundle that meets a demand for an operation of its source
+//! on the payload proves both ([`security`]).
+//!
+//! An extension block stays a claim until a verified operation covers it. A hop
+//! count in the clear always does, because each hop changes it.
 //!
 //! # Sources
 //!
 //! - RFC 9171, Bundle Protocol Version 7: <https://datatracker.ietf.org/doc/html/rfc9171>
+//! - RFC 9172, Bundle Protocol Security: <https://datatracker.ietf.org/doc/html/rfc9172>
 //! - RFC 9758, Updates to the 'ipn' URI Scheme: <https://datatracker.ietf.org/doc/html/rfc9758>
 
 mod block;
@@ -35,6 +41,7 @@ mod octets;
 mod primary;
 mod registry;
 mod report;
+pub mod security;
 mod time;
 
 pub use block::{BlockFlags, BlockType, ExtensionBlock, HopCount, Unprocessable};
@@ -53,10 +60,11 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use crate::bundle::block::{Extensions, OpenPayload};
+use crate::bundle::block::{BlockHeader, Extensions, OpenPayload, PAYLOAD_NUMBER};
 use crate::bundle::cbor::{Reader, Span, Writer};
-use crate::bundle::octets::HeldOctets;
+use crate::bundle::octets::{HeldOctets, HeldPayload};
 use crate::bundle::primary::{ArrivedPrimary, BundleFlags, Primary};
+use crate::bundle::security::SecurityOperation;
 
 /// The most octets and extension blocks that [`Bundle::decode`] accepts.
 ///
@@ -98,12 +106,13 @@ impl BundleLimits {
 	}
 }
 
-/// A bundle that meets the format rules of RFC 9171 §4 in the fields that the
-/// codec reads.
+/// A bundle that meets the format rules of RFC 9171 §4 and of RFC 9172 §3 in
+/// the fields that the codec reads.
 ///
-/// The codec reads the targets of a security block, and leaves the rest of that
-/// block to BPSec. It also leaves the payload, the data of a block that BPSec
-/// encrypts, and the data of a block of an unknown type.
+/// The codec leaves three fields unread: the payload, the data of a block that
+/// BPSec encrypts, and the data of a block of an unknown type. It checks the
+/// encoding of the values that a security context defines, up to 16 levels
+/// deep, and leaves their meaning to that context.
 ///
 /// # Examples
 ///
@@ -112,17 +121,15 @@ impl BundleLimits {
 /// ```
 /// use core::time::Duration;
 ///
-/// use tightbeam::bundle::{Bundle, BundleLimits, BundleRefusal, EndpointId, HopCount};
+/// use tightbeam::bundle::{Bundle, BundleLimits, BundleRefusal, HopCount};
 ///
 /// # use tightbeam::bundle::{Birth, BundleBuilder, Lifetime};
 /// # let birth = Birth::Unclocked { sequence: 0, age: Duration::ZERO };
-/// # let source: EndpointId = "ipn:10.1".parse()?;
-/// # let sender = source.node().ok_or(BundleRefusal::NotANode)?;
 /// # let made = BundleBuilder::new("ipn:20.1".parse()?, birth)
-/// #     .with_source(source)
+/// #     .with_source("ipn:10.1".parse()?)
 /// #     .build(Lifetime::from_millis(3_600_000), b"telemetry")?;
-/// # let octets = made.departure(&sender, Duration::ZERO)?.to_vec();
-/// let relay = "ipn:15.0".parse::<EndpointId>()?.node().ok_or(BundleRefusal::NotANode)?;
+/// # let octets = made.departure(&"ipn:10.0".parse()?, Duration::ZERO)?.to_vec();
+/// let relay = "ipn:15.0".parse()?;
 ///
 /// let bundle = Bundle::decode(octets, &BundleLimits::default())?;
 /// let departure = bundle.departure(&relay, Duration::from_secs(90))?;
@@ -150,6 +157,9 @@ struct Preamble {
 	extensions: Extensions,
 	/// The octets of the payload block ahead of the payload.
 	payload_head: Span,
+	/// The fields of the payload block.
+	#[cfg(feature = "bpsec")]
+	payload_header: BlockHeader,
 }
 
 impl Preamble {
@@ -157,13 +167,13 @@ impl Preamble {
 	///
 	/// This is the one constructor. It holds each rule that joins two of the
 	/// primary block, the extension blocks, and the payload block.
-	fn read(reader: &mut Reader<'_>, limits: &BundleLimits) -> Result<(Self, OpenPayload), BundleRefusal> {
+	fn read(reader: &mut Reader<'_>, max_extension_blocks: usize) -> Result<(Self, OpenPayload), BundleRefusal> {
 		reader.open_bundle()?;
 		let ArrivedPrimary { primary, timestamp, fragment } = ArrivedPrimary::read(reader)?;
 		let primary_head = reader.span_from(0);
-		let (extensions, payload) = Extensions::read(reader, limits.max_extension_blocks)?;
+		let (extensions, payload) = Extensions::read(reader, max_extension_blocks)?;
 
-		let requests_report = extensions.requests_report() || payload.flags().reports_unprocessable();
+		let requests_report = extensions.requests_report() || payload.header().flags.reports_unprocessable();
 		if primary.forbids_reports() && requests_report {
 			return Err(BundleRefusal::ForbiddenReport);
 		}
@@ -173,8 +183,63 @@ impl Preamble {
 
 		let birth = Birth::stated(timestamp, extensions.age())?;
 		let extent = fragment.map(|fields| fields.extent(payload.len())).transpose()?;
-		let preamble = Self { primary, primary_head, birth, extent, extensions, payload_head: payload.head() };
+		let preamble = Self {
+			primary,
+			primary_head,
+			birth,
+			extent,
+			extensions,
+			payload_head: payload.head(),
+			#[cfg(feature = "bpsec")]
+			payload_header: *payload.header(),
+		};
 		Ok((preamble, payload))
+	}
+}
+
+/// The octets of a bundle that this node writes, up to the first octet of its
+/// payload.
+struct NewHead {
+	octets: Vec<u8>,
+	preamble: Preamble,
+	payload: OpenPayload,
+}
+
+impl NewHead {
+	/// The blocks in `blocks`, and after them the start of a payload block that
+	/// has the fields of `header` and holds `len` octets.
+	///
+	/// The octets go through the same rules as those of a bundle that arrives.
+	fn new(mut blocks: Writer, header: &BlockHeader, len: usize) -> Result<Self, BundleRefusal> {
+		header.write(&mut blocks, len);
+
+		let octets = blocks.into_octets();
+		let (preamble, payload) = Preamble::read(&mut Reader::new(&octets), usize::MAX)?;
+		Ok(Self { octets, preamble, payload })
+	}
+
+	/// The bundle that holds `payload`, whose length is the one that
+	/// [`Self::new`] took.
+	///
+	/// The rest of the bundle needs no check, because [`HeldOctets::made`]
+	/// writes the CRC and the break from the payload itself.
+	fn close(self, payload: HeldPayload) -> Bundle {
+		let octets = HeldOctets::made(self.octets, &self.payload, payload);
+		Bundle { octets, preamble: self.preamble }
+	}
+}
+
+#[cfg(feature = "bpsec")]
+impl Preamble {
+	/// The canonical form of the primary block, which `head` holds (RFC 9172
+	/// §4).
+	fn canonical_primary(&self, head: &[u8]) -> Result<Vec<u8>, BundleRefusal> {
+		let mut reader = Reader::new(self.primary_head.of(head));
+		reader.open_bundle()?;
+
+		let mut writer = Writer::default();
+		reader.copy_definite(&mut writer)?;
+		Ok(writer.into_octets())
 	}
 }
 
@@ -195,24 +260,18 @@ impl Bundle {
 
 		let octets = octets.into();
 		let mut reader = Reader::new(&octets);
-		let (preamble, payload) = Preamble::read(&mut reader, limits)?;
+		let (preamble, payload) = Preamble::read(&mut reader, limits.max_extension_blocks)?;
 		let payload = payload.close(&mut reader)?;
 		reader.close_bundle()?;
 
-		Ok(Self { octets: HeldOctets::Arrived { octets, payload }, preamble })
+		Ok(Self { octets: HeldOctets::arrived(octets, payload), preamble })
 	}
 
-	/// The bundle of the blocks in `head`, which a [`BundleBuilder`] wrote, and
-	/// of a payload block after them.
-	///
-	/// The octets ahead of the payload go through the same rules as those of a
-	/// bundle that arrives. The rest needs no check, because
-	/// [`HeldOctets::made`] writes the length, the CRC, and the break from the
-	/// payload itself.
-	fn made(head: Writer, payload: Vec<u8>, checksum: Option<Checksum>) -> Result<Self, BundleRefusal> {
-		let octets = HeldOctets::made(head, payload, checksum);
-		let (preamble, _) = Preamble::read(&mut Reader::new(octets.head()), &BundleLimits::default())?;
-		Ok(Self { octets, preamble })
+	/// The bundle of the blocks in `blocks` and a payload block after them,
+	/// which has the fields of `header` and holds `payload`.
+	fn made(blocks: Writer, header: &BlockHeader, payload: HeldPayload) -> Result<Self, BundleRefusal> {
+		let head = NewHead::new(blocks, header, payload.octets().len())?;
+		Ok(head.close(payload))
 	}
 
 	/// The identity of the bundle, or `None` for a bundle with no source.
@@ -274,7 +333,8 @@ impl Bundle {
 		self.has(BundleFlags::IS_RECORD)
 	}
 
-	/// Whether a node can fragment the bundle.
+	/// Whether a node can fragment the bundle. A node checks no security
+	/// operation of a fragment, so such a bundle can lose its proof on the way.
 	#[must_use]
 	pub const fn may_fragment(&self) -> bool {
 		!self.has(BundleFlags::MUST_NOT_FRAGMENT)
@@ -319,7 +379,36 @@ impl Bundle {
 		self.preamble.extensions.views(self.octets.head())
 	}
 
-	/// The payload.
+	/// The security operations that this node can read, in the order of their
+	/// blocks. An encrypted integrity block hides the operations that it holds.
+	pub fn security_operations(&self) -> impl Iterator<Item = SecurityOperation<'_>> {
+		self.preamble.extensions.operations(self.octets.head())
+	}
+
+	/// Whether a security operation encrypts the payload.
+	///
+	/// # Examples
+	///
+	/// ```
+	/// use tightbeam::bundle::Bundle;
+	///
+	/// /// The payload of `bundle`, once it is plaintext.
+	/// fn plaintext(bundle: &Bundle) -> Option<&[u8]> {
+	///     if bundle.has_encrypted_payload() {
+	///         None
+	///     } else {
+	///         Some(bundle.payload())
+	///     }
+	/// }
+	/// ```
+	#[must_use]
+	pub fn has_encrypted_payload(&self) -> bool {
+		self.security_operations()
+			.any(|operation| operation.encrypts() && operation.target() == PAYLOAD_NUMBER)
+	}
+
+	/// The payload, which is ciphertext when [`Self::has_encrypted_payload`]
+	/// says so.
 	#[must_use]
 	pub fn payload(&self) -> &[u8] {
 		self.octets.payload()
@@ -335,6 +424,16 @@ impl Bundle {
 		self.octets.encoding()
 	}
 
+	/// Whether a field that leaves the node with the bundle names a LocalNode
+	/// endpoint, which each node uses for itself (RFC 9758 §5.4): an address,
+	/// the source of a security operation, or the subject of a status report.
+	fn names_local_node(&self) -> bool {
+		let Preamble { primary, extensions, .. } = &self.preamble;
+		let reports_local_node =
+			|| StatusReport::try_from(self).is_ok_and(|report| report.subject().source().is_local_node());
+		primary.names_local_node() || extensions.has_local_security_source() || reports_local_node()
+	}
+
 	/// The encoded bundle as it leaves the node `sender`, which held it for the
 	/// time `held` since it arrived or was made (RFC 9171 §5.4, step 4).
 	///
@@ -342,6 +441,10 @@ impl Bundle {
 	/// - The age, when the bundle has one, is higher by `held`.
 	/// - The Previous Node Block names `sender`. A bundle has none when `sender` is the node of its source.
 	/// - An anonymous bundle names `sender` only in place of a Previous Node Block that it arrived with.
+	/// - A security operation on one of these blocks leaves the bundle, because
+	///   the block changes. The block takes a CRC when it has none.
+	/// - An encrypted signature stays, because this node cannot read it, and
+	///   fails its check when it covers a block that this node changed.
 	/// - Each other block keeps its octets, and so does a hop count or an age that BPSec encrypts.
 	///
 	/// The result has one extension block more at most, which counts against
@@ -350,10 +453,12 @@ impl Bundle {
 	/// # Errors
 	///
 	/// - [`BundleRefusal::HopLimitExceeded`] -- the bundle has made all its hops.
-	/// - [`BundleRefusal::LocalNode`] -- `sender` or an address of the primary block is a LocalNode endpoint.
+	/// - [`BundleRefusal::LocalNode`] -- `sender`, an address of the primary
+	///   block, the source of a security operation, or the source of the bundle
+	///   that a status report names is a LocalNode endpoint.
 	pub fn departure(&self, sender: &NodeId, held: Duration) -> Result<BundleOctets<'_>, BundleRefusal> {
 		let Preamble { primary, primary_head, extensions, payload_head, .. } = &self.preamble;
-		if primary.names_local_node() || sender.is_local_node() {
+		if sender.is_local_node() || self.names_local_node() {
 			return Err(BundleRefusal::LocalNode);
 		}
 
@@ -366,13 +471,14 @@ impl Bundle {
 			!source.is_on(sender)
 		};
 
-		let previous = names_sender.then(|| (sender, primary.checksum().unwrap_or_default()));
-
+		let previous = names_sender.then_some(sender);
 		let arrived = self.octets.head();
 		let mut head = Writer::default();
 		head.encoded(primary_head.of(arrived));
-		extensions.write_departure(&mut head, arrived, previous, held)?;
+
+		extensions.write_departure(&mut head, arrived, previous, held, primary.block_checksum())?;
 		head.encoded(payload_head.of(arrived));
+
 		Ok(self.octets.with_head(head.into_octets()))
 	}
 }
@@ -395,29 +501,7 @@ mod tests {
 	use super::fixtures::{decode, endpoint, flag, node, raw_bundle, RawBlock, RawPrimary};
 	use super::*;
 	use crate::tb_cases;
-	use crate::testing::vectors::unhex;
-
-	/// The final bundles of RFC 9173 Appendix A, in the order of its examples.
-	const RFC9173_EXAMPLES: [&str; 4] = [
-		"9f88070000820282010282028202018202820201820018281a000f4240850b02000058568101010182028202018282010782\
-		03008181820158403bdc69b3a34a2b5d3a8554368bd1e808f606219d2a10a846eae3886ae4ecc83c4ee550fdfb1cc636b904\
-		e2f1a73e303dcd4b6ccece003e95e8164dcc89a156e185010100005823526561647920746f2067656e657261746520612033\
-		322d62797465207061796c6f6164ff",
-		"9f88070000820282010282028202018202820201820018281a000f4240850c02010058508101020182028202018482014c54\
-		77656c76653132313231328202018203581869c411276fecddc4780df42c8a2af89296fabf34d7fae7008204008181820150\
-		efa4b5ac0108e3816c5606479801bc04850101000058233a09c1e63fe23a7f66a59c7303837241e070b02619fc59c5214a22\
-		f08cd70795e73e9aff",
-		"9f88070000820282010282028202018202820201820018281a000f4240850b030000585c8200020101820282030082820105\
-		820300828182015820cac6ce8e4c5dae57988b757e49a6dd1431dc04763541b2845098265bc817241b81820158203ed614c0\
-		d97f49b3633627779aa18a338d212bf3c92b97759d9739cd50725596850c0401005834810102018202820201838201\
-		4c5477656c76653132313231328202018204008181820150efa4b5ac0108e3816c5606479801bc0485070200004319012c85\
-		0101000058233a09c1e63fe23a7f66a59c7303837241e070b02619fc59c5214a22f08cd70795e73e9aff",
-		"9f88070000820282010282028202018202820201820018281a000f4240850b0300005846438ed6208eb1c1ffb94d95217516\
-		7df0902902064a2983910c4fb2340790bf420a7d1921d5bf7c4721e02ab87a93ab1e0b75cf62e4948727c8b5dae46ed2af05\
-		439b88029191850c0201005849820301020182028202018382014c5477656c76653132313231328202038204078281820150\
-		220ffc45c8a901999ecc60991dd78b2981820150d2c51cb2481792dae8b21d848cede99b8501010000582390eab645759337\
-		9298a8724e16e61f837488e127212b59ac91f8a86287b7d07630a122ff",
-	];
+	use crate::testing::vectors::{rfc9173, unhex};
 
 	const PRIMARY: RawPrimary = RawPrimary::DATA;
 	const ANONYMOUS: RawPrimary = RawPrimary { source: "dtn:none", flags: flag::MUST_NOT_FRAGMENT, ..PRIMARY };
@@ -430,15 +514,26 @@ mod tests {
 	const HOP_COUNT: RawBlock = RawBlock::new(10, 4, "820602");
 	const PAYLOAD: RawBlock = RawBlock::PAYLOAD;
 
-	/// The security source and the parameters of a BIB, which the codec does
-	/// not read.
 	const BIB_OF_PRIMARY: RawBlock = RawBlock::new(11, 5, "8100010082028201008181820141ff");
 	const BIB_OF_PAYLOAD: RawBlock = RawBlock::new(11, 5, "8101010082028201008181820141ff");
+	const BIB_OF_AGE: RawBlock = RawBlock::new(11, 5, "8103010082028201008181820141fe");
+	const BIB_OF_HOP_COUNT: RawBlock = RawBlock::new(11, 5, "8104010082028201008181820141fd");
+	const BIB_OF_AGE_AND_PAYLOAD: RawBlock = RawBlock::new(11, 5, "820301010082028201008281820141fe81820141ff");
+	const BIB_OF_AGE_AND_HOP_COUNT: RawBlock = RawBlock::new(11, 5, "820304010082028201008281820141fe81820141fd");
+	const BIB_OF_PAYLOAD_AND_HOP_COUNT: RawBlock = RawBlock::new(11, 5, "820104010082028201008281820141ff81820141fd");
 	const ENCRYPTED_BIB: RawBlock = RawBlock::new(11, 5, "deadbeef");
 	const BCB_OF_BIB: RawBlock = RawBlock::new(12, 6, "8105020082028201008181820141ff");
+	const BCB_OF_PAYLOAD: RawBlock = RawBlock { flags: 1, ..RawBlock::new(12, 6, "8101020082028201008181820141ff") };
 	const BCB_OF_AGE: RawBlock = RawBlock::new(12, 6, "8103020082028201008181820141ff");
 	const BCB_OF_BLOCK_7: RawBlock = RawBlock::new(12, 6, "8107020082028201008181820141ff");
-	const BCB_OF_AGE_AND_HOP_COUNT: RawBlock = RawBlock::new(12, 6, "820304020082028201008181820141ff");
+	const BCB_OF_BLOCK_3: RawBlock = RawBlock::new(12, 6, "8103020082028201008181820141fe");
+	const BCB_OF_BLOCKS_3_AND_7: RawBlock = RawBlock::new(12, 6, "820307020082028201008281820141fe81820141ff");
+	const BCB_OF_AGE_AND_HOP_COUNT: RawBlock = RawBlock::new(
+		12,
+		6,
+		"8203040200820282010082\
+		81820141ff81820141ff",
+	);
 	const ENCRYPTED_PREVIOUS_NODE: RawBlock = RawBlock::new(6, 7, "deadbeef");
 	const ENCRYPTED_AGE: RawBlock = RawBlock::new(7, 3, "deadbeef");
 	const ENCRYPTED_HOP_COUNT: RawBlock = RawBlock::new(10, 4, "deadbeef");
@@ -497,7 +592,7 @@ mod tests {
 			),
 			with_an_integrity_block_for_the_payload_and_the_primary => (
 				UNCHECKED,
-				&[RawBlock::new(11, 5, "820100010082028201008181820141ff"), PAYLOAD],
+				&[RawBlock::new(11, 5, "820100010082028201008281820141ff81820141ff"), PAYLOAD],
 			),
 			with_an_integrity_block_ahead_of_an_encrypted_one => (
 				UNCHECKED,
@@ -679,7 +774,7 @@ mod tests {
 				&[RawBlock::new(7, 2, "0500"), PAYLOAD],
 				BundleRefusal::TrailingOctets,
 			),
-			with_a_security_block_of_no_targets => (
+			with_a_security_block_of_no_target_list => (
 				PRIMARY,
 				&[RawBlock::new(12, 2, "01"), PAYLOAD],
 				BundleRefusal::UnexpectedItem,
@@ -809,7 +904,7 @@ mod tests {
 	// what those bundles leave out. Example 3 has it all.
 	tb_cases! {
 		fn a_published_security_example_meets_the_format((example, refusal): (usize, Option<BundleRefusal>)) {
-			assert_eq!(decode(unhex(RFC9173_EXAMPLES[example - 1])).err(), refusal);
+			assert_eq!(decode(unhex(rfc9173::BUNDLES[example - 1])).err(), refusal);
 		}
 		cases {
 			with_an_integrity_block_for_the_payload => (1, Some(BundleRefusal::UnprotectedPrimary)),
@@ -820,8 +915,31 @@ mod tests {
 	}
 
 	#[test]
+	fn a_block_says_whether_it_is_encrypted() -> Result<(), BundleRefusal> {
+		let bundle = decode(raw_bundle(PRIMARY, &[ENCRYPTED_AGE, BCB_OF_AGE, HOP_COUNT, PAYLOAD]))?;
+		let encrypted: Vec<bool> = bundle.extension_blocks().map(|block| block.is_encrypted()).collect();
+		assert_eq!(encrypted, [true, false, false]);
+		Ok(())
+	}
+
+	tb_cases! {
+		fn a_bundle_says_whether_its_payload_is_encrypted(
+			(blocks, is_encrypted): (&[RawBlock], bool)
+		) -> Result<(), BundleRefusal> {
+			assert_eq!(decode(raw_bundle(PRIMARY, blocks))?.has_encrypted_payload(), is_encrypted);
+			Ok(())
+		}
+		cases {
+			by_a_confidentiality_block => (&[BCB_OF_PAYLOAD, PAYLOAD], true),
+			and_not_by_one_on_another_block => (&[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD], false),
+			and_not_by_an_integrity_block => (&[BIB_OF_PAYLOAD, PAYLOAD], false),
+			and_not_by_no_block => (&[PAYLOAD], false),
+		}
+	}
+
+	#[test]
 	fn a_published_security_example_gives_its_fields() -> Result<(), BundleRefusal> {
-		let bundle = decode(unhex(RFC9173_EXAMPLES[2]))?;
+		let bundle = decode(unhex(rfc9173::BUNDLES[2]))?;
 		let types: Vec<_> = bundle
 			.extension_blocks()
 			.map(|block| (block.block_type(), block.number()))
@@ -851,7 +969,6 @@ mod tests {
 	tb_cases! {
 		fn a_limit_holds_for_a_bundle_of_79_octets_and_2_blocks((limits, refusal): (BundleLimits, Option<BundleRefusal>)) {
 			let octets = raw_bundle(PRIMARY, &[AGE, HOP_COUNT, PAYLOAD]);
-
 			assert_eq!(Bundle::decode(octets, &limits).err(), refusal);
 		}
 		cases {
@@ -947,6 +1064,15 @@ mod tests {
 	/// CRC of the primary block to the block that it adds.
 	const PRIMARY_CRC16: RawPrimary = RawPrimary { checksum: Some(Checksum::Crc16X25), ..PRIMARY };
 
+	/// The targets of the block are an array of indefinite length.
+	const INDEFINITE_BIB_OF_PAYLOAD: RawBlock = RawBlock::new(11, 5, "9f01ff01008202820a0081818201f6");
+
+	/// The confidentiality block 6 of `data`, with the replicate flag and
+	/// another CRC than the primary block.
+	const fn in_each_fragment(data: &'static str) -> RawBlock {
+		with_flags(with_checksum(RawBlock::new(12, 6, data), Some(Checksum::Crc32C)), 0x01)
+	}
+
 	/// The Previous Node Block of `ipn:15.0`.
 	const RELAY: RawBlock = RawBlock::new(6, 2, "8202820f00");
 
@@ -988,13 +1114,91 @@ mod tests {
 				&[UNKNOWN, BIB_OF_PAYLOAD, with_flags(PAYLOAD, 0x01)],
 				&[RELAY, UNKNOWN, BIB_OF_PAYLOAD, with_flags(PAYLOAD, 0x01)],
 			),
+			with_a_signature_of_an_indefinite_length => (
+				&[INDEFINITE_BIB_OF_PAYLOAD, PAYLOAD],
+				&[RELAY, INDEFINITE_BIB_OF_PAYLOAD, PAYLOAD],
+			),
+			with_a_signature_on_an_age => (
+				&[AGE, BIB_OF_AGE, PAYLOAD],
+				&[RELAY, RawBlock::new(7, 3, "1901f4"), PAYLOAD],
+			),
+			with_a_signature_on_a_hop_count => (
+				&[BIB_OF_HOP_COUNT, HOP_COUNT, PAYLOAD],
+				&[RELAY, RawBlock::new(10, 4, "820603"), PAYLOAD],
+			),
+			with_a_signature_on_an_age_and_the_payload => (
+				&[AGE, BIB_OF_AGE_AND_PAYLOAD, PAYLOAD],
+				&[RELAY, RawBlock::new(7, 3, "1901f4"), BIB_OF_PAYLOAD, PAYLOAD],
+			),
+			with_a_signature_on_the_payload_and_a_hop_count => (
+				&[HOP_COUNT, BIB_OF_PAYLOAD_AND_HOP_COUNT, PAYLOAD],
+				&[RELAY, RawBlock::new(10, 4, "820603"), BIB_OF_PAYLOAD, PAYLOAD],
+			),
+			with_a_signature_in_place_of_the_crc_of_an_age => (
+				&[with_checksum(AGE, None), BIB_OF_AGE, PAYLOAD],
+				&[RELAY, RawBlock::new(7, 3, "1901f4"), PAYLOAD],
+			),
+			with_a_signature_in_place_of_the_crc_of_a_hop_count => (
+				&[BIB_OF_HOP_COUNT, with_checksum(HOP_COUNT, None), with_checksum(AGE, None), PAYLOAD],
+				&[
+					RELAY,
+					RawBlock::new(10, 4, "820603"),
+					with_checksum(RawBlock::new(7, 3, "1901f4"), None),
+					PAYLOAD,
+				],
+			),
+			with_a_signature_in_place_of_the_crc_of_its_second_target => (
+				&[with_checksum(HOP_COUNT, None), BIB_OF_PAYLOAD_AND_HOP_COUNT, PAYLOAD],
+				&[RELAY, RawBlock::new(10, 4, "820603"), BIB_OF_PAYLOAD, PAYLOAD],
+			),
+			with_a_signature_in_place_of_the_crc_of_its_first_target => (
+				&[with_checksum(AGE, None), BIB_OF_AGE_AND_PAYLOAD, PAYLOAD],
+				&[RELAY, RawBlock::new(7, 3, "1901f4"), BIB_OF_PAYLOAD, PAYLOAD],
+			),
+			with_a_signature_in_place_of_the_crc_of_both_targets => (
+				&[with_checksum(AGE, None), with_checksum(HOP_COUNT, None), BIB_OF_AGE_AND_HOP_COUNT, PAYLOAD],
+				&[RELAY, RawBlock::new(7, 3, "1901f4"), RawBlock::new(10, 4, "820603"), PAYLOAD],
+			),
+			with_the_second_signature_in_place_of_a_crc => (
+				&[
+					BIB_OF_PAYLOAD,
+					with_flags(with_checksum(HOP_COUNT, None), 0x01),
+					with_number(BIB_OF_HOP_COUNT, 8),
+					PAYLOAD,
+				],
+				&[RELAY, BIB_OF_PAYLOAD, with_flags(RawBlock::new(10, 4, "820603"), 0x01), PAYLOAD],
+			),
+			with_a_signature_on_a_hop_count_of_another_crc => (
+				&[BIB_OF_HOP_COUNT, with_checksum(HOP_COUNT, Some(Checksum::Crc32C)), PAYLOAD],
+				&[RELAY, with_checksum(RawBlock::new(10, 4, "820603"), Some(Checksum::Crc32C)), PAYLOAD],
+			),
 			with_an_encrypted_age_and_hop_count => (
 				&[ENCRYPTED_AGE, ENCRYPTED_HOP_COUNT, BCB_OF_AGE_AND_HOP_COUNT, PAYLOAD],
 				&[RELAY, ENCRYPTED_AGE, ENCRYPTED_HOP_COUNT, BCB_OF_AGE_AND_HOP_COUNT, PAYLOAD],
 			),
 			with_an_encrypted_previous_node => (
 				&[ENCRYPTED_PREVIOUS_NODE, BCB_OF_BLOCK_7, PAYLOAD],
-				&[with_number(RELAY, 7), BCB_OF_BLOCK_7, PAYLOAD],
+				&[with_number(RELAY, 7), PAYLOAD],
+			),
+			with_an_encrypted_previous_node_and_an_unknown_block => (
+				&[ENCRYPTED_PREVIOUS_NODE, with_number(UNKNOWN, 3), BCB_OF_BLOCKS_3_AND_7, PAYLOAD],
+				&[with_number(RELAY, 7), with_number(UNKNOWN, 3), BCB_OF_BLOCK_3, PAYLOAD],
+			),
+			with_an_encrypted_previous_node_and_payload => (
+				&[
+					ENCRYPTED_PREVIOUS_NODE,
+					in_each_fragment("820701020082028201008281820141fe81820141ff"),
+					PAYLOAD,
+				],
+				&[
+					with_number(RELAY, 7),
+					in_each_fragment("8101020082028201008181820141ff"),
+					PAYLOAD,
+				],
+			),
+			with_a_signature_that_the_node_cannot_read => (
+				&[ENCRYPTED_PREVIOUS_NODE, with_number(BCB_OF_BLOCK_7, 8), ENCRYPTED_BIB, BCB_OF_BIB, PAYLOAD],
+				&[with_number(RELAY, 7), ENCRYPTED_BIB, BCB_OF_BIB, PAYLOAD],
 			),
 			with_the_lowest_numbers_in_use => (
 				&[with_number(UNKNOWN, 3), with_number(UNKNOWN, u64::MAX), with_number(UNKNOWN, 2), PAYLOAD],
@@ -1077,9 +1281,8 @@ mod tests {
 	#[test]
 	fn a_departure_from_the_source_has_no_encrypted_previous_node() -> Result<(), BundleRefusal> {
 		let bundle = decode(raw_bundle(PRIMARY, &[ENCRYPTED_PREVIOUS_NODE, BCB_OF_BLOCK_7, PAYLOAD]))?;
-
 		let departure = bundle.departure(&node("ipn:10.0"), Duration::ZERO)?;
-		assert_eq!(departure.to_vec(), raw_bundle(PRIMARY, &[BCB_OF_BLOCK_7, PAYLOAD]));
+		assert_eq!(departure.to_vec(), raw_bundle(PRIMARY, &[PAYLOAD]));
 		Ok(())
 	}
 
@@ -1101,7 +1304,7 @@ mod tests {
 			with_a_previous_node => (&[PREVIOUS_NODE, PAYLOAD], &[RELAY, PAYLOAD]),
 			with_an_encrypted_previous_node => (
 				&[ENCRYPTED_PREVIOUS_NODE, BCB_OF_BLOCK_7, PAYLOAD],
-				&[with_number(RELAY, 7), BCB_OF_BLOCK_7, PAYLOAD],
+				&[with_number(RELAY, 7), PAYLOAD],
 			),
 		}
 	}
@@ -1133,17 +1336,39 @@ mod tests {
 	}
 
 	tb_cases! {
-		fn a_local_node_endpoint_never_leaves_its_node((primary, sender): (RawPrimary, &str)) -> Result<(), BundleRefusal> {
-			let bundle = decode(raw_bundle(primary, &[PAYLOAD]))?;
+		fn a_local_node_endpoint_never_leaves_its_node(
+			(primary, blocks, sender): (RawPrimary, &[RawBlock], &str)
+		) -> Result<(), BundleRefusal> {
+			let bundle = decode(raw_bundle(primary, blocks))?;
 			let departure = bundle.departure(&node(sender), Duration::ZERO);
 			assert_eq!(departure.err(), Some(BundleRefusal::LocalNode));
 			Ok(())
 		}
 		cases {
-			as_the_destination => (RawPrimary { destination: "ipn:!.1", ..PRIMARY }, "ipn:15.0"),
-			as_the_source => (RawPrimary { source: "ipn:!.1", ..PRIMARY }, "ipn:15.0"),
-			as_the_report_to_endpoint => (RawPrimary { report_to: "ipn:!.1", ..PRIMARY }, "ipn:15.0"),
-			as_the_sender => (PRIMARY, "ipn:!.0"),
+			as_the_destination => (RawPrimary { destination: "ipn:!.1", ..PRIMARY }, &[PAYLOAD], "ipn:15.0"),
+			as_the_source => (RawPrimary { source: "ipn:!.1", ..PRIMARY }, &[PAYLOAD], "ipn:15.0"),
+			as_the_report_to_endpoint => (RawPrimary { report_to: "ipn:!.1", ..PRIMARY }, &[PAYLOAD], "ipn:15.0"),
+			as_the_sender => (PRIMARY, &[PAYLOAD], "ipn:!.0"),
+			as_a_security_source => (
+				PRIMARY,
+				&[RawBlock::new(11, 5, "810101008202821affffffff008181820141ff"), PAYLOAD],
+				"ipn:15.0",
+			),
+			as_the_source_of_an_encryption => (
+				PRIMARY,
+				&[AGE, RawBlock::new(12, 6, "810302008202821affffffff008181820141ff"), PAYLOAD],
+				"ipn:15.0",
+			),
+			as_the_second_security_source => (
+				PRIMARY,
+				&[BIB_OF_PRIMARY, RawBlock::new(11, 6, "810101008202821affffffff008181820141ff"), PAYLOAD],
+				"ipn:15.0",
+			),
+			as_the_source_of_a_bundle_in_a_report => (
+				RawPrimary { flags: flag::IS_RECORD, ..PRIMARY },
+				&[RawBlock { data: "8201848481f581f481f481f4008202821affffffff01820100", ..PAYLOAD }],
+				"ipn:15.0",
+			),
 		}
 	}
 

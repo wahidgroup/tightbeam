@@ -6,6 +6,9 @@
 //! indefinite length for arrays and text strings alone. [`Writer`] writes each
 //! item in one form.
 //!
+//! A security context defines the type of its values (RFC 9172 §3.10), so
+//! [`Reader::item`] takes an item of any type.
+//!
 //! # Sources
 //!
 //! - RFC 9171 §4.1: <https://datatracker.ietf.org/doc/html/rfc9171#section-4.1>
@@ -28,6 +31,13 @@ const OPEN_ARRAY: u8 = 0x9f;
 
 /// The octet that ends an item of indefinite length.
 const BREAK: u8 = 0xff;
+
+/// The additional information of an item of indefinite length, and of a break.
+const INDEFINITE: u8 = 31;
+
+/// The most levels of a value whose type a security context defines. The signed
+/// and encrypted messages of RFC 9052, the deepest such values, stay below it.
+const MAX_DEPTH: u8 = 16;
 
 const FALSE: u8 = 0xf4;
 const TRUE: u8 = 0xf5;
@@ -61,6 +71,11 @@ impl Major {
 			6 => Self::Tag,
 			_ => Self::Simple,
 		}
+	}
+
+	/// Whether an item of this type can have an indefinite length.
+	const fn can_be_indefinite(self) -> bool {
+		matches!(self, Self::Bytes | Self::Text | Self::Array | Self::Map)
 	}
 }
 
@@ -158,6 +173,28 @@ impl Span {
 		let [_, octets, _] = self.split(whole);
 		octets
 	}
+
+	/// The span of each octet of `whole`.
+	pub(super) fn whole(whole: &[u8]) -> Self {
+		Self { start: 0, end: whole.len() }
+	}
+
+	/// The first `len` octets of the span, or the whole span when it is
+	/// shorter.
+	#[cfg(feature = "bpsec")]
+	pub(super) fn first(self, len: usize) -> Self {
+		Self { start: self.start, end: self.start.saturating_add(len).min(self.end) }
+	}
+
+	/// The octets of `whole` before the span, and the ones in it, as
+	/// [`Self::split`] finds them.
+	#[cfg(feature = "bpsec")]
+	pub(super) fn split_mut(self, whole: &mut [u8]) -> (&[u8], &mut [u8]) {
+		let (before, rest) = whole.split_at_mut_checked(self.start).unwrap_or_default();
+		let len = self.end.saturating_sub(self.start);
+		let (octets, _) = rest.split_at_mut_checked(len).unwrap_or_default();
+		(before, octets)
+	}
 }
 
 /// Reads items in order from octets that it borrows.
@@ -205,7 +242,11 @@ impl<'a> Reader<'a> {
 
 	/// Whether the next item is a text string.
 	pub(super) fn at_text(&self) -> bool {
-		self.rest.first().is_some_and(|initial| Major::of(*initial) == Major::Text)
+		self.at(Major::Text)
+	}
+
+	fn at(&self, major: Major) -> bool {
+		self.rest.first().is_some_and(|initial| Major::of(*initial) == major)
 	}
 
 	/// Takes the next octet when it equals `octet`.
@@ -250,6 +291,21 @@ impl<'a> Reader<'a> {
 		self.argument(Major::Unsigned)
 	}
 
+	/// The next item, a signed integer of 16 bits.
+	pub(super) fn signed(&mut self) -> Result<i16, BundleRefusal> {
+		let (head, rest) = Head::decode(self.rest)?;
+		let argument = i16::try_from(head.argument).map_err(|_| BundleRefusal::UnexpectedItem)?;
+		let value = match head.major {
+			Major::Unsigned => argument,
+			// The argument `n` of a negative integer states `-1 - n`.
+			Major::Negative => !argument,
+			_ => return Err(BundleRefusal::UnexpectedItem),
+		};
+
+		self.rest = rest;
+		Ok(value)
+	}
+
 	/// The next item, a Boolean.
 	pub(super) fn boolean(&mut self) -> Result<bool, BundleRefusal> {
 		if self.rest.is_empty() {
@@ -269,6 +325,13 @@ impl<'a> Reader<'a> {
 	/// the first octet of the string.
 	pub(super) fn byte_head(&mut self) -> Result<usize, BundleRefusal> {
 		self.length(Major::Bytes)
+	}
+
+	/// The next item, a byte string.
+	pub(super) fn bytes(&mut self) -> Result<&'a [u8], BundleRefusal> {
+		let len = self.byte_head()?;
+		let content = self.take(len)?;
+		Ok(self.octets(content))
 	}
 
 	/// The next item, a text string. A string of indefinite length is the
@@ -333,6 +396,123 @@ impl<'a> Reader<'a> {
 		Ok(items)
 	}
 
+	/// Takes the next item, which can have any type, and returns the span that
+	/// it covers.
+	pub(super) fn item(&mut self) -> Result<Span, BundleRefusal> {
+		let start = self.position();
+		self.skip(MAX_DEPTH)?;
+		Ok(self.span_from(start))
+	}
+
+	/// Skips the next item, which has `depth` levels at most.
+	fn skip(&mut self, depth: u8) -> Result<(), BundleRefusal> {
+		let depth = depth.checked_sub(1).ok_or(BundleRefusal::TooDeep)?;
+		let initial = *self.rest.first().ok_or(BundleRefusal::Truncated)?;
+		let major = Major::of(initial);
+		let additional = initial & 0x1f;
+		if major == Major::Simple {
+			return self.skip_simple(additional);
+		}
+		if additional == INDEFINITE && major.can_be_indefinite() {
+			return self.skip_indefinite(major, depth);
+		}
+
+		if matches!(major, Major::Bytes | Major::Text) {
+			return self.skip_string(major);
+		}
+
+		let argument = self.argument(major)?;
+		match major {
+			// Each item has one octet or more, so the octets bound each loop.
+			Major::Array => (0..argument).try_for_each(|_| self.skip(depth)),
+			Major::Map => (0..argument).try_for_each(|_| self.skip_pair(depth)),
+			Major::Tag => self.skip(depth),
+			_ => Ok(()),
+		}
+	}
+
+	/// Skips a string of definite length and of the type `major`.
+	fn skip_string(&mut self, major: Major) -> Result<(), BundleRefusal> {
+		let len = self.length(major)?;
+		self.take(len)?;
+		Ok(())
+	}
+
+	/// Skips a key and a value of a map.
+	fn skip_pair(&mut self, depth: u8) -> Result<(), BundleRefusal> {
+		self.skip(depth)?;
+		self.skip(depth)
+	}
+
+	/// Skips a simple value or a floating-point number (RFC 8949 §3.3). A
+	/// number passes at each width, and its security context judges the width.
+	fn skip_simple(&mut self, additional: u8) -> Result<(), BundleRefusal> {
+		let len = match additional {
+			0..=23 => 1,
+			24 => 2,
+			25 => 3,
+			26 => 5,
+			27 => 9,
+			_ => return Err(BundleRefusal::ReservedHead),
+		};
+		let span = self.take(len)?;
+		if matches!(self.octets(span), [_, 0..=31]) {
+			return Err(BundleRefusal::NotShortest);
+		}
+
+		Ok(())
+	}
+
+	/// Skips an item of indefinite length up to its break.
+	fn skip_indefinite(&mut self, major: Major, depth: u8) -> Result<(), BundleRefusal> {
+		self.take(1)?;
+		while !self.take_if(BREAK) {
+			match major {
+				Major::Array => self.skip(depth)?,
+				Major::Map => self.skip_pair(depth)?,
+				_ => self.skip_string(major)?,
+			}
+		}
+
+		Ok(())
+	}
+
+	/// Copies the next item to `writer` with each length definite, which is the
+	/// deterministic encoding of its values (RFC 8949 §4.2.1).
+	///
+	/// The item is a primary block that this module read before, so it holds
+	/// arrays, strings, and unsigned integers alone, and few levels.
+	#[cfg(feature = "bpsec")]
+	pub(super) fn copy_definite(&mut self, writer: &mut Writer) -> Result<(), BundleRefusal> {
+		if self.at(Major::Array) {
+			let array = self.array()?;
+			let mut items = Writer::default();
+			let mut count = 0u64;
+			while self.has_more(&array, count) {
+				self.copy_definite(&mut items)?;
+				count = count.saturating_add(1);
+			}
+
+			self.close(array, count)?;
+			writer.array(count);
+			writer.encoded(items.into_octets());
+			return Ok(());
+		}
+		if self.at(Major::Text) {
+			writer.text([&self.text()?]);
+			return Ok(());
+		}
+		if self.at(Major::Bytes) {
+			let content = self.bytes()?;
+			writer.byte_head(content.len());
+			writer.encoded(content);
+			return Ok(());
+		}
+
+		writer.unsigned(self.unsigned()?);
+		Ok(())
+	}
+
 	/// Opens the array of a bundle, which has an indefinite length.
 	pub(super) fn open_bundle(&mut self) -> Result<(), BundleRefusal> {
 		if !self.take_if(OPEN_ARRAY) {
@@ -388,6 +568,16 @@ impl Writer {
 	/// Writes an unsigned integer.
 	pub(super) fn unsigned(&mut self, value: u64) {
 		self.head(Major::Unsigned, value);
+	}
+
+	/// Writes a signed integer of 16 bits.
+	#[cfg(feature = "bpsec")]
+	pub(super) fn signed(&mut self, value: i16) {
+		if value < 0 {
+			self.head(Major::Negative, u64::from((!value).unsigned_abs()));
+		} else {
+			self.head(Major::Unsigned, u64::from(value.unsigned_abs()));
+		}
 	}
 
 	/// Writes a Boolean.
@@ -588,6 +778,138 @@ mod tests {
 			of_true => ("f5", Ok(true)),
 			of_the_integer_one => ("01", Err(BundleRefusal::UnexpectedItem)),
 			of_nothing => ("", Err(BundleRefusal::Truncated)),
+		}
+	}
+
+	tb_cases! {
+		fn a_signed_integer_reads((encoding, value): (&str, Result<i16, BundleRefusal>)) {
+			let octets = unhex(encoding);
+			assert_eq!(Reader::new(&octets).signed(), value);
+		}
+		cases {
+			of_zero => ("00", Ok(0)),
+			of_minus_one => ("20", Ok(-1)),
+			of_the_greatest_value => ("197fff", Ok(i16::MAX)),
+			of_the_least_value => ("397fff", Ok(i16::MIN)),
+			past_the_greatest_value => ("198000", Err(BundleRefusal::UnexpectedItem)),
+			past_the_least_value => ("398000", Err(BundleRefusal::UnexpectedItem)),
+			of_a_byte_string => ("40", Err(BundleRefusal::UnexpectedItem)),
+			of_nothing => ("", Err(BundleRefusal::Truncated)),
+		}
+	}
+
+	#[cfg(feature = "bpsec")]
+	tb_cases! {
+		fn a_signed_integer_has_one_encoding((value, encoding): (i16, &str)) {
+			let mut writer = Writer::default();
+			writer.signed(value);
+			assert_eq!(writer.into_octets(), unhex(encoding));
+		}
+		cases {
+			of_zero => (0, "00"),
+			of_minus_one => (-1, "20"),
+			of_minus_25 => (-25, "3818"),
+			of_the_greatest_value => (i16::MAX, "197fff"),
+			of_the_least_value => (i16::MIN, "397fff"),
+		}
+	}
+
+	// The examples of RFC 8949 Appendix A, with an octet of the next item after
+	// each one.
+	tb_cases! {
+		fn an_item_of_any_type_covers_its_octets(encoding: &str) -> Result<(), BundleRefusal> {
+			let item = unhex(encoding);
+			let octets = [&item[..], &[0x00]].concat();
+			let mut reader = Reader::new(&octets);
+
+			let span = reader.item()?;
+			assert_eq!(reader.octets(span), item);
+			Ok(())
+		}
+		cases {
+			of_an_unsigned_integer => "1bffffffffffffffff",
+			of_a_negative_integer => "3903e7",
+			of_a_byte_string => "4401020304",
+			of_a_text_string => "6449455446",
+			of_an_empty_array => "80",
+			of_nested_arrays => "8301820203820405",
+			of_a_map => "a26161016162820203",
+			of_a_tag => "c11a514b67b0",
+			of_a_boolean => "f4",
+			of_the_first_simple_value_of_two_octets => "f820",
+			of_the_last_simple_value_of_two_octets => "f8ff",
+			of_a_float_of_16_bits => "f97e00",
+			of_a_float_of_32_bits => "fa47c35000",
+			of_a_float_of_64_bits => "fb3ff199999999999a",
+			of_a_byte_string_of_chunks => "5f42010243030405ff",
+			of_a_text_string_of_chunks => "7f657374726561646d696e67ff",
+			of_nested_arrays_of_indefinite_length => "9f018202039f0405ffff",
+			of_a_map_of_indefinite_length => "bf61610161629f0203ffff",
+		}
+	}
+
+	tb_cases! {
+		fn an_item_outside_the_format_is_refused((encoding, refusal): (&str, BundleRefusal)) {
+			let octets = unhex(encoding);
+			assert_eq!(Reader::new(&octets).item(), Err(refusal));
+		}
+		cases {
+			of_no_octets => ("", BundleRefusal::Truncated),
+			of_a_string_that_ends_early => ("4201", BundleRefusal::Truncated),
+			of_an_array_with_an_item_missing => ("8201", BundleRefusal::Truncated),
+			of_an_array_past_the_octets => ("9bffffffffffffffff01", BundleRefusal::Truncated),
+			of_a_map_with_a_value_missing => ("a101", BundleRefusal::Truncated),
+			of_a_tag_of_nothing => ("c1", BundleRefusal::Truncated),
+			of_a_float_that_ends_early => ("f97e", BundleRefusal::Truncated),
+			of_an_open_array_with_no_break => ("9f01", BundleRefusal::Truncated),
+			of_an_open_string_with_no_break => ("5f4101", BundleRefusal::Truncated),
+			of_an_open_map_with_a_value_missing => ("bf01ff", BundleRefusal::ReservedHead),
+			of_a_break => ("ff", BundleRefusal::ReservedHead),
+			of_a_reserved_simple_value => ("fc", BundleRefusal::ReservedHead),
+			of_an_integer_of_indefinite_length => ("1f", BundleRefusal::ReservedHead),
+			of_a_tag_of_indefinite_length => ("df00ff", BundleRefusal::ReservedHead),
+			of_an_open_chunk => ("5f5f4101ffff", BundleRefusal::ReservedHead),
+			of_a_chunk_of_another_type => ("5f6161ff", BundleRefusal::UnexpectedItem),
+			of_a_long_count => ("980101", BundleRefusal::NotShortest),
+			of_a_long_simple_value => ("f81f", BundleRefusal::NotShortest),
+		}
+	}
+
+	/// A zero inside `levels - 1` items, each written as `open` and `close`.
+	fn nested((open, close): (&str, &str), levels: usize) -> Vec<u8> {
+		let around = levels.saturating_sub(1);
+		unhex(&[&open.repeat(around), "00", &close.repeat(around)].concat())
+	}
+
+	tb_cases! {
+		fn an_item_has_16_levels_at_most(around: (&str, &str)) {
+			let deepest = nested(around, 16);
+			assert_eq!(Reader::new(&deepest).item(), Ok(Span::whole(&deepest)));
+			assert_eq!(Reader::new(&nested(around, 17)).item(), Err(BundleRefusal::TooDeep));
+		}
+		cases {
+			of_arrays => ("81", ""),
+			of_arrays_of_indefinite_length => ("9f", "ff"),
+			of_maps => ("a100", ""),
+			of_maps_of_indefinite_length => ("bf00", "ff"),
+			of_tags => ("c1", ""),
+		}
+	}
+
+	#[cfg(feature = "bpsec")]
+	tb_cases! {
+		fn a_copy_has_each_length_definite((encoding, copy): (&str, &str)) -> Result<(), BundleRefusal> {
+			let octets = unhex(encoding);
+			let mut writer = Writer::default();
+			Reader::new(&octets).copy_definite(&mut writer)?;
+			assert_eq!(writer.into_octets(), unhex(copy));
+			Ok(())
+		}
+		cases {
+			of_an_array => ("9f010203ff", "83010203"),
+			of_nested_arrays => ("829f01ff9f41ff9fffff", "8281018241ff80"),
+			of_a_text_string_of_chunks => ("7f624945625446ff", "6449455446"),
+			of_definite_items => ("83018202036449455446", "83018202036449455446"),
 		}
 	}
 }

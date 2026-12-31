@@ -1,29 +1,30 @@
 # The TightBeam Bundle
 
-This page specifies the `tightbeam::bundle` module, which reads and makes bundles of the Bundle Protocol, version 7 ([RFC 9171][rfc9171]), and writes the form that a node sends on. The feature `bundle` turns it on, with or without `std`.
+This page specifies the `tightbeam::bundle` module, the codec of the Bundle Protocol, version 7 ([RFC 9171][rfc9171]). A node uses it to make a bundle, to read one, and to write the form that goes to the next node.
 
-It drills down from [README §8.9](../README.md#89-delay-tolerant-bundles) for engineers who carry Frames over links that are not always up. The README states why a Frame travels in a bundle. This page names the types and the rules that they enforce.
+- The feature `bundle` turns the module on, with or without `std`.
+- The feature `bpsec` adds signatures and encryption, which [Signed and Encrypted Bundles](bundle-security.md) specifies.
+
+It drills down from [README §8.9](../README.md#89-delay-tolerant-bundles) for engineers who carry Frames over links that are not always up. The API docs of each call list its refusals.
 
 ## Contents
 
-- [What the module does](#what-the-module-does)
-- [A Frame in a bundle](#a-frame-in-a-bundle)
+- [Blocks and types](#blocks-and-types)
+- [Send a Frame in a bundle](#send-a-frame-in-a-bundle)
 - [What a node accepts](#what-a-node-accepts)
 - [Endpoint IDs](#endpoint-ids)
 - [Time, age, and lifetime](#time-age-and-lifetime)
 - [The next hop](#the-next-hop)
 - [Fragments](#fragments)
 - [Status reports](#status-reports)
-- [Security considerations](#security-considerations)
+- [Trust in a bundle](#trust-in-a-bundle)
 - [Interoperability](#interoperability)
 - [Verification](#verification)
 - [References](#references)
 
-## What the module does
+## Blocks and types
 
-A bundle is a sequence of blocks: one primary block with the addresses and the lifetime, any extension blocks, and one payload block. A node stores a bundle until the link to the next node is up.
-
-The module reads three extension blocks: the Previous Node Block, the Bundle Age Block, and the Hop Count Block. BPSec ([RFC 9172][rfc9172]) adds two security blocks. A Block Integrity Block signs or authenticates its target blocks, and a Block Confidentiality Block encrypts them.
+A bundle is a sequence of blocks: one primary block with the addresses and the lifetime, any extension blocks, and one payload block. A node stores a bundle until the link to the next node is up. The application owns the store, the routes, and the links.
 
 | Type            | Role                                                                               |
 | --------------- | ---------------------------------------------------------------------------------- |
@@ -34,15 +35,21 @@ The module reads three extension blocks: the Previous Node Block, the Bundle Age
 | `StatusReport`  | What a node reports of one bundle                                                  |
 | `BundleRefusal` | Each reason for a refusal                                                          |
 
-The module is a codec. The application owns the store, the routes, and the links.
+The module reads these extension blocks:
 
-## A Frame in a bundle
+- The Previous Node Block names the node that sent the bundle.
+- The Bundle Age Block holds the time since the bundle was made.
+- The Hop Count Block holds the hop limit and the hops so far.
+- A Block Integrity Block signs or authenticates other blocks.
+- A Block Confidentiality Block encrypts other blocks.
 
-A Frame is the payload of a bundle, in its DER encoding. The Frame keeps its metadata, its signature, and its encryption, and the bundle adds what a store-and-forward network needs: addresses, a lifetime, and a hop limit.
+## Send a Frame in a bundle
+
+A Frame is the payload of a bundle, in its DER encoding. The Frame keeps its metadata, its signature, and its encryption. The bundle adds what a store-and-forward network needs: addresses, a lifetime, and a hop limit.
 
 ```rust
 # use core::time::Duration;
-# use tightbeam::bundle::{Birth, Bundle, BundleBuilder, BundleLimits, BundleRefusal, DtnTime, EndpointId, Lifetime};
+# use tightbeam::bundle::{Birth, Bundle, BundleBuilder, BundleLimits, DtnTime, Lifetime};
 # use tightbeam::clock::UnixMillis;
 # use tightbeam::der::{Decode, Encode};
 # use tightbeam::testing::TestFrame;
@@ -53,7 +60,7 @@ let day = Lifetime::try_from(Duration::from_secs(86_400))?;
 let birth = Birth::Clocked { at: now, sequence: 0, age: Some(Duration::ZERO) };
 
 // Node 10 makes a bundle for service 1 of node 20, and sends it at once.
-let source = "ipn:10.0".parse::<EndpointId>()?.node().ok_or(BundleRefusal::NotANode)?;
+let source = "ipn:10.0".parse()?;
 let bundle = BundleBuilder::new("ipn:20.1".parse()?, birth)
 	.with_source("ipn:10.1".parse()?)
 	.without_fragments()
@@ -61,7 +68,7 @@ let bundle = BundleBuilder::new("ipn:20.1".parse()?, birth)
 let first_link = bundle.departure(&source, Duration::ZERO)?.to_vec();
 
 // Node 15 holds the bundle for 90 seconds, and sends it on.
-let relay = "ipn:15.0".parse::<EndpointId>()?.node().ok_or(BundleRefusal::NotANode)?;
+let relay = "ipn:15.0".parse()?;
 let held = Bundle::decode(first_link, &BundleLimits::default())?;
 let second_link = held.departure(&relay, Duration::from_secs(90))?.to_vec();
 
@@ -76,22 +83,53 @@ The payload stays in one place from decode to departure. `Bundle::decode` takes 
 
 ## What a node accepts
 
-`Bundle::decode` accepts octets that meet the format rules of [RFC 9171][rfc9171] § 4 in the fields that the module reads, and refuses others with a `BundleRefusal`. It leaves four fields unread: the body of a security block after its list of targets, the data of a block that BPSec encrypts, the data of a block of an unknown type, and the payload. `StatusReport::try_from` reads the status report in a payload. The builder holds its bundles to the same format rules. It applies no `BundleLimits`, so a receiver can refuse a large bundle.
+`Bundle::decode` accepts octets that meet the format rules of [RFC 9171][rfc9171] § 4 and [RFC 9172][rfc9172] § 3, and refuses others with the `BundleRefusal` that names the broken rule. The builder holds its bundles to the same rules.
 
-The module decides these cases as follows:
+The codec leaves three fields unread: the payload, the data of an encrypted block, and the data of a block of an unknown type.
 
-- **Shortest form.** Each integer and each length that the module reads is in its shortest form ([RFC 9171][rfc9171] § 4.1). An array or a text string can have an indefinite length, which the same clause permits.
-- **The octets that arrived.** A CRC covers the octets of the block as they arrived, and not a second encoding of its fields.
-- **A protected primary block.** A primary block with no CRC needs a Block Integrity Block that targets it ([RFC 9171][rfc9171] § 4.3.1). The module reads the targets alone, so the application checks the rest of that block. An encrypted integrity block does not count, because it never targets the primary block ([RFC 9172][rfc9172] § 3.8 and § 3.9).
-- **A readable age.** A bundle with no creation time needs a Bundle Age Block ([RFC 9171][rfc9171] § 4.4.2). By a rule of its own, the module also refuses such a bundle when that block is encrypted, because a node with no key could not tell when the bundle expires.
-- **Fragments.** A fragment holds one octet or more, ends inside its data unit, and does not have the flag that forbids fragments ([RFC 9171][rfc9171] § 5.8).
-- **Security targets.** A security block starts with its list of targets ([RFC 9172][rfc9172] § 3.6).
-- **Unknown blocks and flags.** A block of an unknown type stays in the bundle, and in its departure. `BlockFlags::when_unprocessable` gives what [RFC 9171][rfc9171] § 5.6 demands of the node: keep the block, remove it, or delete the bundle. `BlockFlags::reports_unprocessable` says whether the block also requests a status report of that. The module has no method that removes a block. The same rule covers a security block, when the application has no BPSec. An unknown flag has no effect.
-- **Bounds.** `BundleLimits` bounds the octets and the extension blocks of one bundle. `Bundle::decode` compares the octets with the limit before it copies or reads them. They are in memory by then, so a link bounds its own read.
+### Format rules
+
+These rules of [RFC 9171][rfc9171] decide the cases where implementations differ:
+
+| Part of a bundle                | What the module accepts                                                     | Clause           |
+| ------------------------------- | --------------------------------------------------------------------------- | ---------------- |
+| Integer or length               | The shortest form alone                                                     | § 4.1            |
+| Array or text string in a block | A definite or an indefinite length                                          | § 4.1            |
+| CRC                             | The CRC of the octets that arrived                                          | § 4.2.2          |
+| Unknown flag                    | Any value, with no effect                                                   | § 4.2.3, § 4.2.4 |
+| Primary block with no CRC       | One that a readable integrity block targets                                 | § 4.3.1          |
+| Bundle with no creation time    | One with a readable Bundle Age Block                                        | § 4.4.2          |
+| Fragment                        | One octet or more, inside its data unit, in a bundle that permits fragments | § 4.3.1, § 5.8   |
+
+- `Bundle::decode` checks that the integrity block of a primary block is there. `Bundle::admit` and `Bundle::open` check its tag when the node has the key.
+- The clause on the Bundle Age Block permits an encrypted one. The module refuses it, because a node with no key could not tell when the bundle expires.
+
+### Security blocks
+
+These rules of [RFC 9172][rfc9172] hold with and without `bpsec`:
+
+- A security block names one target or more, each a block of the bundle, and holds one set of results for each target (§ 3.6).
+- An integrity block targets no security block (§ 3.7).
+- A confidentiality block targets neither the primary block nor another confidentiality block (§ 3.8).
+- A confidentiality block never has the flag that discards it. One that encrypts the payload has the flag that copies it into each fragment (§ 3.8).
+- A service applies once to a block (§ 3.2), and the signature on an encrypted block is itself encrypted (§ 3.9).
+
+### Unknown blocks
+
+A block of an unknown type stays in the bundle and in its departure. The node reads what the block demands, and acts on it ([RFC 9171][rfc9171] § 5.6):
+
+- `BlockFlags::when_unprocessable` says whether to keep the block, remove it, or delete the bundle. The module has no method that removes a block.
+- `BlockFlags::reports_unprocessable` says whether the block requests a status report.
+
+The same rule covers a security block that the node cannot process.
+
+### Size limits
+
+`BundleLimits` bounds the octets and the extension blocks of one bundle. `Bundle::decode` compares the octets with the limit before it reads them. They are in memory by then, so a link bounds its own read. The builder applies no limit, so a receiver can refuse a large bundle.
 
 ## Endpoint IDs
 
-`EndpointId` holds an address of the `dtn` or the `ipn` scheme, and converts to and from its URI.
+`EndpointId` holds an address of the `dtn` or the `ipn` scheme, and converts to and from its URI. `NodeId` holds the one node that an endpoint names.
 
 | Form                      | Names                                                                                     |
 | ------------------------- | ----------------------------------------------------------------------------------------- |
@@ -101,103 +139,134 @@ The module decides these cases as follows:
 | `dtn://station/~all`      | A group of nodes, which cannot be a source                                                |
 | `dtn:none` and `ipn:0.0`  | The null endpoint, which is the source of an anonymous bundle                             |
 
-`NodeId` holds the one node that an endpoint names.
+### LocalNode IDs
 
-A LocalNode ID such as `ipn:!.1` has a meaning on its own node alone ([RFC 9758][rfc9758] § 5.4). `Bundle::departure` refuses a bundle whose destination, source, or report-to endpoint is one, and a sender that is one. `Bundle::decode` accepts it, because a node can send itself such a bundle. The same clause makes a node discard a bundle from another node that has one as its source or its destination, and the application makes that check with `EndpointId::is_local_node`. `Bundle::departure` does not read the security source of a security block or the subject of a status report, so the application checks those IDs itself.
+A LocalNode ID such as `ipn:!.1` has a meaning on its own node alone ([RFC 9758][rfc9758] § 5.4). A bundle that names one therefore stays on its node:
+
+| Call                               | A bundle that names a LocalNode ID                             |
+| ---------------------------------- | -------------------------------------------------------------- |
+| `Bundle::decode`                   | Accepted, because a node can send itself one                   |
+| `Bundle::departure`                | Refused                                                        |
+| `Bundle::admit` and `Bundle::open` | Refused when it came over a link                               |
+| `Bundle::with_confidentiality`     | Refused, because encryption can hide the ID from the departure |
+
+Each check covers the addresses of the primary block, the source of each security operation, and the source of the bundle that a status report names. The checks of a bundle from a link also cover the Previous Node Block. A node without `bpsec` checks what arrives with `EndpointId::is_local_node`.
 
 ## Time, age, and lifetime
 
 `Birth` states when the source made the bundle:
 
-- `Birth::Clocked` holds a `DtnTime`, which counts milliseconds from the start of the year 2000 in UTC. It can also hold an age, for nodes on the way with no accurate clock.
+- `Birth::Clocked` is for a source with an accurate clock. It holds a `DtnTime`, which counts milliseconds from the start of the year 2000 in UTC. It can also hold an age.
 - `Birth::Unclocked` is for a source with no accurate clock. It holds the age, which each node on the way raises.
 
-A bundle expires when its age passes `Bundle::lifetime` ([RFC 9171][rfc9171] § 5.5), and the application makes that comparison. With a creation time and an accurate clock, the age is the time since the creation. Without them, it is the age that arrived plus the time that the node held the bundle. A node with no accurate clock cannot tell when a bundle with no age expires, so a source states the age when such a node can be on the way.
+### Expiry
 
-Each form holds a sequence number, which tells apart the bundles of one source that have one creation time. A source with no clock uses each number once, because all its bundles have the same creation time.
+A bundle expires when its age passes `Bundle::lifetime` ([RFC 9171][rfc9171] § 5.5). The application makes that comparison:
+
+- With a creation time and an accurate clock, the age is the time since the creation.
+- In each other case, the age is the one that arrived plus the time that the node held the bundle.
+
+A node with no accurate clock needs the age to tell when a bundle expires. A source therefore states one when such a node can be on the way.
+
+### Identity
 
 `Bundle::id` is the identity of the bundle across the network. It joins the source, the creation time, the sequence number, and the part that a fragment carries. An anonymous bundle has none.
 
+The sequence number tells apart the bundles of one source that have one creation time. A source with no clock uses each number once, because all its bundles have the same creation time.
+
 ## The next hop
 
-Each node that sends a bundle writes it with `Bundle::departure`, the source included ([RFC 9171][rfc9171] § 5.4). The method takes the `NodeId` of the sender, and the time that this node held the bundle.
+Each node that sends a bundle writes it with `Bundle::departure`, the source included ([RFC 9171][rfc9171] § 5.4). The method takes the `NodeId` of the sender, and the time that this node held the bundle. For a store, `Bundle::encoding` gives the octets as the node holds them.
 
-- The hop count, when the bundle has one, is one higher. A bundle at its hop limit is refused.
-- The age, when the bundle has one, is higher by the time held.
-- The Previous Node Block names the sender, and is the first extension block. It has the number of the block that it replaces. A bundle that leaves its source has none.
-- An anonymous bundle names the sender only in place of a Previous Node Block that it arrived with. Such a bundle does not say whether the sender is its source, so a departure that added the block could name the source. A hop count still shows the next node a bundle that comes straight from its source, because the bundle leaves there with a count of 1.
-- Each other block keeps its octets, and so does a hop count or an age that BPSec encrypts.
+| Block                                   | In the departure                                           |
+| --------------------------------------- | ---------------------------------------------------------- |
+| Hop Count                               | One higher. A bundle at its hop limit is refused           |
+| Bundle Age                              | Higher by the time held                                    |
+| Previous Node                           | Names the sender. A bundle that leaves its source has none |
+| A hop count or an age that is encrypted | The octets that arrived                                    |
+| Each other block                        | The octets that arrived                                    |
+
+A departure removes each readable security operation on a block that it changes or replaces, because the tag covers the block that arrived.
 
 The bundle leaves its source when the sender is the node that the source names. A node with two IDs therefore sends its own bundle under the ID that the source of the bundle has.
 
-A security block that targets one of the blocks that a departure writes fails its check at the next node. When a confidentiality block targets the Previous Node Block that arrived, the next node takes the new one for ciphertext, and cannot read it.
+### Anonymous bundles
 
-`Bundle::encoding` gives the octets as this node holds them, which is the form for a store.
+A new Previous Node Block in an anonymous bundle could name its source. A departure therefore names the sender only in place of a Previous Node Block that arrived. A hop count of 1 still tells the next node that the bundle comes straight from its source.
 
 ## Fragments
 
-A node on the way can split a bundle into fragments. Each one carries a part of the payload of the original bundle, which [RFC 9171][rfc9171] calls the application data unit. `Bundle::extent` gives that part, and it is `None` for a whole bundle. When a node on the way joined the parts, the extent covers the whole data unit. The application joins the parts before it decodes the Frame. A source that calls `BundleBuilder::without_fragments` keeps the bundle whole.
+A node on the way can split a bundle into fragments, and each one carries a part of the payload. The application joins the parts before it decodes the Frame.
+
+- `Bundle::extent` gives the part, and is `None` for a whole bundle.
+- A bundle that a node on the way joined has an extent too, which covers the whole data unit.
+- `BundleBuilder::without_fragments` keeps a bundle whole. A builder that signs or encrypts does the same, because a node checks no security operation of a bundle with an extent.
 
 ## Status reports
 
-A source requests reports with `BundleBuilder::with_report_of`. The node that acts on the bundle reads the request with `Bundle::requests_report_of` and makes a `StatusReport`. The application makes a `BundleBuilder` whose destination is `Bundle::report_to`, and `BundleBuilder::build_report` puts the report in that bundle. The report-to endpoint reads it with `StatusReport::try_from`.
+A report tells the report-to endpoint what became of a bundle:
 
-Reports can multiply the traffic of a network, so a node MUST make no report by default ([RFC 9171][rfc9171] § 5.1). The module makes a report only when the application calls for one.
+1. The source requests reports with `BundleBuilder::with_report_of`.
+2. The node that acts on the bundle reads the request with `Bundle::requests_report_of`, and makes a `StatusReport`.
+3. That node makes a `BundleBuilder` whose destination is `Bundle::report_to`, and puts the report in it with `BundleBuilder::build_report`.
+4. The report-to endpoint reads the report with `StatusReport::try_from`.
 
-## Security considerations
+Reports can multiply the traffic of a network, so a node MUST make no report by default ([RFC 9171][rfc9171] § 5.1). The module makes one only when the application calls for it.
 
-A CRC finds accidental damage alone, and any node can write a matching one. The addresses, the hop count, the age, and the status reports of a bundle are therefore claims of the nodes that it came through. A signed Frame in the payload carries its own proof: `Frame::verify` checks its content against its signer, whatever nodes the bundle came through. The signature covers the Frame alone, so the source of the bundle stays a claim, and a copy of an old bundle passes the same check.
+## Trust in a bundle
 
-BPSec ([RFC 9172][rfc9172]) protects the blocks of a bundle. This module reads which blocks a security block targets, for the rule on the primary block and to leave each encrypted block unread. It leaves the other rules of BPSec, the integrity check, and the decryption to the application.
+Each field of a bundle is a claim of the nodes that it came through. A CRC finds accidental damage alone, and any node can write a matching one. Two things turn a claim into a proof:
+
+- A signed Frame in the payload proves its content and its signer, whatever nodes the bundle came through. `Frame::verify` checks it.
+- A security operation proves which node protected the payload, and for which destination. [Signed and Encrypted Bundles](bundle-security.md) says how a node demands one.
 
 ## Interoperability
 
-The test suite reads bundles that [`bp7-rs`][bp7-rs] 0.12.2 writes, and `bp7-rs` parses a bundle of this module that carries a Frame. `bp7-rs` refuses an address that names an allocator, because this module writes it in the three-item form that [RFC 9758][rfc9758] § 6.1.2 recommends.
+The test suite reads bundles that [`bp7-rs`][bp7-rs] 0.12.2 writes, and `bp7-rs` parses a bundle of this module that carries a Frame. [The security page](bundle-security.md#interoperability) covers signed and encrypted bundles.
 
-`bp7-rs` checks a CRC over its own encoding of the parsed block, and not over the octets that arrived. It therefore refuses a block with a CRC when an item in it has another form than `bp7-rs` writes. It keeps the data of a security block as octets, so this check does not see the form of an item there. The table compares this module with `bp7-rs` and its feature `bpsec`:
+The comparison is with `bp7-rs` and its feature `bpsec`. Without that feature, `bp7-rs` accepts a primary block with no CRC and no integrity block, and refuses an encrypted age whose ciphertext is no CBOR integer.
 
-| Input                                                                                                                      | This module                   | `bp7-rs` 0.12.2                   | Clause                                    |
-| -------------------------------------------------------------------------------------------------------------------------- | ----------------------------- | --------------------------------- | ----------------------------------------- |
-| An array or a text string of indefinite length in a block that has a CRC                                                   | Accepts                       | Refuses                           | [RFC 9171][rfc9171] § 4.1                 |
-| Block flags or a hop count above 255                                                                                       | Accepts                       | Refuses                           | [RFC 9171][rfc9171] § 4.2.4 and § 4.4.3   |
-| An `ipn` ID of three items                                                                                                 | Accepts                       | Refuses                           | [RFC 9758][rfc9758] § 6.1.2               |
-| An `ipn` ID of node 0 with a service above 0                                                                               | Accepts, as the null endpoint | Refuses in a block that has a CRC | [RFC 9758][rfc9758] § 3.4.1               |
-| A `dtn` ID with an empty node name                                                                                         | Accepts                       | Refuses                           | [RFC 9171][rfc9171] § 4.2.5.1.1           |
-| A bundle array of definite length                                                                                          | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 4.1                 |
-| An integer longer than its shortest form                                                                                   | Refuses                       | Accepts in a block with no CRC    | [RFC 9171][rfc9171] § 4.1                 |
-| A payload or block data of indefinite length                                                                               | Refuses                       | Accepts in a block with no CRC    | [RFC 9171][rfc9171] § 4.3.2               |
-| A CBOR tag before the bundle                                                                                               | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 4.1                 |
-| A CBOR tag before an item of a block                                                                                       | Refuses                       | Accepts in a block with no CRC    | [RFC 9171][rfc9171] § 4.3                 |
-| A `dtn` ID that starts with `//` and breaks the URI syntax                                                                 | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 4.2.5.1.1           |
-| A group as the source, or a group or the null endpoint as the previous node                                                | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 4.2.5.2 and § 4.4.1 |
-| An anonymous bundle that can be fragmented or requests a report                                                            | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 4.2.3               |
-| A fragment that is empty, or ends past its data unit                                                                       | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 4.3.1 and § 5.8     |
-| A fragment that must not be fragmented                                                                                     | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 5.8                 |
-| A hop limit of 0                                                                                                           | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 4.4.3               |
-| A security block that starts with no target list                                                                           | Refuses                       | Accepts                           | [RFC 9172][rfc9172] § 3.6                 |
-| A status report with a time on a status that it does not assert, with three status items, or on a bundle that cannot exist | Refuses                       | Accepts                           | [RFC 9171][rfc9171] § 6.1.1               |
-| No creation time, and an encrypted age                                                                                     | Refuses                       | Accepts                           | None: a rule of this module               |
+### Bundles that `bp7-rs` alone refuses
 
-With `bpsec`, `bp7-rs` also checks the targets of each security block that it can decode, and refuses a confidentiality block that has the discard flag. This module leaves both checks to the application. `bp7-rs` takes no targets from a security block that it cannot decode, so it reads a block that such a block encrypts as clear text. Without `bpsec`, it reads no security block. It then accepts a primary block with no CRC and no integrity block, and refuses each encrypted age.
+`bp7-rs` checks a CRC over its own encoding of a block, and not over the octets that arrived. It therefore refuses a block with a CRC when an item in it has another form than `bp7-rs` writes.
 
-Of the four examples in [RFC 9173][rfc9173] Appendix A, only the third meets [RFC 9171][rfc9171]. In each of the others, the primary block has no CRC and no integrity block that targets it, and the bundle has neither a creation time nor a Bundle Age Block.
+| Input                                                                                       | Refused by `bp7-rs`       | Clause                                  |
+| ------------------------------------------------------------------------------------------- | ------------------------- | --------------------------------------- |
+| An array or a text string of indefinite length                                              | In a block that has a CRC | [RFC 9171][rfc9171] § 4.1               |
+| Block flags or a hop count above 255                                                        | Always                    | [RFC 9171][rfc9171] § 4.2.4 and § 4.4.3 |
+| An `ipn` ID of three items, which this module writes for an address that names an allocator | Always                    | [RFC 9758][rfc9758] § 6.1.2             |
+| An `ipn` ID of node 0 with a service above 0, which this module reads as the null endpoint  | In a block that has a CRC | [RFC 9758][rfc9758] § 3.4.1             |
+| A `dtn` ID with an empty node name                                                          | Always                    | [RFC 9171][rfc9171] § 4.2.5.1.1         |
+
+### Malformed bundles that `bp7-rs` accepts
+
+This module refuses each of these:
+
+| Part              | Accepted by `bp7-rs`                                                                           | [RFC 9171][rfc9171]   |
+| ----------------- | ---------------------------------------------------------------------------------------------- | --------------------- |
+| Bundle            | A bundle array of definite length, or a CBOR tag ahead of the bundle                           | § 4.1                 |
+| Block with no CRC | A longer form of an integer, block data of indefinite length, or a CBOR tag ahead of an item   | § 4.1, § 4.3, § 4.3.2 |
+| Endpoint ID       | A `dtn` ID that starts with `//` and breaks the URI syntax                                     | § 4.2.5.1.1           |
+| Node              | A group as the source, or a group or the null endpoint as the previous node                    | § 4.2.5.2, § 4.4.1    |
+| Anonymous bundle  | One that can be fragmented, or that requests a report                                          | § 4.2.3               |
+| Fragment          | One that is empty, that ends past its data unit, or whose bundle forbids fragments             | § 4.3.1, § 5.8        |
+| Hop count         | A hop limit of 0                                                                               | § 4.4.3               |
+| Status report     | A time on a status that it does not assert, three status items, or a subject that cannot exist | § 6.1.1               |
 
 ## Verification
 
-- **Proofs.** Kani proves the two rules of the CBOR heads over their whole domain: an accepted head is in its one encoding, and each head survives encode and decode. Each proof has a control that must fail. `make proofs` runs them.
-- **Published values.** The unit tests hold the published check values of both CRCs, the endpoint encodings of [RFC 9758][rfc9758], and the examples of [RFC 9173][rfc9173].
-- **Fuzzing.** `fuzz_bundle` checks on each accepted input that the encoding is the input. It also checks that a departure decodes to a bundle with the same identity and payload, or is refused for the hop limit or a LocalNode ID. [Its seeds](../tightbeam/fuzz/bundle/seeds/README.md) come from both codecs and from [RFC 9173][rfc9173].
+- **Proofs.** Kani proves that a CBOR head has one accepted encoding, and that each head survives encode and decode. `make proofs` runs the proofs.
+- **Published values.** The unit tests hold the check values of both CRCs and the endpoint encodings of [RFC 9758][rfc9758].
+- **Fuzzing.** `fuzz_bundle` decodes arbitrary octets. [Its header](../tightbeam/fuzz/bundle.rs) lists the properties that it checks, and [its seeds](../tightbeam/fuzz/bundle/seeds/README.md) come from more than one codec.
 
 ## References
 
 - [RFC 9171][rfc9171]: Bundle Protocol Version 7
 - [RFC 9172][rfc9172]: Bundle Protocol Security (BPSec)
-- [RFC 9173][rfc9173]: Default Security Contexts for Bundle Protocol Security (BPSec)
 - [RFC 9758][rfc9758]: Updates to the 'ipn' URI Scheme
 - [`bp7-rs`][bp7-rs]: Rust implementation of the Bundle Protocol, version 7
 
 [bp7-rs]: https://github.com/dtn7/bp7-rs
 [rfc9171]: https://datatracker.ietf.org/doc/html/rfc9171
 [rfc9172]: https://datatracker.ietf.org/doc/html/rfc9172
-[rfc9173]: https://datatracker.ietf.org/doc/html/rfc9173
 [rfc9758]: https://datatracker.ietf.org/doc/html/rfc9758
