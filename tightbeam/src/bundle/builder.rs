@@ -146,7 +146,8 @@ impl BundleBuilder {
 		self.write_primary(&mut head, lifetime);
 		self.write_extensions(&mut head);
 
-		Bundle::made(head, payload.into(), self.payload_checksum)
+		let header = BlockHeader::payload(self.payload_checksum);
+		Bundle::made(head, &header, payload.into().into())
 	}
 
 	/// Makes the bundle that carries `report` as an administrative record.

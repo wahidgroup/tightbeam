@@ -408,8 +408,8 @@ mod proofs {
 		the_walk_takes_the_one_chain_of_names(PresentedPath::issuer_order::<Drawn>);
 	}
 
-	/// The control: a walk that takes the first certificate of a name, and
-	/// reads no second one, breaks the rule.
+	/// The control: a walk that looks for a second certificate of a name at its
+	/// first step alone breaks the rule.
 	#[kani::proof]
 	#[kani::unwind(5)]
 	#[kani::should_panic]
@@ -419,6 +419,10 @@ mod proofs {
 			let mut current = leaf;
 			while current.issuer != current.subject {
 				let issuer = &current.issuer;
+				if order.is_empty() && carrying(held, *issuer) >= 2 {
+					return Err(OrderRefusal::AmbiguousIssuer(issuer));
+				}
+
 				let Some(position) = held.iter().position(|cert| cert.subject == *issuer) else {
 					break;
 				};

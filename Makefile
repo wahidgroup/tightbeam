@@ -159,8 +159,9 @@ loom:
 	RUSTFLAGS="--cfg tightbeam_loom" cargo test --package tightbeam-rs --lib --release --target-dir target/loom -- loom_models::
 
 # The code proofs build with the TCP framing, one handshake protocol, the
-# colony, the bound of the decompression, and the bundle codec.
-PROOF_FEATURES := tcp,transport-hpke,colony,compress,bundle
+# colony, the bound of the decompression, and the bundle codec with its
+# security.
+PROOF_FEATURES := tcp,transport-hpke,colony,compress,bpsec
 
 proofs: setup
 	@echo "Running the code proofs..."

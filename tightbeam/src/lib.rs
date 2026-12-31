@@ -147,6 +147,9 @@ mod docs_handshake {}
 #[cfg(all(doctest, feature = "bundle"))]
 #[doc = include_str!("../../docs/bundle.md")]
 mod docs_bundle {}
+#[cfg(all(doctest, feature = "bpsec"))]
+#[doc = include_str!("../../docs/bundle-security.md")]
+mod docs_bundle_security {}
 #[cfg(doctest)]
 #[doc = include_str!("../../docs/colony.md")]
 mod docs_colony {}

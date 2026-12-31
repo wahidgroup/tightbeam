@@ -51,7 +51,7 @@ SERVED='--defines=NO_SETTLEMENT --defines=NO_ANONYMOUS --defines=NO_COMPROMISE'
 # The runs fall into groups, and the workflow runs each group of GROUP_NAMES
 # as one job. The sound runs and the controls of a slow model take separate
 # groups, so each job stays short.
-GROUP_NAMES=(hpke hpke_controls hybrid hybrid_controls cms cms_auth cms_agreement rekey identity frame colony)
+GROUP_NAMES=(hpke hpke_controls hybrid hybrid_controls cms cms_auth cms_agreement rekey identity frame colony bpsec)
 
 HPKE=(
 	"sound hpke.spthy 1/2"
@@ -157,6 +157,18 @@ COLONY=(
 	"control colony.spthy relay_charges_once attack --defines=NO_RELAY_REPLAY_GUARD"
 	"control colony.spthy rumor_comes_from_its_origin attack --defines=RELAY_SPEAKS_FOR_ORIGIN"
 	"control colony.spthy advertisement_comes_from_its_peer attack --defines=UNSIGNED_AD"
+)
+
+BPSEC=(
+	"sound bpsec.spthy"
+	"control bpsec.spthy admitted_bundle_comes_from_its_source attack --defines=UNBOUND_PRIMARY"
+	"control bpsec.spthy admitted_bundle_comes_from_its_source attack --defines=NO_COVERAGE"
+	"control bpsec.spthy admitted_bundle_comes_from_its_source attack --defines=NO_SEALED_COVERAGE"
+	"control bpsec.spthy admitted_bundle_comes_from_its_source attack --defines=ANY_SOURCE"
+	"control bpsec.spthy admitted_bundle_comes_from_its_source attack --defines=SHARED_KEY"
+	"control bpsec.spthy admitted_bundle_comes_from_its_source attack --defines=NO_DEMAND"
+	"control bpsec.spthy encrypted_bundle_was_encrypted attack --defines=SIGNED_AS_ENCRYPTED"
+	"control bpsec.spthy encrypted_payload_stays_secret attack --defines=UNWRAPPED_KEY"
 )
 
 # Builds the image of one target of the Dockerfile, once.

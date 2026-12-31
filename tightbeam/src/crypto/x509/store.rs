@@ -3477,15 +3477,15 @@ mod proofs {
 		a_path_passes_exactly_when_each_check_holds(|drawn| drawn.validate_path(drawn.path()));
 	}
 
-	/// The control: a validation that leaves out the revocation of the anchor
-	/// breaks the rule.
+	/// The control: a validation that leaves out the revocation of an anchor
+	/// with a certificate below it breaks the rule.
 	#[kani::proof]
 	#[kani::unwind(4)]
 	#[kani::should_panic]
 	fn a_validation_that_trusts_the_anchor_breaks_the_rule() {
 		a_path_passes_exactly_when_each_check_holds(|drawn| {
 			let mut revoked = drawn.revoked;
-			revoked[0] = false;
+			revoked[0] &= drawn.len == 1;
 			let anchor_trusted = DrawnPath { revoked, ..*drawn };
 			anchor_trusted.validate_path(drawn.path())
 		});

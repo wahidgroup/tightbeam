@@ -4,26 +4,30 @@
 //! # Sources
 //!
 //! - RFC 9171 §4.2.4, §4.3.2, and §4.4: <https://datatracker.ietf.org/doc/html/rfc9171#section-4.3.2>
-//! - RFC 9172 §3.6, security targets: <https://datatracker.ietf.org/doc/html/rfc9172#section-3.6>
+//! - RFC 9172 §3.8, the flags of a confidentiality block:
+//!   <https://datatracker.ietf.org/doc/html/rfc9172#section-3.8>
 
+#[cfg(all(not(feature = "std"), feature = "bpsec"))]
+use alloc::collections::{BTreeMap, BTreeSet};
 #[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeSet, vec::Vec};
-#[cfg(feature = "std")]
-use std::collections::BTreeSet;
+use alloc::vec::Vec;
+#[cfg(all(feature = "std", feature = "bpsec"))]
+use std::collections::{BTreeMap, BTreeSet};
 
 use core::num::NonZeroU8;
 use core::time::Duration;
 
 use crate::bundle::cbor::{Array, Reader, Span, Writer};
 use crate::bundle::registry::registry;
+use crate::bundle::security::{SecurityBody, SecurityOperation, SecurityService, Targets};
 use crate::bundle::{BundleRefusal, Checksum, NodeId};
 use crate::clock::saturating_millis;
 
 /// The number of the primary block.
-const PRIMARY_NUMBER: u64 = 0;
+pub(super) const PRIMARY_NUMBER: u64 = 0;
 
 /// The number of the payload block.
-const PAYLOAD_NUMBER: u64 = 1;
+pub(super) const PAYLOAD_NUMBER: u64 = 1;
 
 /// The items of a canonical block before its CRC.
 const FIELDS: u64 = 5;
@@ -116,6 +120,14 @@ impl BlockFlags {
 	const REPORT: u64 = 0x02;
 	const DELETE_BUNDLE: u64 = 0x04;
 	const DISCARD_BLOCK: u64 = 0x10;
+
+	/// Each flag of a known meaning.
+	#[cfg(feature = "bpsec")]
+	const ASSIGNED: u64 = Self::REPLICATE | Self::REPORT | Self::DELETE_BUNDLE | Self::DISCARD_BLOCK;
+
+	/// The flags of a block that each fragment carries.
+	#[cfg(feature = "bpsec")]
+	pub(super) const REPLICATED: Self = Self(Self::REPLICATE);
 
 	const fn has(self, flag: u64) -> bool {
 		self.0 & flag != 0
@@ -281,6 +293,17 @@ impl BlockHeader {
 		}
 	}
 
+	/// The canonical form of the type, the number, and the flags, one after the
+	/// other, which a security operation covers (RFC 9172 §4).
+	#[cfg(feature = "bpsec")]
+	pub(super) fn canonical(&self) -> Vec<u8> {
+		let mut writer = Writer::default();
+		writer.unsigned(self.block_type.code());
+		writer.unsigned(self.number);
+		writer.unsigned(self.flags.0 & BlockFlags::ASSIGNED);
+		writer.into_octets()
+	}
+
 	/// Reads the fields, and the length of the data, which comes next.
 	fn read(reader: &mut Reader<'_>) -> Result<(Self, usize), BundleRefusal> {
 		let block_type = BlockType::from(reader.unsigned()?);
@@ -289,6 +312,11 @@ impl BlockHeader {
 		let checksum = Checksum::from_code(reader.unsigned()?)?;
 		let len = reader.byte_head()?;
 		Ok((Self { block_type, number, flags, checksum }, len))
+	}
+
+	/// The fields of the same block with a CRC of the kind `checksum`.
+	pub(super) const fn with_checksum(self, checksum: Checksum) -> Self {
+		Self { checksum: Some(checksum), ..self }
 	}
 
 	/// Writes the fields, and the head of data of `len` octets.
@@ -306,13 +334,26 @@ impl BlockHeader {
 	pub(super) fn write_block(&self, writer: &mut Writer, write: impl FnOnce(&mut Writer)) {
 		let mut data = Writer::default();
 		write(&mut data);
+		self.write_data(writer, &data.into_octets());
+	}
 
+	/// Writes a whole block that holds `data`.
+	fn write_data(&self, writer: &mut Writer, data: &[u8]) {
 		let start = writer.position();
-		self.write(writer, data.position());
-		writer.encoded(data.into_octets());
+		self.write(writer, data.len());
+		writer.encoded(data);
 		if let Some(checksum) = self.checksum {
 			let field = checksum.field([writer.since(start)]);
 			writer.encoded(field);
+		}
+	}
+
+	/// Writes a security block with the targets that `stays` accepts alone, or
+	/// no block when it accepts none (RFC 9172 §5.1.1 and §5.1.2). `data` is
+	/// the data that `body` was read from.
+	fn write_security(&self, writer: &mut Writer, data: &[u8], body: &SecurityBody, stays: impl Fn(u64) -> bool) {
+		if body.targets().any(&stays) {
+			self.write_block(writer, |writer| body.write_with(writer, data, stays));
 		}
 	}
 }
@@ -338,8 +379,8 @@ impl OpenPayload {
 		self.len
 	}
 
-	pub(super) const fn flags(&self) -> BlockFlags {
-		self.header.flags
+	pub(super) const fn header(&self) -> &BlockHeader {
+		&self.header
 	}
 
 	/// Reads the payload, closes the block, and returns the span of the
@@ -357,10 +398,10 @@ enum Content {
 	PreviousNode(NodeId),
 	Age(Duration),
 	HopCount(HopCount),
-	/// A Block Integrity Block, and whether it targets the primary block.
-	Integrity {
-		covers_primary: bool,
-	},
+	/// The body of a Block Integrity Block.
+	Integrity(SecurityBody),
+	/// The body of a Block Confidentiality Block.
+	Confidentiality(SecurityBody),
 	/// Data that a Block Confidentiality Block encrypts.
 	Encrypted,
 	/// The data of each other block type, which stays as octets.
@@ -368,13 +409,13 @@ enum Content {
 }
 
 impl Content {
+	/// Reads the data of a block that has no security service.
 	fn read(block_type: BlockType, data: &[u8]) -> Result<Self, BundleRefusal> {
 		let mut reader = Reader::new(data);
 		let content = match block_type {
 			BlockType::PreviousNode => Self::PreviousNode(NodeId::read(&mut reader)?),
 			BlockType::BundleAge => Self::Age(Duration::from_millis(reader.unsigned()?)),
 			BlockType::HopCount => Self::HopCount(HopCount::read(&mut reader)?),
-			BlockType::Integrity => return Self::read_integrity(data),
 			_ => return Ok(Self::Opaque),
 		};
 
@@ -382,26 +423,76 @@ impl Content {
 		Ok(content)
 	}
 
-	fn read_integrity(data: &[u8]) -> Result<Self, BundleRefusal> {
-		let mut covers_primary = false;
-		Self::each_target(data, |target| covers_primary |= target == PRIMARY_NUMBER)?;
-		Ok(Self::Integrity { covers_primary })
-	}
-
-	/// Calls `visit` with the number of each block that a security block
-	/// targets. The data of the block starts with these numbers (RFC 9172
-	/// §3.6).
-	fn each_target(data: &[u8], mut visit: impl FnMut(u64)) -> Result<(), BundleRefusal> {
-		let mut reader = Reader::new(data);
-		let array = reader.array()?;
-		let mut read = 0u64;
-		while reader.has_more(&array, read) {
-			visit(reader.unsigned()?);
-			read = read.saturating_add(1);
+	/// The body of a security block that a node can read, with its service.
+	const fn security(&self) -> Option<(SecurityService, &SecurityBody)> {
+		match self {
+			Self::Integrity(body) => Some((SecurityService::Integrity, body)),
+			Self::Confidentiality(body) => Some((SecurityService::Confidentiality, body)),
+			_ => None,
 		}
-
-		reader.close(array, read)
 	}
+}
+
+/// What one hop changes in the extension blocks of a bundle.
+struct Hop {
+	/// How long the node held the bundle.
+	held: Duration,
+	/// The numbers of the blocks that the hop writes again or removes.
+	changed: Vec<u64>,
+	/// The numbers of the ones that an integrity block covers.
+	signed: Vec<u64>,
+	/// The kind of the CRC that takes the place of a signature.
+	checksum: Checksum,
+}
+
+impl Hop {
+	/// The fields of the block `arrived` once the hop writes it again. Its
+	/// signature leaves, so a block with no CRC takes one (RFC 9173 §3.8.2).
+	fn header(&self, arrived: &BlockHeader) -> BlockHeader {
+		if arrived.checksum.is_none() && self.signed.contains(&arrived.number) {
+			arrived.with_checksum(self.checksum)
+		} else {
+			*arrived
+		}
+	}
+}
+
+/// The plaintext of each block that was encrypted, or `None` for a block that
+/// this node cannot decrypt.
+#[cfg(feature = "bpsec")]
+#[derive(Default)]
+pub(super) struct Plaintexts(BTreeMap<u64, Option<Vec<u8>>>);
+
+#[cfg(feature = "bpsec")]
+impl Plaintexts {
+	pub(super) fn insert(&mut self, number: u64, plaintext: Option<Vec<u8>>) {
+		self.0.insert(number, plaintext);
+	}
+
+	fn of(&self, number: u64) -> Revealed<'_> {
+		match self.0.get(&number) {
+			None => Revealed::Clear,
+			Some(Some(data)) => Revealed::Plain(data),
+			Some(None) => Revealed::Hidden,
+		}
+	}
+
+	/// Whether the block `number` stays in the opened bundle.
+	fn keeps(&self, number: u64) -> bool {
+		!matches!(self.of(number), Revealed::Hidden)
+	}
+}
+
+/// What an opening makes of a block.
+#[cfg(feature = "bpsec")]
+enum Revealed<'a> {
+	/// The block was in the clear.
+	Clear,
+	/// The block was encrypted, and this is its plaintext.
+	Plain(&'a [u8]),
+	/// This node cannot decrypt the block, so it leaves the bundle (RFC 9172
+	/// §5.1.1).
+	Hidden,
 }
 
 /// An extension block, with its place in the octets ahead of the payload.
@@ -414,19 +505,58 @@ struct Extension {
 }
 
 impl Extension {
-	/// Writes the block as it leaves this node: a hop count one higher, an age
-	/// higher by `held`, and each other block as it is in `head`.
-	fn write_departure(&self, writer: &mut Writer, head: &[u8], held: Duration) -> Result<(), BundleRefusal> {
-		match self.content {
+	/// Reads the block as a Block Confidentiality Block, whose targets go to
+	/// `targets`.
+	fn read_confidentiality(&self, reader: &Reader<'_>, targets: &mut Targets) -> Result<Content, BundleRefusal> {
+		let mut encrypts_payload = false;
+		let body = SecurityBody::read(reader.octets(self.data), |target| {
+			encrypts_payload |= target == PAYLOAD_NUMBER;
+			targets.apply(SecurityService::Confidentiality, target)
+		})?;
+
+		let flags = self.header.flags;
+		if flags.has(BlockFlags::DISCARD_BLOCK) || (encrypts_payload && !flags.is_replicated()) {
+			return Err(BundleRefusal::ForbiddenBlockFlags(self.header.number));
+		}
+
+		Ok(Content::Confidentiality(body))
+	}
+
+	/// Reads the block as a Block Integrity Block, whose targets go to
+	/// `targets`.
+	fn read_integrity(&self, reader: &Reader<'_>, targets: &mut Targets) -> Result<Content, BundleRefusal> {
+		let apply = |target| targets.apply(SecurityService::Integrity, target);
+		Ok(Content::Integrity(SecurityBody::read(reader.octets(self.data), apply)?))
+	}
+
+	/// Whether a departure writes the block again or removes it.
+	const fn is_of_one_hop(&self) -> bool {
+		let is_previous_node = matches!(self.header.block_type, BlockType::PreviousNode);
+		is_previous_node || matches!(self.content, Content::HopCount(_) | Content::Age(_))
+	}
+
+	/// Writes the block as it leaves this node after `hop`: a hop count one
+	/// higher, an age higher by the time held, a security block with the
+	/// targets that stay as they are, and each other block as it is in `head`.
+	fn write_departure(&self, writer: &mut Writer, head: &[u8], hop: &Hop) -> Result<(), BundleRefusal> {
+		match &self.content {
 			Content::HopCount(hops) => {
 				let hops = hops.step()?;
-				self.header.write_block(writer, |data| hops.write(data));
+				hop.header(&self.header).write_block(writer, |data| hops.write(data));
 			}
 			Content::Age(stated) => {
-				let age = saturating_millis(stated.saturating_add(held));
-				self.header.write_block(writer, |data| data.unsigned(age));
+				let age = saturating_millis(stated.saturating_add(hop.held));
+				hop.header(&self.header).write_block(writer, |data| data.unsigned(age));
 			}
-			Content::PreviousNode(_) | Content::Integrity { .. } | Content::Encrypted | Content::Opaque => {
+			Content::Integrity(body) | Content::Confidentiality(body) => {
+				let stays = |target| !hop.changed.contains(&target);
+				if body.targets().all(stays) {
+					writer.encoded(self.span.of(head));
+				} else {
+					self.header.write_security(writer, self.data.of(head), body, stays);
+				}
+			}
+			Content::PreviousNode(_) | Content::Encrypted | Content::Opaque => {
 				writer.encoded(self.span.of(head));
 			}
 		}
@@ -473,9 +603,9 @@ impl Extensions {
 		}
 
 		let mut extensions = Self(blocks);
-		let numbers = extensions.unique_numbers()?;
+		let targets = extensions.targets()?;
 		extensions.check_types()?;
-		extensions.read_content(reader, &numbers)?;
+		extensions.read_content(reader, targets)?;
 		Ok((extensions, payload))
 	}
 
@@ -484,22 +614,6 @@ impl Extensions {
 		let mut numbers: Vec<u64> = self.0.iter().map(|block| block.header.number).collect();
 		numbers.sort_unstable();
 		numbers
-	}
-
-	/// The numbers of the blocks, in ascending order, when no two blocks of the
-	/// bundle have one number.
-	fn unique_numbers(&self) -> Result<Vec<u64>, BundleRefusal> {
-		let numbers = self.numbers();
-		let mut last = PAYLOAD_NUMBER;
-		for number in &numbers {
-			if *number <= last {
-				return Err(BundleRefusal::DuplicateNumber(*number));
-			}
-
-			last = *number;
-		}
-
-		Ok(numbers)
 	}
 
 	fn check_types(&self) -> Result<(), BundleRefusal> {
@@ -511,35 +625,27 @@ impl Extensions {
 	}
 
 	/// Reads the content of each block that no Block Confidentiality Block
-	/// encrypts. `numbers` holds the numbers of the blocks in ascending order.
-	fn read_content(&mut self, reader: &Reader<'_>, numbers: &[u64]) -> Result<(), BundleRefusal> {
-		let encrypted = self.encrypted(reader, numbers)?;
+	/// encrypts.
+	///
+	/// The confidentiality blocks come first, because they decide which
+	/// integrity blocks the node can read.
+	fn read_content(&mut self, reader: &Reader<'_>, mut targets: Targets) -> Result<(), BundleRefusal> {
 		for block in &mut self.0 {
-			block.content = if encrypted.contains(&block.header.number) {
-				Content::Encrypted
-			} else {
-				Content::read(block.header.block_type, reader.octets(block.data))?
+			if block.header.block_type == BlockType::Confidentiality {
+				block.content = block.read_confidentiality(reader, &mut targets)?;
+			}
+		}
+
+		for block in &mut self.0 {
+			block.content = match block.header.block_type {
+				BlockType::Confidentiality => continue,
+				_ if targets.is_encrypted(block.header.number) => Content::Encrypted,
+				BlockType::Integrity => block.read_integrity(reader, &mut targets)?,
+				block_type => Content::read(block_type, reader.octets(block.data))?,
 			};
 		}
 
 		Ok(())
-	}
-
-	/// The members of `numbers` that a Block Confidentiality Block targets.
-	///
-	/// A list of targets can be as long as the bundle. The result holds the
-	/// numbers of blocks alone, so the count of blocks bounds it.
-	fn encrypted(&self, reader: &Reader<'_>, numbers: &[u64]) -> Result<BTreeSet<u64>, BundleRefusal> {
-		let mut encrypted = BTreeSet::new();
-		for block in self.of_type(BlockType::Confidentiality) {
-			Content::each_target(reader.octets(block.data), |target| {
-				if numbers.binary_search(&target).is_ok() {
-					encrypted.insert(target);
-				}
-			})?;
-		}
-
-		Ok(encrypted)
 	}
 
 	fn of_type(&self, block_type: BlockType) -> impl Iterator<Item = &Extension> {
@@ -573,15 +679,56 @@ impl Extensions {
 		self.of_type(BlockType::PreviousNode).next().is_some()
 	}
 
-	/// Whether a Block Integrity Block targets the primary block.
+	/// The blocks that a security operation can target, with no operation yet.
+	fn targets(&self) -> Result<Targets, BundleRefusal> {
+		let headers = self.0.iter().map(|block| &block.header);
+		Targets::new(headers.map(|header| (header.number, header.block_type)))
+	}
+
+	/// The body of each security block that a node can read, with its service.
+	fn security(&self) -> impl Iterator<Item = (SecurityService, &SecurityBody)> {
+		self.0.iter().filter_map(|block| block.content.security())
+	}
+
+	fn security_bodies(&self) -> impl Iterator<Item = &SecurityBody> {
+		self.security().map(|(_, body)| body)
+	}
+
+	/// Whether the payload takes one more operation, of `service`, by the rules
+	/// of [`Targets::apply`].
+	#[cfg(feature = "bpsec")]
+	pub(super) fn check_payload_operation(&self, service: SecurityService) -> Result<(), BundleRefusal> {
+		let mut targets = self.targets()?;
+		for (applied, body) in self.security() {
+			body.targets().try_for_each(|number| targets.apply(applied, number))?;
+		}
+
+		targets.apply(service, PAYLOAD_NUMBER)
+	}
+
+	/// Whether a Block Integrity Block targets the primary block, which no
+	/// Block Confidentiality Block can.
 	///
-	/// An encrypted one never does. Each of its targets is also a target of a
-	/// Block Confidentiality Block, and none of those targets the primary block
-	/// (RFC 9172 §3.8 and §3.9).
+	/// An encrypted one does not count. RFC 9172 §3.9 leaves the operation on a
+	/// block that stays in the clear in a block that stays in the clear too.
 	pub(super) fn covers_primary(&self) -> bool {
-		self.0
-			.iter()
-			.any(|block| matches!(block.content, Content::Integrity { covers_primary: true }))
+		self.security_bodies()
+			.any(|body| body.targets().any(|target| target == PRIMARY_NUMBER))
+	}
+
+	/// Whether a security block names the LocalNode as the node that added it.
+	pub(super) fn has_local_security_source(&self) -> bool {
+		self.security_bodies().any(|body| body.source().is_local_node())
+	}
+
+	/// The security operations that a node can read, over `head`, the octets
+	/// that the blocks were read from.
+	pub(super) fn operations<'a>(&'a self, head: &'a [u8]) -> impl Iterator<Item = SecurityOperation<'a>> {
+		self.0.iter().flat_map(move |block| {
+			let security = block.content.security().into_iter();
+			let data = block.data.of(head);
+			security.flat_map(move |(service, body)| SecurityOperation::all_of(&block.header, service, body, data))
+		})
 	}
 
 	/// Whether a block requests a report when a node cannot process it.
@@ -590,7 +737,7 @@ impl Extensions {
 	}
 
 	/// The lowest number that no block has.
-	fn free_number(&self) -> u64 {
+	pub(super) fn free_number(&self) -> u64 {
 		let first = PAYLOAD_NUMBER.saturating_add(1);
 		self.numbers().into_iter().fold(first, |free, number| {
 			if number == free {
@@ -601,27 +748,29 @@ impl Extensions {
 		})
 	}
 
-	/// The number of the Previous Node Block that leaves this node. It is the
-	/// number of the one that arrived, because each target of a security block
-	/// names a block of the bundle (RFC 9172 §3.6).
+	/// The number of the Previous Node Block that leaves this node, which is
+	/// the number of the one that arrived.
 	fn previous_number(&self) -> u64 {
 		let arrived = self.of_type(BlockType::PreviousNode).next();
 		arrived.map_or_else(|| self.free_number(), |block| block.header.number)
 	}
 
 	/// Writes the blocks as they leave a node: a Previous Node Block for
-	/// `previous` in place of the one that arrived, and each other block as
-	/// [`Extension::write_departure`] writes it.
+	/// `previous`, and each other block as [`Extension::write_departure`] does.
 	///
-	/// `head` holds the octets that the blocks were read from.
+	/// An operation on a block that this hop writes again covers the one that
+	/// arrived. It leaves the bundle, and a CRC of the kind `checksum` takes
+	/// its place. One in an encrypted block stays, because no node reads it
+	/// here.
 	pub(super) fn write_departure(
 		&self,
 		writer: &mut Writer,
 		head: &[u8],
-		previous: Option<(&NodeId, Checksum)>,
+		previous: Option<&NodeId>,
 		held: Duration,
+		checksum: Checksum,
 	) -> Result<(), BundleRefusal> {
-		if let Some((node, checksum)) = previous {
+		if let Some(node) = previous {
 			let header = BlockHeader {
 				block_type: BlockType::PreviousNode,
 				number: self.previous_number(),
@@ -631,26 +780,92 @@ impl Extensions {
 			header.write_block(writer, |data| node.write(data));
 		}
 
+		let of_one_hop = self.0.iter().filter(|block| block.is_of_one_hop());
+		let changed: Vec<u64> = of_one_hop.map(|block| block.header.number).collect();
+		let targets = self.security_bodies().flat_map(SecurityBody::targets);
+		let signed = targets.filter(|target| changed.contains(target)).collect();
+		let hop = Hop { held, changed, signed, checksum };
 		let stays = |block: &&Extension| block.header.block_type != BlockType::PreviousNode;
 		self.0
 			.iter()
 			.filter(stays)
-			.try_for_each(|block| block.write_departure(writer, head, held))
+			.try_for_each(|block| block.write_departure(writer, head, &hop))
+	}
+
+	/// Writes the blocks of an opened bundle: no Block Confidentiality Block,
+	/// and each encrypted block with its plaintext and a CRC of the kind
+	/// `checksum` (RFC 9173 §4.8.2).
+	///
+	/// A block that `opened` does not keep leaves the bundle, with each
+	/// security operation on it. `head` holds the octets that the blocks were
+	/// read from.
+	///
+	/// # Errors
+	///
+	/// - [`BundleRefusal::ForbiddenTarget`] -- no target of a decrypted integrity block was encrypted.
+	/// - Each refusal of the body of a decrypted integrity block.
+	#[cfg(feature = "bpsec")]
+	pub(super) fn write_opened(
+		&self,
+		writer: &mut Writer,
+		head: &[u8],
+		opened: &Plaintexts,
+		checksum: Checksum,
+	) -> Result<(), BundleRefusal> {
+		let (encrypting, others): (Vec<_>, Vec<_>) = self
+			.0
+			.iter()
+			.partition(|block| matches!(block.content, Content::Confidentiality(_)));
+		let bodies = encrypting.iter().filter_map(|block| block.content.security());
+		let encrypted: BTreeSet<u64> = bodies.flat_map(|(_, body)| body.targets()).collect();
+
+		let mut targets = self.targets()?;
+		for block in others {
+			let data = match opened.of(block.header.number) {
+				Revealed::Plain(data) => data,
+				Revealed::Hidden => continue,
+				Revealed::Clear => {
+					writer.encoded(block.span.of(head));
+					continue;
+				}
+			};
+
+			let header = block.header.with_checksum(checksum);
+			if header.block_type == BlockType::Integrity {
+				let mut covers_encrypted = false;
+				let body = SecurityBody::read(data, |target| {
+					covers_encrypted |= encrypted.contains(&target);
+					targets.apply(SecurityService::Integrity, target)
+				})?;
+				if !covers_encrypted {
+					return Err(BundleRefusal::ForbiddenTarget(header.number));
+				}
+
+				header.write_security(writer, data, &body, |target| opened.keeps(target));
+			} else {
+				header.write_data(writer, data);
+			}
+		}
+
+		Ok(())
 	}
 
 	/// Each block as a view over `head`, the octets that they were read from.
 	pub(super) fn views<'a>(&'a self, head: &'a [u8]) -> impl Iterator<Item = ExtensionBlock<'a>> {
-		self.0
-			.iter()
-			.map(|block| ExtensionBlock { header: &block.header, data: block.data.of(head) })
+		self.0.iter().map(|block| ExtensionBlock {
+			header: &block.header,
+			data: block.data.of(head),
+			is_encrypted: matches!(block.content, Content::Encrypted),
+		})
 	}
 }
 
 /// An extension block of a [`Bundle`](crate::bundle::Bundle).
 #[derive(Clone, Copy, Debug)]
 pub struct ExtensionBlock<'a> {
-	header: &'a BlockHeader,
+	pub(super) header: &'a BlockHeader,
 	data: &'a [u8],
+	is_encrypted: bool,
 }
 
 impl<'a> ExtensionBlock<'a> {
@@ -672,10 +887,16 @@ impl<'a> ExtensionBlock<'a> {
 		self.header.flags
 	}
 
-	/// The block-type-specific data, which is ciphertext when a Block
-	/// Confidentiality Block targets the block.
+	/// The block-type-specific data, which is ciphertext when
+	/// [`Self::is_encrypted`] says so.
 	#[must_use]
 	pub const fn data(&self) -> &'a [u8] {
 		self.data
+	}
+
+	/// Whether a Block Confidentiality Block encrypts the data.
+	#[must_use]
+	pub const fn is_encrypted(&self) -> bool {
+		self.is_encrypted
 	}
 }

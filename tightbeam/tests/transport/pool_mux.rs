@@ -57,6 +57,11 @@ use tightbeam::transport::{
 use tightbeam::x509::Certificate;
 use tightbeam::{Frame, TightBeamError};
 
+#[cfg(feature = "bpsec")]
+use tightbeam::bundle::security::{Arrival, Demand, RulePolicy};
+#[cfg(feature = "bpsec")]
+use tightbeam::bundle::{Bundle, BundleLimits};
+
 use crate::common::clock::ParkingClock;
 use crate::common::poll::{joined, poll_until};
 use crate::common::result::TestResult;
@@ -1613,6 +1618,35 @@ tb_scenario! {
 			Ok(())
 		}
 	}
+}
+
+/// The handler takes a signed bundle alone, and the one that it gets has no
+/// signature.
+#[cfg(feature = "bpsec")]
+#[tokio::test]
+async fn a_handler_that_refuses_a_bundle_answers_with_the_status_of_the_refusal() -> TestResult {
+	const UNSIGNED: &[u8] = include_bytes!("../../fuzz/bundle/seeds/bp7_payload_crc32c.bin");
+
+	let materials = ServerMaterials::fixed();
+	let (listener, addr) = bind_pool_listener(&materials).await?;
+	let _server = server! {
+		protocol TokioListener: listener,
+		policies: { with_mux_offer: [ Some(mux_offer(8)) ] },
+		handle: move |frame: Frame| async move {
+			let bundle = Bundle::decode(UNSIGNED, &BundleLimits::default())?;
+			let policy = RulePolicy::new(Demand::integrity());
+			let admitted = bundle.admit(&policy, Arrival::Link).await?;
+			Ok(admitted.meets(&Demand::integrity()).then_some(frame))
+		}
+	};
+
+	let pool = mux_pool(&materials, Some(mux_offer(8)), NonZeroUsize::MIN, &TraceCollector::default())?;
+	let refused = pool.connect(addr).await?.emit(mux_frame("bundle"), None).await;
+	assert!(matches!(
+		refused,
+		Err(TransportError::OperationFailed(TransportFailure::Unauthenticated))
+	));
+	Ok(())
 }
 
 tb_assert_spec! {

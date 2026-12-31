@@ -323,6 +323,18 @@ pub enum TightBeamError {
 	#[source]
 	HpkeError(crate::crypto::hpke::HpkeError),
 
+	/// The bundle codec refused octets or a request.
+	#[cfg(feature = "bundle")]
+	#[error("Bundle error: {0}")]
+	#[source]
+	BundleError(crate::bundle::BundleRefusal),
+
+	/// Bundle security refused a bundle, a key, or a request.
+	#[cfg(feature = "bpsec")]
+	#[error("Bundle security error: {0}")]
+	#[source]
+	BundleSecurityError(crate::bundle::security::SecurityRefusal),
+
 	/// An authenticated envelope failed to seal, or refused to open.
 	#[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 	#[error("Authenticated envelope error: {0}")]
@@ -619,6 +631,12 @@ crate::impl_from!(aead::Error => TightBeamError::EncryptionError);
 crate::impl_from!(crypto_common::InvalidLength => TightBeamError::InvalidKeyLength);
 #[cfg(feature = "hpke")]
 crate::impl_from!(crate::crypto::hpke::HpkeError => TightBeamError::HpkeError);
+#[cfg(feature = "bundle")]
+crate::impl_from!(crate::bundle::BundleRefusal => TightBeamError::BundleError);
+#[cfg(feature = "bpsec")]
+crate::impl_from!(crate::bundle::security::SecurityRefusal => TightBeamError::BundleSecurityError);
+#[cfg(feature = "bpsec")]
+crate::impl_from!(crate::bundle::security::RefusedBundle => TightBeamError::BundleSecurityError via |refused| refused.refusal());
 #[cfg(all(feature = "aead", feature = "signature", feature = "kdf", feature = "ecdh"))]
 crate::impl_from!(crate::crypto::cms::EnvelopeError => TightBeamError::EnvelopeError);
 #[cfg(feature = "signature")]
@@ -676,6 +694,7 @@ impl TightBeamError {
 	///   gate's refusal before any handler ran, and a gateway retries that
 	///   frame on another instance.
 	/// - A kind or an operation that the endpoint leaves out answers [`TransitStatus::Unimplemented`].
+	/// - A refused bundle answers with the status of its refusal.
 	/// - Any other failure answers [`TransitStatus::Internal`], so a peer
 	///   tells a failure apart from an accepted empty reply and the failure
 	///   stays attributable.
@@ -689,11 +708,14 @@ impl TightBeamError {
 	pub(crate) fn failure_status(&self) -> crate::policy::TransitStatus {
 		use crate::policy::TransitStatus;
 
-		let TightBeamError::TransportError(error) = self else {
-			return TransitStatus::Internal;
-		};
-
-		error.failure_status()
+		match self {
+			TightBeamError::TransportError(error) => error.failure_status(),
+			#[cfg(feature = "bundle")]
+			TightBeamError::BundleError(refusal) => (*refusal).into(),
+			#[cfg(feature = "bpsec")]
+			TightBeamError::BundleSecurityError(refusal) => (*refusal).into(),
+			_ => TransitStatus::Internal,
+		}
 	}
 
 	/// Returns the refusal behind every [`MuxService`] default: the kind or
@@ -862,6 +884,16 @@ mod tests {
 				TransitStatus::PermissionDenied
 			),
 			a_failure_with_no_status_is_internal => (TightBeamError::InvalidBody, TransitStatus::Internal),
+			#[cfg(feature = "bundle")]
+			a_refused_bundle_keeps_its_status => (
+				crate::bundle::BundleRefusal::Truncated.into(),
+				TransitStatus::InvalidArgument
+			),
+			#[cfg(feature = "bpsec")]
+			a_bundle_with_a_false_tag_keeps_its_status => (
+				crate::bundle::security::SecurityRefusal::FailedCheck.into(),
+				TransitStatus::PermissionDenied
+			),
 		}
 	}
 }
