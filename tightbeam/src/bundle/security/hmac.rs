@@ -229,7 +229,7 @@ impl<'a> Signed<'a> {
 ///
 /// # tightbeam::runtime::rt::block_on(async {
 /// let hour = Lifetime::from_millis(3_600_000);
-/// let signed = builder.build_with_integrity(hour, b"telemetry", &context).await?;
+/// let signed = builder.with_integrity(&context).build(hour, b"telemetry").await?;
 /// assert_eq!(signed.security_operations().count(), 1);
 /// # Ok::<(), SecurityRefusal>(())
 /// # })?;

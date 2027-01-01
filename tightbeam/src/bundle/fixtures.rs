@@ -44,6 +44,8 @@ pub(super) struct RawPrimary {
 	pub(super) report_to: &'static str,
 	/// The creation time and the sequence number.
 	pub(super) timestamp: (u64, u64),
+	/// The lifetime in milliseconds.
+	pub(super) lifetime: u64,
 	/// The offset and the length of the data unit.
 	pub(super) fragment: Option<(u64, u64)>,
 	/// The count of items that the block declares in place of its own count.
@@ -60,6 +62,7 @@ impl RawPrimary {
 		source: "ipn:10.1",
 		report_to: "ipn:10.2",
 		timestamp: (820_540_800_000, 5),
+		lifetime: 3_600_000,
 		fragment: None,
 		declared: None,
 	};
@@ -82,7 +85,7 @@ impl RawPrimary {
 
 		Timestamp { created, sequence }.write(writer);
 
-		writer.unsigned(3_600_000);
+		writer.unsigned(self.lifetime);
 
 		if let Some((offset, total)) = self.fragment {
 			writer.unsigned(offset);
@@ -109,6 +112,13 @@ pub(super) struct RawBlock {
 impl RawBlock {
 	/// The payload block of the four octets `01020304`.
 	pub(super) const PAYLOAD: Self = Self::new(1, 1, "01020304");
+
+	/// The payload block of `octets`, which stay in memory until the test ends.
+	#[cfg(all(feature = "std", feature = "bpsec", feature = "signature", feature = "builder"))]
+	pub(super) fn payload_of(octets: impl AsRef<[u8]>) -> Self {
+		let hex: String = octets.as_ref().iter().map(|octet| format!("{octet:02x}")).collect();
+		Self { data: hex.leak(), ..Self::PAYLOAD }
+	}
 
 	/// A block of the type `block_type` with no flags and a CRC of 16 bits.
 	pub(super) const fn new(block_type: u64, number: u64, data: &'static str) -> Self {

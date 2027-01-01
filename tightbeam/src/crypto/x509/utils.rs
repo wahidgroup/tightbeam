@@ -245,6 +245,15 @@ pub(crate) enum SignerIdentifierRef<'a> {
 }
 
 impl<'a> SignerIdentifierRef<'a> {
+	/// Whether `sid` is the identifier that
+	/// [`CertificateExt::signer_identifier`] gives `certificate`.
+	///
+	/// A certificate whose identifier fails to decode answers to no `sid`, so
+	/// the check fails closed.
+	pub(crate) fn names<P: Profile>(certificate: &'a CertificateInner<P>, sid: &SignerIdentifier) -> bool {
+		Self::try_from(certificate).is_ok_and(|own| own == *sid)
+	}
+
 	/// The issuer-and-serial arm of `certificate`, whatever extensions it
 	/// carries.
 	fn issuer_and_serial_number<P: Profile>(certificate: &'a CertificateInner<P>) -> Self {

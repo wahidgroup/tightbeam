@@ -8,14 +8,34 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+#[cfg(all(feature = "builder", feature = "signature"))]
+use core::future::Future;
+
 use crate::bundle::block::BlockHeader;
 use crate::bundle::cbor::Writer;
 use crate::bundle::security::{
 	ConfidentialityContext, ContextId, IntegrityContext, Protection, RefusedBundle, SecurityRefusal, SecurityScope,
 	SecurityService,
 };
-use crate::bundle::{BlockFlags, BlockType, Bundle, BundleBuilder, BundleRefusal, Lifetime, NewHead, NodeId, Preamble};
+use crate::bundle::{
+	BlockFlags, BlockType, Bundle, BundleBuilder, BundleRefusal, Lifetime, NewHead, NodeId, Payload, Preamble,
+};
 use crate::random::CryptoRngCore;
+
+#[cfg(all(feature = "builder", feature = "signature"))]
+use crate::builder::frame::{FrameBuilder, UnsignedFrame};
+#[cfg(all(feature = "builder", feature = "signature"))]
+use crate::bundle::Birth;
+#[cfg(all(feature = "builder", feature = "signature"))]
+use crate::core::Message;
+#[cfg(all(feature = "builder", feature = "signature"))]
+use crate::crypto::sign::SigningIdentity;
+#[cfg(all(feature = "builder", feature = "signature"))]
+use crate::crypto::x509::utils::CertificateExt;
+#[cfg(all(feature = "builder", feature = "signature"))]
+use crate::marker::MaybeSend;
+#[cfg(all(feature = "builder", feature = "signature"))]
+use crate::x509::Certificate;
 
 /// A security block that this node adds to a bundle for the payload.
 struct Addition<'a> {
@@ -87,7 +107,7 @@ impl Bundle {
 	/// - A source that needs its bundle back after a refusal takes it too, on a
 	///   bundle of [`BundleBuilder::without_fragments`]. A node checks no
 	///   operation of a fragment.
-	/// - Each other source takes [`BundleBuilder::build_with_integrity`].
+	/// - Each other source takes [`BundleBuilder::with_integrity`].
 	///
 	/// The new block replaces the CRC of the payload. `None` for `rng` takes
 	/// the random source of the operating system.
@@ -132,7 +152,8 @@ impl Bundle {
 	/// - A source that needs its bundle back after a refusal takes it too, on a
 	///   bundle of [`BundleBuilder::without_fragments`]. A node decrypts no
 	///   fragment.
-	/// - Each other source takes [`BundleBuilder::build_with_confidentiality`].
+	/// - Each other source takes [`BundleBuilder::with_confidentiality`], or
+	///   [`FrameBundleBuilder::with_confidentiality`] for a frame.
 	///
 	/// The new block replaces the CRC of the payload. `None` for `rng` takes
 	/// the random source of the operating system.
@@ -178,19 +199,64 @@ impl Bundle {
 	}
 }
 
-impl BundleBuilder {
-	/// Makes the bundle with a signature of its source on the payload. A `Vec`
-	/// payload moves into it with no copy.
+/// The operation of a source on its own payload.
+enum SourceOperation<'c> {
+	Integrity(&'c dyn IntegrityContext),
+	Confidentiality(&'c dyn ConfidentialityContext),
+}
+
+impl SourceOperation<'_> {
+	/// `bundle` with this operation of the node `source`.
+	async fn protect(self, bundle: Bundle, source: &NodeId) -> Result<Bundle, RefusedBundle> {
+		match self {
+			Self::Integrity(context) => bundle.with_integrity(context, source, None).await,
+			Self::Confidentiality(context) => bundle.with_confidentiality(context, source, None).await,
+		}
+	}
+}
+
+/// A [`BundleBuilder`] that protects the payload as the source of its bundle.
+///
+/// [`BundleBuilder::with_integrity`] and
+/// [`BundleBuilder::with_confidentiality`] give it, after the calls that set
+/// the fields of the bundle.
+///
+/// - The bundle forbids fragments, because a node checks no operation of a fragment.
+/// - The payload has no CRC, because the operation covers it.
+#[must_use]
+pub struct ProtectedBundleBuilder<'c> {
+	builder: BundleBuilder,
+	operation: SourceOperation<'c>,
+}
+
+impl<'c> ProtectedBundleBuilder<'c> {
+	fn new(builder: BundleBuilder, operation: SourceOperation<'c>) -> Self {
+		let builder = builder.without_fragments().with_payload_checksum(None);
+		Self { builder, operation }
+	}
+
+	/// Makes the bundle with its protected payload. A `Vec` payload moves into
+	/// it with no copy, and an encryption runs in that buffer.
 	///
-	/// The bundle forbids fragments, because a node checks no operation of a
-	/// fragment. The signature covers the payload, so the payload has no CRC.
+	/// The operating system gives each random octet. [`Bundle::with_integrity`]
+	/// and [`Bundle::with_confidentiality`] take another random source.
 	///
 	/// # Errors
 	///
 	/// A refusal ends the bundle and its payload.
 	///
 	/// - [`BundleRefusal::NotANode`] -- the source is not one node, or the bundle is anonymous.
-	/// - The refusals of [`Self::build`] and of `context`.
+	/// - [`BundleRefusal::LocalNode`] -- the payload is encrypted, and the bundle names a LocalNode endpoint.
+	/// - The refusals of [`BundleBuilder::build`] and of the context.
+	pub async fn build(self, lifetime: Lifetime, payload: impl Into<Payload>) -> Result<Bundle, SecurityRefusal> {
+		let bundle = self.builder.build(lifetime, payload)?;
+		let source = bundle.source().node().ok_or(BundleRefusal::NotANode)?;
+		Ok(self.operation.protect(bundle, &source).await?)
+	}
+}
+
+impl BundleBuilder {
+	/// Signs the payload under `context`, as the source of the bundle.
 	///
 	/// # Examples
 	///
@@ -209,37 +275,19 @@ impl BundleBuilder {
 	///
 	/// let signed = BundleBuilder::new("ipn:20.1".parse()?, birth)
 	///     .with_source("ipn:10.1".parse()?)
-	///     .build_with_integrity(Lifetime::from_millis(3_600_000), b"telemetry", &context)
+	///     .with_integrity(&context)
+	///     .build(Lifetime::from_millis(3_600_000), b"telemetry")
 	///     .await?;
 	/// assert_eq!(signed.payload(), b"telemetry");
 	/// # Ok::<(), SecurityRefusal>(())
 	/// # })?;
 	/// # Ok::<(), SecurityRefusal>(())
 	/// ```
-	pub async fn build_with_integrity(
-		self,
-		lifetime: Lifetime,
-		payload: impl Into<Vec<u8>>,
-		context: &(impl IntegrityContext + ?Sized),
-	) -> Result<Bundle, SecurityRefusal> {
-		let (bundle, source) = self.build_unprotected(lifetime, payload)?;
-		Ok(bundle.with_integrity(context, &source, None).await?)
+	pub fn with_integrity(self, context: &dyn IntegrityContext) -> ProtectedBundleBuilder<'_> {
+		ProtectedBundleBuilder::new(self, SourceOperation::Integrity(context))
 	}
 
-	/// Makes the bundle, and encrypts its payload as its source. A `Vec`
-	/// payload moves into the bundle with no copy, and the encryption runs in
-	/// that buffer.
-	///
-	/// The bundle forbids fragments, because a node decrypts no fragment. The
-	/// encryption authenticates the payload, so the payload has no CRC.
-	///
-	/// # Errors
-	///
-	/// A refusal ends the bundle and its payload.
-	///
-	/// - [`BundleRefusal::NotANode`] -- the source is not one node, or the bundle is anonymous.
-	/// - [`BundleRefusal::LocalNode`] -- the bundle names a LocalNode endpoint, which encryption can hide.
-	/// - The refusals of [`Self::build`] and of `context`.
+	/// Encrypts the payload under `context`, as the source of the bundle.
 	///
 	/// # Examples
 	///
@@ -259,34 +307,229 @@ impl BundleBuilder {
 	///
 	/// let sealed = BundleBuilder::new("ipn:20.1".parse()?, birth)
 	///     .with_source("ipn:10.1".parse()?)
-	///     .build_with_confidentiality(Lifetime::from_millis(3_600_000), b"telemetry", &context)
+	///     .with_confidentiality(&context)
+	///     .build(Lifetime::from_millis(3_600_000), b"telemetry")
 	///     .await?;
 	/// assert!(sealed.has_encrypted_payload());
 	/// # Ok::<(), SecurityRefusal>(())
 	/// # })?;
 	/// # Ok::<(), SecurityRefusal>(())
 	/// ```
-	pub async fn build_with_confidentiality(
-		self,
-		lifetime: Lifetime,
-		payload: impl Into<Vec<u8>>,
-		context: &(impl ConfidentialityContext + ?Sized),
-	) -> Result<Bundle, SecurityRefusal> {
-		let (bundle, source) = self.build_unprotected(lifetime, payload)?;
-		Ok(bundle.with_confidentiality(context, &source, None).await?)
+	pub fn with_confidentiality(self, context: &dyn ConfidentialityContext) -> ProtectedBundleBuilder<'_> {
+		ProtectedBundleBuilder::new(self, SourceOperation::Confidentiality(context))
 	}
 
-	/// The bundle as an operation of its source takes it, and the node of that
-	/// source.
-	fn build_unprotected(
+	/// Puts `frame` in the bundle, under one signature that covers the frame,
+	/// its message, and the header of the bundle.
+	///
+	/// # Examples
+	///
+	/// ```
+	/// use tightbeam::Version;
+	/// # use core::time::Duration;
+	/// # use tightbeam::bundle::{Birth, BundleBuilder, Lifetime};
+	/// # use tightbeam::testing::{TestCertificate, TestIdentity, TestKey, TestMessage};
+	/// # let birth = Birth::Unclocked { sequence: 0, age: Duration::ZERO };
+	/// # let key = TestKey::insecure_fixed_signing();
+	/// # let certificate = TestCertificate::with_bundle_endpoints(&key, &["ipn:10.0"]);
+	/// # let identity = TestIdentity::presenting(certificate, &key);
+	/// # let reading = TestMessage::sample(None);
+	/// # tightbeam::runtime::rt::block_on(async {
+	///
+	/// let frame = Version::V2
+	///     .compose()
+	///     .with_id("reading-7")
+	///     .with_order(7)
+	///     .with_lifetime(3_600)
+	///     .with_message(reading);
+	///
+	/// let signed = BundleBuilder::new("ipn:20.1".parse()?, birth)
+	///     .with_source("ipn:10.1".parse()?)
+	///     .with_frame(frame)
+	///     .build(&identity)
+	///     .await?;
+	/// assert_eq!(signed.lifetime(), Lifetime::from_millis(3_600_000));
+	/// # Ok::<(), Box<dyn std::error::Error>>(())
+	/// # })?;
+	/// # Ok::<(), Box<dyn std::error::Error>>(())
+	/// ```
+	#[cfg(all(feature = "builder", feature = "signature"))]
+	pub fn with_frame<T: Message>(self, frame: FrameBuilder<T>) -> FrameBundleBuilder<'static, T> {
+		FrameBundleBuilder { builder: self.without_fragments(), frame, confidentiality: None }
+	}
+}
+
+/// A bundle and its frame, up to the signature that covers both.
+#[cfg(all(feature = "builder", feature = "signature"))]
+struct UnsignedBundle<'i, T> {
+	builder: BundleBuilder,
+	lifetime: Lifetime,
+	frame: UnsignedFrame<'i, T>,
+	/// The octets of the bundle that the signature covers.
+	header: Vec<u8>,
+}
+
+#[cfg(all(feature = "builder", feature = "signature"))]
+impl<T: Message> UnsignedBundle<'_, T> {
+	/// Signs the frame, and makes the bundle around it. `confidentiality`
+	/// encrypts the signed frame.
+	async fn sign(self, confidentiality: Option<&dyn ConfidentialityContext>) -> crate::error::Result<Bundle> {
+		let Self { builder, lifetime, frame, header } = self;
+		let frame = frame.sign(Some(&header)).await?;
+		let payload = crate::encode(&frame)?;
+
+		let bundle = match confidentiality {
+			Some(context) => builder.with_confidentiality(context).build(lifetime, payload).await?,
+			None => builder.build(lifetime, payload)?,
+		};
+		Ok(bundle)
+	}
+}
+
+/// A [`BundleBuilder`] and the frame that its bundle carries.
+///
+/// [`BundleBuilder::with_frame`] gives it, after the calls that set the fields
+/// of the bundle.
+///
+/// - The bundle has the lifetime of the frame.
+/// - The bundle forbids fragments, because a part of a frame proves nothing.
+/// - The payload keeps its CRC, because a relay with no certificate finds
+///   accidental damage with it. An encrypted payload has none, because the
+///   encryption covers it.
+#[cfg(all(feature = "builder", feature = "signature"))]
+#[must_use]
+pub struct FrameBundleBuilder<'c, T: Message> {
+	builder: BundleBuilder,
+	frame: FrameBuilder<T>,
+	/// The encryption of the signed frame.
+	confidentiality: Option<&'c dyn ConfidentialityContext>,
+}
+
+#[cfg(all(feature = "builder", feature = "signature"))]
+impl<'c, T: Message> FrameBundleBuilder<'c, T> {
+	/// Encrypts the signed frame under `context`, as the source of the bundle.
+	///
+	/// The encryption hides the whole frame, its metadata and its signature
+	/// included. The destination checks the signature at [`Bundle::open`], and
+	/// demands it with [`Demand::signature`].
+	///
+	/// [`Demand::signature`]: crate::bundle::security::Demand::signature
+	///
+	/// # Examples
+	///
+	/// ```
+	/// use std::sync::Arc;
+	///
+	/// use tightbeam::bundle::security::{BcbAesGcm, ConfidentialityKey, Destinations, KeyRing};
+	/// use tightbeam::Version;
+	/// # use core::time::Duration;
+	/// # use tightbeam::bundle::{Birth, BundleBuilder};
+	/// # use tightbeam::testing::{TestCertificate, TestIdentity, TestKey, TestMessage};
+	/// # let birth = Birth::Unclocked { sequence: 0, age: Duration::ZERO };
+	/// # let key = TestKey::insecure_fixed_signing();
+	/// # let certificate = TestCertificate::with_bundle_endpoints(&key, &["ipn:10.0"]);
+	/// # let identity = TestIdentity::presenting(certificate, &key);
+	/// # let reading = TestMessage::sample(None);
+	/// # tightbeam::runtime::rt::block_on(async {
+	///
+	/// let mut keys = KeyRing::default();
+	/// let key = ConfidentialityKey::wrapping([0x42; 32])?;
+	/// keys.add_confidentiality_key("ipn:10.0".parse()?, Destinations::Each, key)?;
+	/// let context = BcbAesGcm::new(Arc::new(keys));
+	///
+	/// let frame = Version::V2
+	///     .compose()
+	///     .with_id("reading-7")
+	///     .with_order(7)
+	///     .with_lifetime(3_600)
+	///     .with_message(reading);
+	///
+	/// let sealed = BundleBuilder::new("ipn:20.1".parse()?, birth)
+	///     .with_source("ipn:10.1".parse()?)
+	///     .with_frame(frame)
+	///     .with_confidentiality(&context)
+	///     .build(&identity)
+	///     .await?;
+	/// assert!(sealed.has_encrypted_payload());
+	/// # Ok::<(), Box<dyn std::error::Error>>(())
+	/// # })?;
+	/// # Ok::<(), Box<dyn std::error::Error>>(())
+	/// ```
+	pub fn with_confidentiality(mut self, context: &'c dyn ConfidentialityContext) -> Self {
+		self.confidentiality = Some(context);
+		self
+	}
+
+	/// Makes the bundle, and signs it and its frame as `identity`.
+	///
+	/// - The certificate of `identity` names the node of the source, in an
+	///   other name of the form [`BUNDLE_EID`](crate::oids::BUNDLE_EID).
+	/// - `identity` signs in place of a signer that the frame has.
+	///
+	/// A node checks the signature under [`SecurityPolicy::frame_trust`]. The
+	/// frame also passes [`Frame::verify`] on its own, after it left the
+	/// bundle.
+	///
+	/// # Errors
+	///
+	/// - [`SecurityRefusal::ForeignSigner`] -- the certificate does not name the node of the source.
+	/// - [`CertificateValidationError`] -- the bundle is made or expires
+	///   outside the validity of the certificate, so a node can refuse it on its way.
+	/// - [`BundleRefusal::NoLifetime`] -- the frame has no lifetime, or a lifetime of zero.
+	/// - [`BundleRefusal::LifetimeRange`] -- the lifetime has more milliseconds than a `u64` holds.
+	/// - [`BundleRefusal::NotANode`] -- the source is not one node, or the bundle is anonymous.
+	/// - The refusals of [`BundleBuilder::build`], and the errors of
+	///   [`FrameBuilder::build_and_sign_with_provider`].
+	/// - The refusals of [`ProtectedBundleBuilder::build`], for a frame that is encrypted.
+	///
+	/// [`CertificateValidationError`]: crate::crypto::x509::error::CertificateValidationError
+	/// [`Frame::verify`]: crate::Frame::verify
+	/// [`SecurityPolicy::frame_trust`]: crate::bundle::security::SecurityPolicy::frame_trust
+	pub fn build(
 		self,
-		lifetime: Lifetime,
-		payload: impl Into<Vec<u8>>,
-	) -> Result<(Bundle, NodeId), BundleRefusal> {
-		let builder = self.without_fragments().with_payload_checksum(None);
-		let bundle = builder.build(lifetime, payload)?;
-		let source = bundle.source().node().ok_or(BundleRefusal::NotANode)?;
-		Ok((bundle, source))
+		identity: &SigningIdentity,
+	) -> impl Future<Output = crate::error::Result<Bundle>> + MaybeSend + use<'_, 'c, T> {
+		// The frame builder is not `Send`, so it ends before the future starts.
+		let confidentiality = self.confidentiality;
+		let unsigned = self.unsigned(identity);
+		async move { unsigned?.sign(confidentiality).await }
+	}
+
+	/// The bundle up to the signature of `identity`.
+	fn unsigned(self, identity: &SigningIdentity) -> crate::error::Result<UnsignedBundle<'_, T>> {
+		let Self { builder, frame, .. } = self;
+		let frame = frame.build_unsigned(identity)?;
+		let lifetime = Lifetime::try_from(frame.metadata())?;
+
+		// The header is complete before the payload is, and the bundle around
+		// no payload has the same one.
+		let around_no_payload = builder.clone().build(lifetime, Vec::new())?;
+		around_no_payload.check_signer(identity.certificate())?;
+
+		let header = around_no_payload.frame_header()?;
+		Ok(UnsignedBundle { builder, lifetime, frame, header })
+	}
+}
+
+#[cfg(all(feature = "builder", feature = "signature"))]
+impl Bundle {
+	/// Refuses `certificate` for the signature of the source, unless it names
+	/// the node of the source and is valid until the bundle expires.
+	fn check_signer(&self, certificate: &Certificate) -> crate::error::Result<()> {
+		let source = self.source().node().ok_or(BundleRefusal::NotANode)?;
+		if !source.is_named_by(certificate) {
+			return Err(SecurityRefusal::ForeignSigner.into());
+		}
+
+		// A bundle with no creation time states no instant to compare.
+		if let Birth::Clocked { at, .. } = self.birth() {
+			let created = at.unix().get();
+			let expiry = created.saturating_add(self.lifetime().as_millis());
+			certificate.validate_expiry_at(created / 1_000)?;
+			certificate.validate_expiry_at(expiry.div_ceil(1_000))?;
+		}
+
+		Ok(())
 	}
 }
 
@@ -306,7 +549,7 @@ mod tests {
 		Arrival, BcbAesGcm, BibHmacSha2, ConfidentialityKey, ContextKeys, Demand, Destinations, IntegrityKey, KeyRing,
 		RulePolicy, SecurityService, SecurityValue,
 	};
-	use crate::bundle::{Birth, Checksum};
+	use crate::bundle::{Birth, BundleStatus, Checksum, ReasonCode, StatusReport};
 	use crate::marker::MaybeSendFuture;
 	use crate::random::RngCore;
 	use crate::tb_cases;
@@ -345,7 +588,7 @@ mod tests {
 			let signed = plain()?.with_integrity(&context, &source(), Some(&mut PublishedDraw(patterned(48)))).await?;
 			assert_eq!(signed.encoding().to_vec(), unhex(octets));
 
-			let policy = RulePolicy::without_demand().with_integrity_context(context);
+			let policy = RulePolicy::new().without_demand().with_integrity_context(context);
 			let admitted = decode(unhex(octets))?.admit(&policy, Arrival::Link).await?;
 			assert_eq!(admitted.verified().len(), 1);
 			Ok(())
@@ -401,7 +644,7 @@ mod tests {
 			let sealed = plain()?.with_confidentiality(&context, &source(), Some(&mut PublishedDraw(patterned(44)))).await?;
 			assert_eq!(sealed.encoding().to_vec(), unhex(octets));
 
-			let policy = RulePolicy::without_demand().with_confidentiality_context(context);
+			let policy = RulePolicy::new().without_demand().with_confidentiality_context(context);
 			let admitted = decode(unhex(octets))?.admit(&policy, Arrival::Link).await?;
 			assert_eq!(admitted.open(&policy).await?.bundle().payload(), [1, 2, 3, 4]);
 			Ok(())
@@ -597,11 +840,11 @@ mod tests {
 		let hour = Lifetime::from_millis(3_600_000);
 
 		let context = BibHmacSha2::new(Arc::clone(&keys));
-		let signed = builder.clone().build_with_integrity(hour, b"telemetry", &context).await;
+		let signed = builder.clone().with_integrity(&context).build(hour, b"telemetry").await;
 		assert_eq!(signed.err(), Some(SecurityRefusal::UnknownKey));
 
 		let context = BcbAesGcm::new(keys);
-		let sealed = builder.build_with_confidentiality(hour, b"telemetry", &context).await;
+		let sealed = builder.with_confidentiality(&context).build(hour, b"telemetry").await;
 		assert_eq!(sealed.err(), Some(SecurityRefusal::UnknownKey));
 		Ok(())
 	}
@@ -699,7 +942,8 @@ mod tests {
 		let signed = decode(octets.clone())?.with_integrity(&hmac, &source(), None).await?;
 		let sealed = decode(octets)?.with_confidentiality(&gcm, &source(), None).await?;
 
-		let policy = RulePolicy::new(Demand::integrity())
+		let policy = RulePolicy::new()
+			.with_demand(Demand::integrity())
 			.with_integrity_context(hmac)
 			.with_confidentiality_context(gcm);
 		assert!(signed.admit(&policy, Arrival::Link).await.is_ok());
@@ -776,16 +1020,16 @@ mod tests {
 	type Built = MaybeSendFuture<'static, Result<Bundle, SecurityRefusal>>;
 
 	/// The bundle of the builder with a signature on `payload`.
-	fn build_signed(builder: BundleBuilder, payload: Vec<u8>) -> Built {
-		Box::pin(async move { builder.build_with_integrity(HOUR, payload, &contexts()?.0).await })
+	fn build_signed(builder: BundleBuilder, payload: Payload) -> Built {
+		Box::pin(async move { builder.with_integrity(&contexts()?.0).build(HOUR, payload).await })
 	}
 
 	/// The bundle of the builder with `payload` encrypted.
-	fn build_sealed(builder: BundleBuilder, payload: Vec<u8>) -> Built {
-		Box::pin(async move { builder.build_with_confidentiality(HOUR, payload, &contexts()?.1).await })
+	fn build_sealed(builder: BundleBuilder, payload: Payload) -> Built {
+		Box::pin(async move { builder.with_confidentiality(&contexts()?.1).build(HOUR, payload).await })
 	}
 
-	type Build = fn(BundleBuilder, Vec<u8>) -> Built;
+	type Build = fn(BundleBuilder, Payload) -> Built;
 
 	// The builder asks for a CRC on the payload and allows fragments by
 	// default.
@@ -795,13 +1039,13 @@ mod tests {
 		) -> Result<(), SecurityRefusal> {
 			let payload = vec![1, 2, 3, 4];
 			let address = payload.as_ptr();
-			let bundle = build(builder("ipn:10.1")?, payload).await?;
+			let bundle = build(builder("ipn:10.1")?, payload.into()).await?;
 			assert_eq!(bundle.payload().as_ptr(), address);
 			assert_eq!(bundle.preamble.payload_header.checksum, None);
 			assert!(!bundle.may_fragment());
 
 			let (hmac, gcm) = contexts()?;
-			let policy = RulePolicy::new(demand)
+			let policy = RulePolicy::new().with_demand(demand)
 				.with_integrity_context(hmac)
 				.with_confidentiality_context(gcm);
 
@@ -816,10 +1060,33 @@ mod tests {
 	}
 
 	tb_cases! {
+		async fn a_node_protects_a_report_as_its_source(
+			(build, demand): (Build, Demand)
+		) -> Result<(), SecurityRefusal> {
+			let subject = builder("ipn:30.1")?.build(HOUR, b"telemetry")?;
+			let report = StatusReport::new(&subject, BundleStatus::Received, None, ReasonCode::NoInformation)?;
+			let bundle = build(builder("ipn:10.0")?, Payload::from(&report)).await?;
+
+			let (hmac, gcm) = contexts()?;
+			let policy = RulePolicy::new().with_demand(demand)
+				.with_integrity_context(hmac)
+				.with_confidentiality_context(gcm);
+
+			let opened = bundle.open(&policy, Arrival::Link).await?;
+			assert_eq!(StatusReport::try_from(opened.bundle())?, report);
+			Ok(())
+		}
+		cases {
+			with_a_signature => (build_signed, Demand::integrity()),
+			with_an_encryption => (build_sealed, Demand::confidentiality()),
+		}
+	}
+
+	tb_cases! {
 		async fn a_source_that_is_no_node_protects_nothing(build: Build) -> Result<(), SecurityRefusal> {
 			let not_a_node = Some(SecurityRefusal::Bundle(BundleRefusal::NotANode));
-			assert_eq!(build(builder("dtn:none")?, vec![1]).await.err(), not_a_node);
-			assert_eq!(build(builder("dtn://n1/~all")?, vec![1]).await.err(), not_a_node);
+			assert_eq!(build(builder("dtn:none")?, vec![1].into()).await.err(), not_a_node);
+			assert_eq!(build(builder("dtn://n1/~all")?, vec![1].into()).await.err(), not_a_node);
 			Ok(())
 		}
 		cases {

@@ -121,9 +121,9 @@ impl StatusItem {
 
 /// What a node reports of one bundle (RFC 9171 §6.1.1).
 ///
-/// [`BundleBuilder::build_report`](crate::bundle::BundleBuilder::build_report)
-/// makes the bundle that carries a report, and `StatusReport::try_from` reads
-/// the report of a bundle that arrived.
+/// [`BundleBuilder::build`](crate::bundle::BundleBuilder::build) takes a report
+/// as the payload of a bundle, and `StatusReport::try_from` reads the report of
+/// a bundle that arrived.
 ///
 /// # Examples
 ///
@@ -145,7 +145,7 @@ impl StatusItem {
 /// let report = StatusReport::new(&bundle, BundleStatus::Delivered, Some(now), ReasonCode::NoInformation)?;
 /// let carrier = BundleBuilder::new(bundle.report_to().clone(), birth)
 ///     .with_source("ipn:20.0".parse()?)
-///     .build_report(hour, &report)?;
+///     .build(hour, &report)?;
 ///
 /// let read = StatusReport::try_from(&carrier)?;
 /// assert!(read.asserts(BundleStatus::Delivered));
@@ -422,7 +422,7 @@ mod tests {
 		) -> Result<(), BundleRefusal> {
 			let report = StatusReport::new(&subject?, status, at(), ReasonCode::BlockUnsupported)?;
 			assert_eq!(report.to_record(), unhex(record));
-			assert_eq!(StatusReport::try_from(&builder("ipn:20.0").build_report(HOUR, &report)?)?, report);
+			assert_eq!(StatusReport::try_from(&builder("ipn:20.0").build(HOUR, &report)?)?, report);
 			Ok(())
 		}
 		cases {
@@ -444,10 +444,7 @@ mod tests {
 		let report = StatusReport::new(&timed()?, BundleStatus::Deleted, None, ReasonCode::BlockUnsupported)?;
 		assert_eq!(report.to_record(), unhex("8201848481f481f481f482f5000b8202820201820100"));
 		assert!(report.asserts(BundleStatus::Deleted));
-		assert_eq!(
-			StatusReport::try_from(&builder("ipn:20.0").build_report(HOUR, &report)?)?,
-			report
-		);
+		assert_eq!(StatusReport::try_from(&builder("ipn:20.0").build(HOUR, &report)?)?, report);
 		Ok(())
 	}
 
@@ -478,7 +475,7 @@ mod tests {
 		let report = StatusReport::new(&plain()?, BundleStatus::Received, None, ReasonCode::NoInformation)?;
 		let requesting = builder("ipn:20.0").with_report_of(BundleStatus::Received);
 
-		let carrier = requesting.build_report(HOUR, &report);
+		let carrier = requesting.build(HOUR, &report);
 		assert_eq!(carrier.err(), Some(BundleRefusal::ForbiddenReport));
 		Ok(())
 	}

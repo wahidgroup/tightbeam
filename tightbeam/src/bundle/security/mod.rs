@@ -5,8 +5,10 @@
 //! join them. The feature `bpsec` adds the part that proves them, in the order
 //! in which a bundle meets it:
 //!
-//! 1. [`BundleBuilder::build_with_integrity`] and
-//!    [`BundleBuilder::build_with_confidentiality`] protect the payload at its source.
+//! 1. [`BundleBuilder::with_integrity`] and
+//!    [`BundleBuilder::with_confidentiality`] protect the payload at its source.
+//!    [`BundleBuilder::with_frame`] signs a frame and its bundle at once, and
+//!    can encrypt the frame in the same build.
 //! 2. [`Bundle::admit`] holds a bundle on its way to the [`SecurityPolicy`] of a relay or a store.
 //! 3. [`Bundle::open`] decrypts the bundle at its destination, and holds it to the [`SecurityPolicy`] there.
 //!
@@ -24,10 +26,12 @@
 //! - An [`Admitted`] bundle met each demand of its policy, and an opening holds
 //!   it to each demand of the policy that it takes.
 //! - A verified operation comes from a node that holds the key of its source.
+//! - A frame of [`SourceCheck::Frame`] comes from a node whose certificate names the bundle source.
 //! - [`BcbAesGcm`] encrypts under a fresh key and a fresh initialization vector for each operation.
 //!
-//! The last two hold for the contexts of this module, and another context keeps
-//! the rules of [`IntegrityContext`] and [`ConfidentialityContext`].
+//! The second and the last hold for the contexts of this module, and another
+//! context keeps the rules of [`IntegrityContext`] and
+//! [`ConfidentialityContext`].
 //!
 //! # What an admitted bundle does not prove
 //!
@@ -44,9 +48,11 @@
 //!
 //! - RFC 9172, Bundle Protocol Security: <https://datatracker.ietf.org/doc/html/rfc9172>
 //! - RFC 9173, Default Security Contexts for BPSec: <https://datatracker.ietf.org/doc/html/rfc9173>
+//! - RFC 9174, the name of a node in a certificate: <https://datatracker.ietf.org/doc/html/rfc9174>
 //!
-//! [`BundleBuilder::build_with_confidentiality`]: crate::bundle::BundleBuilder::build_with_confidentiality
-//! [`BundleBuilder::build_with_integrity`]: crate::bundle::BundleBuilder::build_with_integrity
+//! [`BundleBuilder::with_confidentiality`]: crate::bundle::BundleBuilder::with_confidentiality
+//! [`BundleBuilder::with_frame`]: crate::bundle::BundleBuilder::with_frame
+//! [`BundleBuilder::with_integrity`]: crate::bundle::BundleBuilder::with_integrity
 //! [`Bundle`]: crate::bundle::Bundle
 //! [`Bundle::admit`]: crate::bundle::Bundle::admit
 //! [`Bundle::open`]: crate::bundle::Bundle::open
@@ -75,6 +81,8 @@ mod refusal;
 mod rules;
 #[cfg(feature = "bpsec")]
 mod scope_flags;
+#[cfg(all(feature = "bpsec", feature = "signature"))]
+mod source;
 
 pub use operation::{ContextId, SecurityOperation, SecurityService, SecurityValue};
 
@@ -90,8 +98,14 @@ pub use hmac::BibHmacSha2;
 pub use keys::{ConfidentialityKey, ContextKeys, Destinations, IntegrityKey, KeyRing};
 #[cfg(feature = "bpsec")]
 pub use policy::{Arrival, Demand, RulePolicy, SecurityPolicy};
+#[cfg(all(feature = "bpsec", feature = "builder", feature = "signature"))]
+pub use protect::FrameBundleBuilder;
+#[cfg(feature = "bpsec")]
+pub use protect::ProtectedBundleBuilder;
 #[cfg(feature = "bpsec")]
 pub use refusal::SecurityRefusal;
+#[cfg(all(feature = "bpsec", feature = "signature"))]
+pub use source::SourceCheck;
 
 pub(super) use operation::SecurityBody;
 pub(super) use rules::Targets;

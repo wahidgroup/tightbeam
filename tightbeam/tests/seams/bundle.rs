@@ -6,25 +6,42 @@
 //! - [`StationKeys`] gives both contexts of RFC 9173 the keys of one node.
 //! - [`OutsideKekHolder`] keeps the wrapping key of those contexts to itself.
 //! - [`SignedOrSealed`] demands a proof of the bundle source, apart from a local application.
+//! - [`SignedFrames`] takes the frames that a station signs, under [`OutsideAlgorithms`].
 
 use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use tightbeam::builder::FrameBuilder;
 use tightbeam::bundle::security::{
 	Arrival, BcbAesGcm, BibHmacSha2, ConfidentialityContext, ConfidentialityKey, ContextId, ContextKeys, Coverage,
 	Demand, IntegrityContext, IntegrityKey, Protection, RulePolicy, SecurityOperation, SecurityPolicy, SecurityRefusal,
-	SecurityScope, SecurityValue,
+	SecurityScope, SecurityValue, SourceCheck,
 };
 use tightbeam::bundle::{Birth, Bundle, BundleBuilder, BundleLimits, BundleRefusal, EndpointId, Lifetime, NodeId};
 use tightbeam::crypto::aead::{AeadInPlace, Aes128Gcm, KeyInit, Nonce, Tag};
 use tightbeam::crypto::hash::{Digest, Sha3_256};
+use tightbeam::crypto::policy::{ProviderPolicy, Secp256k1Policy, VerificationPolicy, VerifiedSignature};
+use tightbeam::crypto::sign::SigningIdentity;
 use tightbeam::crypto::subtle::ConstantTimeEq;
+use tightbeam::crypto::x509::error::CertificateValidationError;
+use tightbeam::crypto::x509::store::{
+	CertificateTrust, CertificateTrustBuilder, NoRevocation, TrustBuilder, TrustVerification,
+};
+use tightbeam::crypto::x509::KeyCurves;
+use tightbeam::der::asn1::ObjectIdentifier;
+use tightbeam::der::Decode;
 use tightbeam::marker::MaybeSendFuture;
 use tightbeam::random::{generate_nonce, CryptoRngCore};
-use tightbeam::tb_cases;
+use tightbeam::spki::SubjectPublicKeyInfoRef;
+use tightbeam::testing::fixtures::{TestCertificate, TestIdentity, TestKey};
+use tightbeam::testing::{TestMessage, TestResult};
+use tightbeam::x509::Certificate;
+use tightbeam::{tb_cases, Frame, TightBeamError, Version};
 
 use super::frames::OutsideKekHolder;
+use super::trust::PinningTrust;
+use super::{outside_identity_of, OutsideProvider};
 
 const MAC_KEY: [u8; 32] = [0x51; 32];
 const AES_KEY: [u8; 16] = [0x52; 16];
@@ -344,7 +361,8 @@ async fn an_outside_context_encrypts_the_payload() -> Result<(), SecurityRefusal
 /// The policy that demands a signature or encryption of the station, and that
 /// has both house contexts under `keys`.
 fn house_policy(keys: &Arc<dyn ContextKeys>) -> RulePolicy {
-	RulePolicy::new(Demand::integrity())
+	RulePolicy::new()
+		.with_demand(Demand::integrity())
 		.with_integrity_context(BibHmacSha2::new(Arc::clone(keys)))
 		.with_confidentiality_context(BcbAesGcm::new(Arc::clone(keys)))
 }
@@ -363,11 +381,11 @@ tb_cases! {
 		});
 
 		let signing = BibHmacSha2::new(Arc::clone(&keys));
-		let signed = builder()?.build_with_integrity(HOUR, b"telemetry", &signing).await?;
+		let signed = builder()?.with_integrity(&signing).build(HOUR, b"telemetry").await?;
 		assert_eq!(open(sent(&signed), &house_policy(&keys)).await?.payload(), b"telemetry");
 
 		let encrypting = BcbAesGcm::new(Arc::clone(&keys));
-		let sealed = builder()?.build_with_confidentiality(HOUR, b"telemetry", &encrypting).await?;
+		let sealed = builder()?.with_confidentiality(&encrypting).build(HOUR, b"telemetry").await?;
 		assert_eq!(open(sent(&sealed), &house_policy(&keys)).await?.payload(), b"telemetry");
 		Ok(())
 	}
@@ -376,6 +394,117 @@ tb_cases! {
 		with_keys_in_an_outside_module => (
 			IntegrityKey::wrapping_with_provider(OutsideKekHolder { kek: [0x55; 32] })?,
 			ConfidentialityKey::wrapping_with_provider(OutsideKekHolder { kek: [0x56; 32] })?,
+		),
+	}
+}
+
+/// The house algorithms behind a policy of an outside crate, which leaves the
+/// digest of parts at its default.
+#[derive(Debug, Default)]
+struct OutsideAlgorithms(Secp256k1Policy);
+
+impl VerificationPolicy for OutsideAlgorithms {
+	fn verify_signature(
+		&self,
+		algorithm: &ObjectIdentifier,
+		key: SubjectPublicKeyInfoRef<'_>,
+		message: &[u8],
+		signature: &[u8],
+	) -> Result<VerifiedSignature, CertificateValidationError> {
+		self.0.verify_signature(algorithm, key, message, signature)
+	}
+
+	fn digest(
+		&self,
+		signature_oid: &ObjectIdentifier,
+		digest_oid: &ObjectIdentifier,
+		content: &[u8],
+	) -> Result<Vec<u8>, CertificateValidationError> {
+		self.0.digest(signature_oid, digest_oid, content)
+	}
+}
+
+/// A policy with no context and no key, for the frames that a certificate of
+/// its trust signs.
+struct SignedFrames {
+	trust: Arc<dyn CertificateTrust>,
+	from_each_source: [Demand; 1],
+}
+
+impl SecurityPolicy for SignedFrames {
+	fn demands(&self, _bundle: &Bundle, _arrival: &Arrival) -> Cow<'_, [Demand]> {
+		Cow::Borrowed(&self.from_each_source)
+	}
+
+	fn integrity_context(&self, _id: ContextId) -> Option<&dyn IntegrityContext> {
+		None
+	}
+
+	fn confidentiality_context(&self, _id: ContextId) -> Option<&dyn ConfidentialityContext> {
+		None
+	}
+
+	fn frame_trust(&self) -> Option<&dyn CertificateTrust> {
+		Some(self.trust.as_ref())
+	}
+}
+
+/// The certificate of the node `ipn:10.0`, for the fixed key.
+fn station_certificate() -> Certificate {
+	TestCertificate::with_bundle_endpoints(&TestKey::insecure_fixed_signing(), &["ipn:10.0"])
+}
+
+/// The identity of that node under the signature scheme of the crate.
+fn station_identity() -> SigningIdentity {
+	TestIdentity::presenting(station_certificate(), &TestKey::insecure_fixed_signing())
+}
+
+/// The store of the crate that trusts that node, over the algorithms of
+/// `policy`.
+fn store_under(
+	policy: impl VerificationPolicy + 'static,
+) -> Result<Arc<dyn CertificateTrust>, CertificateValidationError> {
+	let trust = CertificateTrustBuilder::new(policy, KeyCurves::HOUSE, NoRevocation);
+	Ok(Arc::new(trust.with_certificate(station_certificate())?.build()))
+}
+
+tb_cases! {
+	async fn an_outside_policy_trusts_the_frames_of_a_station(
+		(trust, identity): (Arc<dyn CertificateTrust>, SigningIdentity)
+	) -> TestResult {
+		let policy = SignedFrames { trust, from_each_source: [Demand::signature()] };
+
+		let frame = FrameBuilder::from(Version::V2).with_id("reading").with_order(1);
+		let frame = frame.with_message(TestMessage::sample(None)).with_lifetime(3_600);
+		let signed = builder()?.with_frame(frame).build(&identity).await?;
+
+		let arrived = Bundle::decode(sent(&signed), &BundleLimits::default())?;
+		let admitted = arrived.admit(&policy, Arrival::Link).await?;
+		let SourceCheck::Frame(proof) = admitted.source_check() else {
+			return Err(TightBeamError::MissingSignature.into());
+		};
+
+		// The frame passes the same trust once it left the bundle.
+		let frame = Frame::from_der(admitted.bundle().payload())?;
+		let alone = policy.trust.verify_frame(&frame);
+		assert!(matches!(&alone, TrustVerification::Verified(_, signature) if signature == proof));
+
+		let refused = open(sent(&plain()?), &policy).await;
+		assert!(matches!(
+			refused.err(),
+			Some(SecurityRefusal::MissingOperation { target: 1, .. })
+		));
+		Ok(())
+	}
+	cases {
+		under_outside_algorithms => (store_under(OutsideAlgorithms::default())?, station_identity()),
+		under_an_outside_scheme => (
+			store_under(ProviderPolicy::<OutsideProvider>::default())?,
+			outside_identity_of(station_certificate(), TestKey::insecure_fixed_signing()),
+		),
+		under_an_outside_trust => (
+			Arc::new(PinningTrust::of(vec![station_certificate()])),
+			station_identity(),
 		),
 	}
 }

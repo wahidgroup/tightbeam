@@ -11,6 +11,10 @@ use core::time::Duration;
 use crate::bundle::cbor::{Reader, Writer};
 use crate::bundle::BundleRefusal;
 use crate::clock::UnixMillis;
+use crate::Metadata;
+
+/// The milliseconds in one second.
+const SECOND_MILLIS: u64 = 1_000;
 
 /// The milliseconds from the unix epoch to the DTN epoch, 2000-01-01T00:00:00Z.
 const EPOCH_UNIX_MILLIS: u64 = 946_684_800_000;
@@ -138,6 +142,18 @@ impl Lifetime {
 	pub const fn as_millis(self) -> u64 {
 		self.0
 	}
+
+	/// The lifetime of a frame that states `seconds`.
+	const fn of_frame(seconds: Option<u64>) -> Result<Self, BundleRefusal> {
+		let seconds = match seconds {
+			None | Some(0) => return Err(BundleRefusal::NoLifetime),
+			Some(seconds) => seconds,
+		};
+		match seconds.checked_mul(SECOND_MILLIS) {
+			None => Err(BundleRefusal::LifetimeRange),
+			Some(millis) => Ok(Self(millis)),
+		}
+	}
 }
 
 /// The whole milliseconds of a span. A part of a millisecond is dropped.
@@ -152,6 +168,21 @@ impl TryFrom<Duration> for Lifetime {
 		u64::try_from(span.as_millis())
 			.map(Self)
 			.map_err(|_| BundleRefusal::LifetimeRange)
+	}
+}
+
+/// The lifetime that a frame states, which is the one of a bundle that carries
+/// the frame.
+///
+/// # Errors
+///
+/// - [`BundleRefusal::NoLifetime`] -- the frame has no lifetime, or a lifetime of zero.
+/// - [`BundleRefusal::LifetimeRange`] -- the lifetime has more milliseconds than a `u64` holds.
+impl TryFrom<&Metadata> for Lifetime {
+	type Error = BundleRefusal;
+
+	fn try_from(metadata: &Metadata) -> Result<Self, Self::Error> {
+		Self::of_frame(metadata.lifetime())
 	}
 }
 
@@ -257,5 +288,64 @@ mod tests {
 			of_the_longest_lifetime => (Duration::from_millis(u64::MAX), Ok(Lifetime::from_millis(u64::MAX))),
 			past_the_longest_lifetime => (Duration::MAX, Err(BundleRefusal::LifetimeRange)),
 		}
+	}
+
+	tb_cases! {
+		fn the_seconds_of_a_frame_become_a_lifetime((seconds, lifetime): (Option<u64>, Result<u64, BundleRefusal>)) {
+			assert_eq!(Lifetime::of_frame(seconds).map(Lifetime::as_millis), lifetime);
+		}
+		cases {
+			of_no_lifetime => (None, Err(BundleRefusal::NoLifetime)),
+			of_zero => (Some(0), Err(BundleRefusal::NoLifetime)),
+			of_one_second => (Some(1), Ok(1_000)),
+			of_the_longest_lifetime => (Some(18_446_744_073_709_551), Ok(18_446_744_073_709_551_000)),
+			past_the_longest_lifetime => (Some(18_446_744_073_709_552), Err(BundleRefusal::LifetimeRange)),
+			of_the_last_integer => (Some(u64::MAX), Err(BundleRefusal::LifetimeRange)),
+		}
+	}
+}
+
+/// Code proofs of the lifetime of a frame, which `cargo kani` runs over each
+/// value of the field.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	/// The rule: a frame with a lifetime other than zero gives the same span in
+	/// milliseconds, and each other frame gives none.
+	fn a_lifetime_keeps_its_span(of_frame: impl Fn(Option<u64>) -> Result<Lifetime, BundleRefusal>) {
+		let seconds: Option<u64> = kani::any();
+		let millis = u128::from(seconds.unwrap_or(0)) * 1_000;
+		let range = u128::from(u64::MAX);
+
+		kani::cover!(millis != 0 && millis <= range, "a lifetime");
+		kani::cover!(millis == 0, "no lifetime");
+		kani::cover!(millis > range, "a lifetime past the range");
+
+		match of_frame(seconds) {
+			Ok(lifetime) => assert!(millis != 0 && u128::from(lifetime.as_millis()) == millis),
+			Err(BundleRefusal::NoLifetime) => assert!(millis == 0),
+			Err(refusal) => assert!(refusal == BundleRefusal::LifetimeRange && millis > range),
+		}
+	}
+
+	/// Each value of the lifetime field.
+	#[kani::proof]
+	fn each_lifetime_of_a_frame_keeps_its_span() {
+		a_lifetime_keeps_its_span(Lifetime::of_frame);
+	}
+
+	/// The control: a product that wraps breaks the rule.
+	#[kani::proof]
+	#[kani::should_panic]
+	fn a_product_that_wraps_breaks_the_span() {
+		a_lifetime_keeps_its_span(|seconds| {
+			let millis = seconds.unwrap_or(0).wrapping_mul(SECOND_MILLIS);
+			if millis == 0 {
+				Err(BundleRefusal::NoLifetime)
+			} else {
+				Ok(Lifetime(millis))
+			}
+		});
 	}
 }

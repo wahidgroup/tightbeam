@@ -23,6 +23,29 @@ const AGE_NUMBER: u64 = 3;
 /// The hop limit of a bundle whose builder states none.
 const DEFAULT_HOP_LIMIT: NonZeroU8 = NonZeroU8::MIN.saturating_add(31);
 
+/// The payload of a bundle that this node makes: the data of an application, or
+/// a [`StatusReport`].
+///
+/// - Each type that converts into a `Vec<u8>` is data. A `Vec` moves with no copy.
+/// - A `&StatusReport` is an administrative record (RFC 9171 §6.1).
+pub struct Payload {
+	octets: Vec<u8>,
+	/// The flags of a bundle that carries the payload.
+	flags: BundleFlags,
+}
+
+impl<T: Into<Vec<u8>>> From<T> for Payload {
+	fn from(octets: T) -> Self {
+		Self { octets: octets.into(), flags: BundleFlags::default() }
+	}
+}
+
+impl From<&StatusReport> for Payload {
+	fn from(report: &StatusReport) -> Self {
+		Self { octets: report.to_record(), flags: BundleFlags::IS_RECORD }
+	}
+}
+
 /// Makes a [`Bundle`] from its fields and a payload.
 ///
 /// Each bundle has a CRC on its primary block and a Hop Count Block, which
@@ -138,8 +161,11 @@ impl BundleBuilder {
 	/// # Errors
 	///
 	/// - [`BundleRefusal::NotANode`] -- the source is a group of nodes.
-	/// - [`BundleRefusal::ForbiddenReport`] -- an anonymous bundle requests a status report.
-	pub fn build(self, lifetime: Lifetime, payload: impl Into<Vec<u8>>) -> Result<Bundle, BundleRefusal> {
+	/// - [`BundleRefusal::ForbiddenReport`] -- an anonymous bundle or a report requests a status report.
+	pub fn build(mut self, lifetime: Lifetime, payload: impl Into<Payload>) -> Result<Bundle, BundleRefusal> {
+		let Payload { octets, flags } = payload.into();
+		self.flags = self.flags.with(flags);
+
 		let mut head = Writer::default();
 		head.open_bundle();
 
@@ -147,18 +173,7 @@ impl BundleBuilder {
 		self.write_extensions(&mut head);
 
 		let header = BlockHeader::payload(self.payload_checksum);
-		Bundle::made(head, &header, payload.into().into())
-	}
-
-	/// Makes the bundle that carries `report` as an administrative record.
-	///
-	/// # Errors
-	///
-	/// - [`BundleRefusal::NotANode`] -- the source is a group of nodes.
-	/// - [`BundleRefusal::ForbiddenReport`] -- the bundle requests a status report of its own.
-	pub fn build_report(mut self, lifetime: Lifetime, report: &StatusReport) -> Result<Bundle, BundleRefusal> {
-		self.flags = self.flags.with(BundleFlags::IS_RECORD);
-		self.build(lifetime, report.to_record())
+		Bundle::made(head, &header, octets.into())
 	}
 
 	fn write_primary(&self, writer: &mut Writer, lifetime: Lifetime) {

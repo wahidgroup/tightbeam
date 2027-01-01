@@ -3,12 +3,21 @@ begin
 
 /*
  * The frame seal of frame/install.rs, which builder/frame.rs runs, and the
- * open of frame/aead.rs.
+ * open of frame/aead.rs. The frame that bundle/security/protect.rs signs for
+ * one bundle, and the check of bundle/security/source.rs.
  *
  * The envelope wraps the content key under a KEM to one recipient or under a
  * key that a group shares. Its authenticated attributes name the signer, so
  * the tag of the body binds the party that sealed it. Each signing key, each
  * recipient key, and each shared key leaks on its own.
+ *
+ * The signature covers a second value, which is the header of one bundle, or
+ * says that the frame names no bundle. The open of a frame takes each second
+ * value, and the check of a bundle takes the header of that bundle alone. A
+ * header holds the source of the bundle, its destination, and a fresh number
+ * for the creation time and the sequence number. The node that a certificate
+ * names is the name of its identity. The lifetime of the frame and the
+ * canonical form of the signature sit outside the model.
  *
  * An identity is a name and a key in a registry, so certificate paths, the
  * key identifier of a signer, byte encodings, and compression sit outside the
@@ -33,6 +42,10 @@ begin
  *   UNBOUND_SIGNER      the authenticated attributes name no signer, so a
  *                       signer can take a sealed frame of another party and
  *                       sign it as its own
+ *   UNBOUND_BUNDLE      the signature names no bundle, so a relay can move a
+ *                       frame to another bundle of its source
+ *   ANY_SIGNER          the certificate of the signer can name another node
+ *                       than the source of the bundle
  *
  * Labels of constants.rs:
  *
@@ -89,6 +102,18 @@ macros: attributes(signer) = 'id_data'
 macros: attributes(signer) = <'id_data', signer>
 #endif
 
+#ifdef UNBOUND_BUNDLE
+macros: bound(header) = 'no_bundle'
+#else
+macros: bound(header) = h(header)
+#endif
+
+#ifdef ANY_SIGNER
+macros: node(name) = 'any_node'
+#else
+macros: node(name) = name
+#endif
+
 restriction Equality:
   "All x y #i. Eq(x, y) @ i ==> x = y"
 
@@ -138,11 +163,11 @@ rule Seal_To_Recipient:
       mi = h(<'plain', ~b>)
       meta = <$id, $order, mi, env, $rest>
       fi = h(<'v1', meta>)
-      sigma = sign(signed(meta, c, fi), ltk)
+      sigma = sign(<signed(meta, c, fi), 'no_bundle'>, ltk)
   in
     [ !Ltk($A, ltk), !KemPk($R, pkR), Fr(~e), Fr(~u), Fr(~k), Fr(~n), Fr(~b) ]
   --[ Sealed($A, $R, $id, ~b) ]->
-    [ Out(<'v1', meta, c, fi, $A, sigma>) ]
+    [ Out(<'v1', meta, c, fi, $A, 'no_bundle', sigma>) ]
 
 rule Seal_To_Group:
   let env = <'kek', $G, wrap(~k, kek), ~n>
@@ -150,11 +175,32 @@ rule Seal_To_Group:
       mi = h(<'plain', ~b>)
       meta = <$id, $order, mi, env, $rest>
       fi = h(<'v1', meta>)
-      sigma = sign(signed(meta, c, fi), ltk)
+      sigma = sign(<signed(meta, c, fi), 'no_bundle'>, ltk)
   in
     [ !Ltk($A, ltk), !Kek($G, kek), Fr(~k), Fr(~n), Fr(~b) ]
   --[ Sealed($A, $G, $id, ~b) ]->
-    [ Out(<'v1', meta, c, fi, $A, sigma>) ]
+    [ Out(<'v1', meta, c, fi, $A, 'no_bundle', sigma>) ]
+
+// The source makes a frame and the bundle that carries it, under one signature.
+rule Build_Bundle:
+  let header = <$A, $D, ~t>
+      meta = <$id, $order, h(<'plain', ~b>), 'clear', $rest>
+      fi = h(<'v1', meta>)
+      sigma = sign(<signed(meta, ~b, fi), bound(header)>, ltk)
+  in
+    [ !Ltk($A, ltk), Fr(~t), Fr(~b) ]
+  --[ Built($A, header, <meta, ~b, fi>) ]->
+    [ Out(<header, 'v1', meta, ~b, fi, $A, bound(header), sigma>) ]
+
+// A node admits a bundle from S whose frame the node B signed for its header.
+rule Admit_Bundle:
+  let header = <S, D, t>
+  in
+    [ In(<header, 'v1', meta, c, fi, B, bound(header), sigma>), !Pk(B, pkB) ]
+  --[ Eq(verify(sigma, <signed(meta, c, fi), bound(header)>, pkB), true),
+      Eq(node(B), node(S)),
+      Admitted(S, header, <meta, c, fi>) ]->
+    [ ]
 
 rule Open_As_Recipient:
   let env = <'kem', $R, kemct, <'frame_ukm', u>, wrapped, n>
@@ -163,8 +209,8 @@ rule Open_As_Recipient:
       k = unwrap(wrapped, kek)
       b = adec(k, n, attributes(B), c)
   in
-    [ In(<'v1', meta, c, fi, B, sigma>), !KemSk($R, ~dk), !Pk(B, pkB) ]
-  --[ Eq(verify(sigma, signed(meta, c, fi), pkB), true),
+    [ In(<'v1', meta, c, fi, B, bundle, sigma>), !KemSk($R, ~dk), !Pk(B, pkB) ]
+  --[ Eq(verify(sigma, <signed(meta, c, fi), bundle>, pkB), true),
       Eq(aead(k, n, attributes(B), b), c),
       Accepted($R, B, id, b) ]->
     [ ]
@@ -175,8 +221,8 @@ rule Open_In_Group:
       k = unwrap(wrapped, kek)
       b = adec(k, n, attributes(B), c)
   in
-    [ In(<'v1', meta, c, fi, B, sigma>), !Kek($G, kek), !Pk(B, pkB) ]
-  --[ Eq(verify(sigma, signed(meta, c, fi), pkB), true),
+    [ In(<'v1', meta, c, fi, B, bundle, sigma>), !Kek($G, kek), !Pk(B, pkB) ]
+  --[ Eq(verify(sigma, <signed(meta, c, fi), bundle>, pkB), true),
       Eq(aead(k, n, attributes(B), b), c),
       Accepted($G, B, id, b) ]->
     [ ]
@@ -188,6 +234,12 @@ lemma executable: exists-trace
      & (Ex #k. Sealed(A, R, i1, b1) @ k) & (Ex #l. Sealed(A, G, i2, b2) @ l)
      & not (Ex X #r. Compromised(X) @ r)
      & not (Ex X #r. Exposed(X) @ r)"
+
+// A node admits a bundle, with no leak.
+lemma bundle_executable: exists-trace
+  "Ex A header frame #i #j.
+     Admitted(A, header, frame) @ i & Built(A, header, frame) @ j
+     & not (Ex X #r. Compromised(X) @ r)"
 
 // The body stays secret until the key of its recipient or its group leaks.
 // The signing key of the sender reads nothing.
@@ -211,5 +263,14 @@ lemma signer_knew_body:
   "All A B D D2 id id2 b #i #j.
      Sealed(A, D, id, b) @ j & Accepted(D2, B, id2, b) @ i
      ==> A = B | (Ex #r. Exposed(D) @ r)"
+
+// A frame that a node admits is the one that the source of the bundle signed
+// for that header, with its metadata and its integrity value, unless the
+// signing key of the source leaked.
+lemma admitted_frame_was_signed_for_its_bundle:
+  "All S header frame #i.
+     Admitted(S, header, frame) @ i
+     ==> (Ex #j. Built(S, header, frame) @ j & #j < #i)
+       | (Ex #r. Compromised(S) @ r)"
 
 end

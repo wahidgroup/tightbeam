@@ -70,6 +70,21 @@ impl DigestInfoExt for DigestInfo {
 	}
 }
 
+/// The digest of octets that lie in several parts.
+#[cfg(feature = "signature")]
+pub(crate) trait DigestParts: Digest {
+	/// The digest of `parts`, one after the other, with no copy of them.
+	fn digest_parts(parts: &[&[u8]]) -> digest::Output<Self>;
+}
+
+#[cfg(feature = "signature")]
+impl<D: Digest> DigestParts for D {
+	fn digest_parts(parts: &[&[u8]]) -> digest::Output<Self> {
+		let hasher = parts.iter().fold(D::new(), |hasher, part| hasher.chain_update(part));
+		hasher.finalize()
+	}
+}
+
 /// A DER writer that feeds each encoded octet to the digest it holds, so a
 /// value hashes as its encoding with no buffer between the two.
 #[cfg(feature = "digest")]

@@ -484,6 +484,17 @@ pub const HANDSHAKE_SERVER_KEM_CIPHERTEXT: ObjectIdentifier = ObjectIdentifier::
 /// renames to itself and signs fails to open.
 pub const FRAME_SIGNER: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.64586.1.29");
 
+/// The signed attribute that binds the signature of a frame to the bundle that
+/// carries the frame. The value is an OCTET STRING: the digest of the header of
+/// that bundle, under the digest algorithm of the `SignerInfo`.
+pub const FRAME_BUNDLE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.64586.1.31");
+
+/// The other-name form `id-on-bundleEID` of a certificate, whose value names a
+/// node of the Bundle Protocol ([RFC 9174 §4.4.2.1][rfc9174-4.4.2.1]).
+///
+/// [rfc9174-4.4.2.1]: https://datatracker.ietf.org/doc/html/rfc9174#section-4.4.2.1
+pub const BUNDLE_EID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.8.11");
+
 /// The PKCS #9 content-type signed attribute ([RFC 5652 §11.1][rfc5652-11.1]).
 ///
 /// [rfc5652-11.1]: https://datatracker.ietf.org/doc/html/rfc5652#section-11.1
@@ -608,6 +619,8 @@ mod tests {
 			record_sequence => (RECORD_SEQUENCE, "1.3.6.1.4.1.64586.1.27"),
 			handshake_server_kem_ciphertext => (HANDSHAKE_SERVER_KEM_CIPHERTEXT, "1.3.6.1.4.1.64586.1.28"),
 			frame_signer => (FRAME_SIGNER, "1.3.6.1.4.1.64586.1.29"),
+			frame_bundle => (FRAME_BUNDLE, "1.3.6.1.4.1.64586.1.31"),
+			bundle_eid => (BUNDLE_EID, "1.3.6.1.5.5.7.8.11"),
 			attr_content_type => (ATTR_CONTENT_TYPE, "1.2.840.113549.1.9.3"),
 			attr_message_digest => (ATTR_MESSAGE_DIGEST, "1.2.840.113549.1.9.4"),
 			attr_cms_algorithm_protection => (ATTR_CMS_ALGORITHM_PROTECTION, "1.2.840.113549.1.9.52"),

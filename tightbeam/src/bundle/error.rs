@@ -192,6 +192,11 @@ pub enum BundleRefusal {
 	#[error("The span is longer than the longest lifetime")]
 	LifetimeRange,
 
+	/// The frame states no lifetime, or a lifetime of zero, so a bundle that
+	/// carries it is of no use.
+	#[error("The frame has no lifetime for its bundle")]
+	NoLifetime,
+
 	/// The bundle holds no administrative record, or one part of it alone (RFC
 	/// 9171 §6.1).
 	#[error("The bundle holds no whole administrative record")]
@@ -211,11 +216,11 @@ pub enum BundleRefusal {
 impl From<BundleRefusal> for TransitStatus {
 	/// The status that answers the peer whose bundle is refused.
 	///
-	/// The two refusals of a time of this node are internal, and each other one
-	/// is an invalid argument.
+	/// The three refusals of a time of this node are internal, and each other
+	/// one is an invalid argument.
 	fn from(refusal: BundleRefusal) -> Self {
 		match refusal {
-			BundleRefusal::BeforeEpoch | BundleRefusal::LifetimeRange => Self::Internal,
+			BundleRefusal::BeforeEpoch | BundleRefusal::LifetimeRange | BundleRefusal::NoLifetime => Self::Internal,
 			_ => Self::InvalidArgument,
 		}
 	}
@@ -235,6 +240,7 @@ mod tests {
 			of_an_exceeded_hop_limit => (BundleRefusal::HopLimitExceeded, TransitStatus::InvalidArgument),
 			of_a_time_before_the_epoch => (BundleRefusal::BeforeEpoch, TransitStatus::Internal),
 			of_a_span_that_is_too_long => (BundleRefusal::LifetimeRange, TransitStatus::Internal),
+			of_a_frame_with_no_lifetime => (BundleRefusal::NoLifetime, TransitStatus::Internal),
 		}
 	}
 }

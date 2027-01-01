@@ -514,6 +514,7 @@ impl KeyRing {
 	///   still takes the operations.
 	/// - Replace each key of another node that the barred one also holds, such
 	///   as a key for [`Destinations::Each`].
+	/// - Take the certificate of the node out of the trust of each policy that checks signed frames.
 	/// - Admit each stored bundle again, because an [`Admitted`] bundle keeps its proofs.
 	///
 	/// [`Admitted`]: crate::bundle::security::Admitted
@@ -538,7 +539,8 @@ impl KeyRing {
 	/// assert!(next.remove_source(&station));
 	///
 	/// let next: Arc<dyn ContextKeys> = Arc::new(next);
-	/// let policy = RulePolicy::new(Demand::integrity())
+	/// let policy = RulePolicy::new()
+	///     .with_demand(Demand::integrity())
 	///     .with_integrity_context(BibHmacSha2::new(Arc::clone(&next)))
 	///     .with_confidentiality_context(BcbAesGcm::new(next));
 	/// # Ok::<(), SecurityRefusal>(())

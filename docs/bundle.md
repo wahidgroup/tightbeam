@@ -81,6 +81,8 @@ assert_eq!(Frame::from_der(arrived.payload())?, frame);
 
 The payload stays in one place from decode to departure. `Bundle::decode` takes a `Vec` with no copy, and `BundleOctets::parts` gives a link the three slices to write.
 
+With the feature `bpsec`, a source can sign the Frame and the bundle with [one signature](bundle-security.md#one-signature-for-a-frame-and-its-bundle).
+
 ## What a node accepts
 
 `Bundle::decode` accepts octets that meet the format rules of [RFC 9171][rfc9171] § 4 and [RFC 9172][rfc9172] § 3, and refuses others with the `BundleRefusal` that names the broken rule. The builder holds its bundles to the same rules.
@@ -168,6 +170,8 @@ A bundle expires when its age passes `Bundle::lifetime` ([RFC 9171][rfc9171] § 
 
 A node with no accurate clock needs the age to tell when a bundle expires. A source therefore states one when such a node can be on the way.
 
+`Lifetime::try_from(frame.metadata())` gives a bundle the lifetime that its Frame states in seconds. A Frame with no lifetime, or with a lifetime of zero, gives none.
+
 ### Identity
 
 `Bundle::id` is the identity of the bundle across the network. It joins the source, the creation time, the sequence number, and the part that a fragment carries. An anonymous bundle has none.
@@ -208,7 +212,7 @@ A report tells the report-to endpoint what became of a bundle:
 
 1. The source requests reports with `BundleBuilder::with_report_of`.
 2. The node that acts on the bundle reads the request with `Bundle::requests_report_of`, and makes a `StatusReport`.
-3. That node makes a `BundleBuilder` whose destination is `Bundle::report_to`, and puts the report in it with `BundleBuilder::build_report`.
+3. That node makes a `BundleBuilder` whose destination is `Bundle::report_to`, and gives the report to `BundleBuilder::build` as the payload.
 4. The report-to endpoint reads the report with `StatusReport::try_from`.
 
 Reports can multiply the traffic of a network, so a node MUST make no report by default ([RFC 9171][rfc9171] § 5.1). The module makes one only when the application calls for it.
@@ -217,7 +221,7 @@ Reports can multiply the traffic of a network, so a node MUST make no report by 
 
 Each field of a bundle is a claim of the nodes that it came through. A CRC finds accidental damage alone, and any node can write a matching one. Two things turn a claim into a proof:
 
-- A signed Frame in the payload proves its content and its signer, whatever nodes the bundle came through. `Frame::verify` checks it.
+- A signed Frame in the payload proves its content and its signer, whatever nodes the bundle came through. `Frame::verify` checks it. With a Frame that is signed for its bundle, `Bundle::admit` and `Bundle::open` also prove the source of the bundle.
 - A security operation proves which node protected the payload, and for which destination. [Signed and Encrypted Bundles](bundle-security.md) says how a node demands one.
 
 ## Interoperability

@@ -1,6 +1,8 @@
 //! The bundles that other encoders write, and the bundle of this crate with a
 //! Frame that `bp7-rs` reads. Each one is a seed of `fuzz/bundle/seeds`.
 
+#[cfg(all(feature = "bpsec", feature = "colony"))]
+mod colony;
 #[cfg(feature = "bpsec")]
 mod security;
 
