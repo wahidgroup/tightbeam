@@ -41,7 +41,7 @@ use crate::constants::{
 	GOSSIP_FLOOD_LIFETIME, MAX_GOSSIP_LOG, MAX_GOSSIP_LOG_PER_SIGNER, MAX_GOSSIP_PAYLOAD_BYTES,
 	MAX_GOSSIP_RATE_SIGNERS,
 };
-use crate::crypto::hash::{Digest, OutputSizeUser};
+use crate::crypto::hash::{Digest, DigestParts, OutputSizeUser};
 use crate::crypto::sign::VerifiedSignature;
 use crate::policy::TransitStatus;
 use crate::transport::handshake::primitives::transcript::DigestOutput;
@@ -191,14 +191,11 @@ impl VerifiedRumor {
 	/// - [`ClusterError::Frame`] -- the to-be-signed encoding fails, or the
 	///   output of `D` is outside the 32 to 64 octets of a [`GossipDigest`].
 	pub fn gossip_digest<D: Digest>(&self) -> Result<GossipDigest, ClusterError> {
-		let tbs = self.frame.to_tbs()?;
-		let mut hasher = D::new();
-		hasher.update(&tbs);
-		hasher.update(self.signature.as_bytes());
+		let tbs = self.frame.tbs_parts()?;
+		let [head, body, tail] = tbs.as_slices();
 
-		let output = hasher.finalize();
+		let output = D::digest_parts(&[head, body, tail, self.signature.as_bytes()]);
 		let output = DigestOutput::parse(output).map_err(TightBeamError::from)?;
-
 		Ok(GossipDigest(output))
 	}
 }
@@ -1671,6 +1668,24 @@ mod tests {
 	fn digest_is_deterministic() {
 		let frame = TestRumor::fixed();
 		assert_eq!(TestRumor::digest(&frame), TestRumor::digest(&frame));
+	}
+
+	/// The frame has an integrity value, so each part of the encoding holds
+	/// octets.
+	#[test]
+	fn a_digest_covers_the_to_be_signed_encoding_and_the_signature() -> TestResult {
+		let signer = TestIdentity::certified(TestKey::insecure_fixed_signing());
+		let issued = FrameBuilder::from(Version::V2).with_id("rumor").with_order(1_000);
+		let issued = issued.with_message(GossipRumor::application(vec![1, 2, 3]));
+		let issued = issued
+			.with_witness_hasher::<Sha3_256>()
+			.with_signer::<Secp256k1Signature, _>(signer);
+		let rumor = issued.build()?;
+
+		let signature = rumor.nonrepudiation().ok_or(TightBeamError::MissingSignature)?;
+		let covered = [&rumor.to_tbs()?[..], signature.signature.as_bytes()].concat();
+		assert_eq!(TestRumor::digest(&rumor).as_bytes(), Sha3_256::digest(covered).as_slice());
+		Ok(())
 	}
 
 	// A digest tracks the payload, the order, and the reach of its rumor.

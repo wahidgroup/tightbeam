@@ -1634,7 +1634,7 @@ async fn a_handler_that_refuses_a_bundle_answers_with_the_status_of_the_refusal(
 		policies: { with_mux_offer: [ Some(mux_offer(8)) ] },
 		handle: move |frame: Frame| async move {
 			let bundle = Bundle::decode(UNSIGNED, &BundleLimits::default())?;
-			let policy = RulePolicy::new(Demand::integrity());
+			let policy = RulePolicy::new().with_demand(Demand::integrity());
 			let admitted = bundle.admit(&policy, Arrival::Link).await?;
 			Ok(admitted.meets(&Demand::integrity()).then_some(frame))
 		}

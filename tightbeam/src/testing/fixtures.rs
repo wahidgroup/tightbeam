@@ -260,10 +260,10 @@ mod cert {
 	pub use crate::der::oid::AssociatedOid;
 	pub use crate::der::{Any, Decode, Encode};
 	pub use crate::error::Result as TbResult;
-	pub use crate::oids::{CURVE_NIST_P256, SIGNER_ECDSA_WITH_SHA3_256};
+	pub use crate::oids::{BUNDLE_EID, CURVE_NIST_P256, SIGNER_ECDSA_WITH_SHA3_256};
 	pub use crate::spki::SubjectPublicKeyInfoOwned;
 	pub use crate::x509::attr::AttributeTypeAndValue;
-	pub use crate::x509::ext::pkix::name::GeneralName;
+	pub use crate::x509::ext::pkix::name::{GeneralName, OtherName};
 	pub use crate::x509::ext::pkix::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
 	pub use crate::x509::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName};
 	pub use crate::x509::ext::Extension;
@@ -345,15 +345,30 @@ fn test_certificate_named_with_uri_sans(signing_key: &SigningKey, name: RdnSeque
 /// as a URI entry (RFC 5280 §4.2.1.6).
 #[cfg(all(feature = "secp256k1", feature = "signature", feature = "x509"))]
 fn test_uri_san_extension(uris: &[&str]) -> Extension {
-	let names = uris
-		.iter()
+	test_extension(&SubjectAltName(test_uri_names(uris)))
+}
+
+/// Each of `uris` as a URI entry (RFC 5280 §4.2.1.6).
+#[cfg(all(feature = "secp256k1", feature = "signature", feature = "x509"))]
+fn test_uri_names(uris: &[&str]) -> Vec<GeneralName> {
+	uris.iter()
 		.map(|uri| {
 			let uri = Ia5String::new(uri).expect("test URIs are IA5 text");
 			GeneralName::UniformResourceIdentifier(uri)
 		})
-		.collect();
+		.collect()
+}
 
-	test_extension(&SubjectAltName(names))
+/// Each of `endpoints` as an other name of the form [`BUNDLE_EID`].
+#[cfg(all(feature = "secp256k1", feature = "signature", feature = "x509"))]
+fn test_endpoint_names(endpoints: &[&str]) -> Vec<GeneralName> {
+	let names = endpoints.iter().map(|endpoint| {
+		let uri = Ia5String::new(endpoint).expect("test URIs are IA5 text");
+		let value = Any::encode_from(&uri).expect("IA5 text encodes");
+		GeneralName::OtherName(OtherName { type_id: BUNDLE_EID, value })
+	});
+
+	names.collect()
 }
 
 /// The SubjectPublicKeyInfo of `key`'s public half.
@@ -914,30 +929,38 @@ impl TestFrame {
 	/// Returns `frame` with its signature's `s` flipped to `n - s`.
 	///
 	/// ECDSA verifies both values (SEC 1 v2.0 §4.1.4), so a test models a
-	/// relay that rewrites a captured signature this way. The flipped
-	/// `SignerInfo` enters through the DER decoder, as a received one would.
+	/// relay that rewrites a captured signature this way.
 	#[cfg(all(feature = "secp256k1", feature = "signature"))]
 	pub fn with_flipped_s(frame: &Frame) -> Frame {
 		use crate::crypto::sign::ecdsa::{Secp256k1, Secp256k1Signature, Signature};
-		use crate::crypto::sign::Signed;
-		use crate::der::{Decode, Encode};
-		use crate::SignerInfo;
 
-		let signed = frame.nonrepudiation().expect("the frame carries a signature");
-		let signer_info = signed.as_ref().clone();
+		let signer_info = frame.nonrepudiation().expect("the frame carries a signature");
 		let der = Secp256k1Signature::from_bytes(signer_info.signature.as_bytes()).expect("the signature is DER");
 		let scalars = Signature::<Secp256k1>::try_from(der).expect("a DER signature holds two scalars");
 		let high = TestKey::high_s_twin(scalars);
 		let signature = OctetString::new(high.to_der().as_bytes()).expect("a signature wraps in an OCTET STRING");
 
-		let flipped = SignerInfo { signature, ..signer_info };
-		let flipped_der = flipped.to_der().expect("the SignerInfo encodes");
-		let decoded = Signed::<SignerInfo>::from_der(&flipped_der).expect("the SignerInfo decodes");
+		TestFrame::with_signer_info(frame, |signer_info| signer_info.signature = signature)
+	}
+
+	/// `frame` once `change` ran on its `SignerInfo`, which then enters through
+	/// the DER decoder, as a received one would.
+	#[cfg(all(feature = "secp256k1", feature = "signature"))]
+	pub(crate) fn with_signer_info(frame: &Frame, change: impl FnOnce(&mut crate::SignerInfo)) -> Frame {
+		use crate::crypto::sign::Signed;
+		use crate::der::{Decode, Encode};
+
+		let signed = frame.nonrepudiation().expect("the frame carries a signature");
+		let mut signer_info = signed.as_ref().clone();
+		change(&mut signer_info);
+
+		let changed = signer_info.to_der().expect("the SignerInfo encodes");
+		let changed = Signed::from_der(&changed).expect("the SignerInfo decodes");
 
 		let mut rewritten = frame.clone();
-		rewritten
-			.attach_signer_info(decoded)
-			.expect("the frame version carries a signature");
+		let attached = rewritten.attach_signer_info(changed);
+		attached.expect("the frame version carries a signature");
+
 		rewritten
 	}
 
@@ -1307,6 +1330,31 @@ impl TestCertificate {
 	#[cfg(all(feature = "secp256k1", feature = "signature", feature = "x509"))]
 	pub fn with_uri_sans(signing_key: &SigningKey, uris: &[&str]) -> Certificate {
 		test_certificate_named_with_uri_sans(signing_key, RdnSequence::default(), uris)
+	}
+
+	/// Builds a [`Self::self_signed`] variant that carries each of `endpoints`
+	/// as an other name of the form [`BUNDLE_EID`] (RFC 9174 §4.4.2.1).
+	///
+	/// The administrative endpoint of a bundle node, such as `ipn:10.0`, names
+	/// that node.
+	///
+	/// [`BUNDLE_EID`]: crate::oids::BUNDLE_EID
+	#[cfg(all(feature = "secp256k1", feature = "signature", feature = "x509"))]
+	pub fn with_bundle_endpoints(signing_key: &SigningKey, endpoints: &[&str]) -> Certificate {
+		Self::with_uri_sans_and_bundle_endpoints(signing_key, &[], endpoints)
+	}
+
+	/// Builds a [`Self::with_bundle_endpoints`] variant that also carries each
+	/// of `uris` as a URI entry, as the certificate of a gateway that is a
+	/// bundle node does.
+	#[cfg(all(feature = "secp256k1", feature = "signature", feature = "x509"))]
+	pub fn with_uri_sans_and_bundle_endpoints(
+		signing_key: &SigningKey,
+		uris: &[&str],
+		endpoints: &[&str],
+	) -> Certificate {
+		let names = [test_uri_names(uris), test_endpoint_names(endpoints)].concat();
+		test_certificate_with_extensions(signing_key, Some(vec![test_extension(&SubjectAltName(names))]))
 	}
 
 	/// Builds a [`Self::with_uri_sans`] variant with a `CN=<cn>` subject and

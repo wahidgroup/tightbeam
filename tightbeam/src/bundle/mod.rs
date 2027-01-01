@@ -45,7 +45,7 @@ pub mod security;
 mod time;
 
 pub use block::{BlockFlags, BlockType, ExtensionBlock, HopCount, Unprocessable};
-pub use builder::BundleBuilder;
+pub use builder::{BundleBuilder, Payload};
 pub use crc::Checksum;
 pub use eid::{DtnEndpoint, EndpointId, NodeId};
 pub use error::BundleRefusal;

@@ -1,9 +1,10 @@
 //! Allocation bounds of hot paths. Only an allocation count shows them, so
 //! the counting allocator lives in this test binary alone.
 //!
-//! The paths need `colony`, `hpke`, `zstd`, `testing-fdr`, `instrument`, and
-//! the tokio TCP transport. The dev feature set and `--all-features` turn on
-//! each of them, and the target builds under those two.
+//! The paths need `bpsec`, `colony`, `hpke`, `zstd`, `testing-fdr`,
+//! `instrument`, and the tokio TCP transport. The dev feature set and
+//! `--all-features` turn on each of them, and the target builds under those
+//! two.
 
 // Tests are exempt from the zero-panic index and arithmetic lints (workspace
 // lints): an index out of range fails its test at its location.
@@ -21,6 +22,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 
 use tightbeam::asn1::{AuthEnvelopedData, WireDer};
+use tightbeam::builder::{FrameBuilder, TypeBuilder};
+use tightbeam::bundle::security::{
+	Arrival, BcbAesGcm, ConfidentialityKey, Demand, Destinations, KeyRing, RulePolicy, SourceCheck,
+};
+use tightbeam::bundle::{Birth, Bundle, BundleBuilder, BundleLimits};
 use tightbeam::clock::UnixMillis;
 use tightbeam::colony::cluster::{AdmittedGossip, GossipDigest, WantList};
 use tightbeam::colony::protocol::GossipRumor;
@@ -45,7 +51,7 @@ use tightbeam::oids::{CURVE_NIST_P256, CURVE_NIST_P521, DATA};
 use tightbeam::policy::TransitStatus;
 use tightbeam::spki::SubjectPublicKeyInfoOwned;
 use tightbeam::testing::fdr::{DefaultFdrExplorer, FdrConfig};
-use tightbeam::testing::fixtures::{TestCertificate, TestKey, TestRumor, TestSigner};
+use tightbeam::testing::fixtures::{TestCertificate, TestIdentity, TestKey, TestRumor, TestSigner};
 use tightbeam::testing::specs::csp::{Event, Process, ProcessBuildError, State};
 use tightbeam::testing::{TestFrame, TestMessage};
 use tightbeam::trace::{ConsumedTrace, TraceCollector, TraceConfig};
@@ -55,13 +61,21 @@ use tightbeam::transport::{
 };
 use tightbeam::urn::UrnSpecBuilder;
 use tightbeam::x509::Certificate;
-use tightbeam::{compose, tb_cases, Frame, TightBeamError};
+use tightbeam::{compose, tb_cases, Frame, TightBeamError, Version};
 
 thread_local! {
 	/// The count of the allocations of this thread. A `Cell` of an integer
 	/// lives as long as its thread, so the allocator reads it at every
 	/// allocation of the thread.
 	static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+
+	/// The octets of the largest allocation of this thread since the last
+	/// reset.
+	static LARGEST: Cell<usize> = const { Cell::new(0) };
+
+	/// The count of the allocations of this thread that can hold a message of
+	/// [`LONG_MESSAGE`] octets.
+	static LONG: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The system allocator, wrapped to count each allocation of the thread that
@@ -73,6 +87,8 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		ALLOCATIONS.with(|count| count.set(count.get().saturating_add(1)));
+		LARGEST.with(|largest| largest.set(largest.get().max(layout.size())));
+		LONG.with(|count| count.set(count.get().saturating_add(usize::from(layout.size() >= LONG_MESSAGE))));
 		// SAFETY: the caller keeps the contract of `GlobalAlloc::alloc`.
 		unsafe { System.alloc(layout) }
 	}
@@ -92,6 +108,23 @@ fn counted<T>(act: impl FnOnce() -> T) -> (T, usize) {
 	let before = ALLOCATIONS.with(Cell::get);
 	let output = act();
 	let after = ALLOCATIONS.with(Cell::get);
+	(output, after - before)
+}
+
+/// The output of `act`, beside the octets of the largest allocation that `act`
+/// makes on this thread.
+fn largest_of<T>(act: impl FnOnce() -> T) -> (T, usize) {
+	LARGEST.with(|largest| largest.set(0));
+	let output = act();
+	(output, LARGEST.with(Cell::get))
+}
+
+/// The output of `act`, beside the count of the allocations of `act` on this
+/// thread that can hold a message of [`LONG_MESSAGE`] octets.
+fn long_ones_of<T>(act: impl FnOnce() -> T) -> (T, usize) {
+	let before = LONG.with(Cell::get);
+	let output = act();
+	let after = LONG.with(Cell::get);
 	(output, after - before)
 }
 
@@ -196,7 +229,8 @@ fn allocations_of_a_digest_read() -> usize {
 
 /// The allocation counts of the fixed rumor's admission and of its two steps
 /// that own a buffer: the decode of its body and the encoding of its
-/// to-be-signed frame.
+/// to-be-signed frame. The second count leaves out the buffer that joins the
+/// parts of that encoding, which the admission hashes in place.
 fn admissions_of_the_fixed_rumor() -> (usize, usize) {
 	let rumor = TestRumor::verified(TestRumor::application(1_000, [1, 2, 3]));
 	let frame = rumor.frame();
@@ -207,7 +241,125 @@ fn admissions_of_the_fixed_rumor() -> (usize, usize) {
 	admitted.expect("the fixed rumor is fresh and within its bounds");
 	body.expect("the fixed rumor's body decodes");
 	tbs.expect("the fixed rumor encodes");
-	(admission, parts)
+	(admission, parts - 1)
+}
+
+/// The octets of the message that a source signs for one bundle.
+const LONG_MESSAGE: usize = 65_536;
+
+/// The largest allocation that a relay makes as it admits a bundle with a frame
+/// of [`LONG_MESSAGE`] octets, whose signature it checks, and the largest one
+/// as it sends the bundle on.
+fn largest_allocations_of_a_relay() -> [usize; 2] {
+	let key = TestKey::insecure_fixed_signing();
+	let certificate = TestCertificate::with_bundle_endpoints(&key, &["ipn:10.0"]);
+	let identity = TestIdentity::presenting(certificate.to_owned(), &key);
+	let builder = CertificateTrustBuilder::new(Secp256k1Policy::default(), KeyCurves::HOUSE, NoRevocation);
+	let builder = builder.with_certificate(certificate);
+	let trust = builder.expect("the certificate is within its validity period").build();
+	let policy = RulePolicy::new()
+		.with_demand(Demand::integrity())
+		.with_frame_trust(Arc::new(trust));
+
+	let message = TestMessage::sample(Some(&"m".repeat(LONG_MESSAGE)));
+	let frame = FrameBuilder::from(Version::V2)
+		.with_id("reading")
+		.with_order(1)
+		.with_message(message);
+
+	let destination = "ipn:20.1".parse().expect("the URI is an endpoint");
+	let source = "ipn:10.1".parse().expect("the URI is an endpoint");
+	let birth = Birth::Unclocked { sequence: 0, age: Duration::ZERO };
+	let bundle = BundleBuilder::new(destination, birth).with_source(source);
+	let sent = runtime().block_on(bundle.with_frame(frame.with_lifetime(3_600)).build(&identity));
+	let octets = sent.expect("the source signs its frame").encoding().to_vec();
+
+	let mut cx = Context::from_waker(Waker::noop());
+	let bundle = Bundle::decode(octets, &BundleLimits::default()).expect("the bundle decodes");
+	let (admitted, admission) = largest_of(|| pin!(bundle.admit(&policy, Arrival::Link)).poll(&mut cx));
+	let Poll::Ready(Ok(admitted)) = admitted else {
+		panic!("a check under a certificate completes on its first poll");
+	};
+	assert!(matches!(admitted.source_check(), SourceCheck::Frame(_)));
+
+	let relay = "ipn:15.0".parse().expect("the URI is a node");
+	let (sent, departure) = largest_of(|| admitted.bundle().departure(&relay, Duration::ZERO));
+	assert!(sent.expect("the relay sends the bundle on").size() > LONG_MESSAGE);
+	[admission, departure]
+}
+
+/// A relay checks a signed frame where it arrived, sends it from there, and
+/// copies no message.
+#[test]
+fn a_relay_copies_no_message_of_a_signed_frame() {
+	let [admission, departure] = largest_allocations_of_a_relay();
+	assert!(admission < LONG_MESSAGE / 16);
+	assert!(departure < LONG_MESSAGE / 16);
+}
+
+/// The buffers for a message of [`LONG_MESSAGE`] octets that a source makes as
+/// it signs a frame for its bundle, and as it signs and encrypts one.
+fn long_allocations_of_a_source() -> [usize; 2] {
+	let key = TestKey::insecure_fixed_signing();
+	let certificate = TestCertificate::with_bundle_endpoints(&key, &["ipn:10.0"]);
+	let identity = TestIdentity::presenting(certificate, &key);
+
+	let node = "ipn:10.0".parse().expect("the URI is a node");
+	let key = ConfidentialityKey::wrapping([0x42; 32]).expect("the key has a length of AES");
+	let mut keys = KeyRing::default();
+	keys.add_confidentiality_key(node, Destinations::Each, key)
+		.expect("the ring has no key of the node");
+
+	let context = BcbAesGcm::new(Arc::new(keys));
+	let source = || {
+		let destination = "ipn:20.1".parse().expect("the URI is an endpoint");
+		let source = "ipn:10.1".parse().expect("the URI is an endpoint");
+		let birth = Birth::Unclocked { sequence: 0, age: Duration::ZERO };
+		let message = TestMessage::sample(Some(&"m".repeat(LONG_MESSAGE)));
+		let frame = FrameBuilder::from(Version::V2).with_id("reading").with_order(1);
+		let frame = frame.with_lifetime(3_600).with_message(message);
+		BundleBuilder::new(destination, birth).with_source(source).with_frame(frame)
+	};
+
+	let mut cx = Context::from_waker(Waker::noop());
+	let (clear, sealed) = (source(), source().with_confidentiality(&context));
+	let (signed, signing) = long_ones_of(|| pin!(clear.build(&identity)).poll(&mut cx));
+	let (sealed, sealing) = long_ones_of(|| pin!(sealed.build(&identity)).poll(&mut cx));
+	assert!(matches!(signed, Poll::Ready(Ok(_))));
+	assert!(matches!(sealed, Poll::Ready(Ok(_))));
+	[signing, sealing]
+}
+
+/// A source encodes its message, and then the signed frame around it. The
+/// encryption works in the buffer of the frame.
+#[test]
+fn a_source_makes_two_buffers_for_a_message() {
+	assert_eq!(long_allocations_of_a_source(), [2, 2]);
+}
+
+/// The largest allocation of a signature over a frame of [`LONG_MESSAGE`]
+/// octets, and the largest one of its check.
+fn largest_allocations_of_a_frame_signature() -> [usize; 2] {
+	let identity = TestIdentity::insecure_fixed();
+	let builder = FrameBuilder::from(Version::V1).with_id("reading").with_order(1);
+	let builder = builder.with_message(TestMessage::sample(Some(&"m".repeat(LONG_MESSAGE))));
+	let mut frame = builder.build().expect("the frame has each field that its version needs");
+
+	let mut cx = Context::from_waker(Waker::noop());
+	let (signed, signing) = largest_of(|| pin!(frame.sign_with_provider(&identity)).poll(&mut cx));
+	assert!(matches!(signed, Poll::Ready(Ok(()))));
+
+	let (verified, check) = largest_of(|| frame.verify_under(identity.signing_certificate(), identity.policy()));
+	verified.expect("the identity signed the frame");
+	[signing, check]
+}
+
+/// A signer and a verifier digest the message where it is.
+#[test]
+fn a_frame_signature_copies_no_message() {
+	let [signing, check] = largest_allocations_of_a_frame_signature();
+	assert!(signing < LONG_MESSAGE / 16);
+	assert!(check < LONG_MESSAGE / 16);
 }
 
 /// The SHA3-256 rumor digest whose leading octets spell `index`.
@@ -676,8 +828,8 @@ tb_cases! {
 		/// buffer.
 		signed_signer_info => encodings_of_the_fixed_signer,
 		/// A rumor admits with no allocation for its digest: the admission
-		/// allocates what its body decode and its to-be-signed encoding
-		/// allocate, and the digest it records sits on the stack.
+		/// allocates what its body decode and the parts of its to-be-signed
+		/// encoding allocate, and the digest it records sits on the stack.
 		rumor_admission => admissions_of_the_fixed_rumor,
 		/// The internal events cost no allocation while they are off: the typed
 		/// delivery of a compressed frame allocates what its inflate allocates,

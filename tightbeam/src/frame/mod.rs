@@ -24,6 +24,7 @@ use crate::builder::MetadataBuilder;
 #[cfg(feature = "zeroize")]
 use crate::zeroize::Zeroize;
 
+mod arrived;
 mod compress;
 mod install;
 mod sealer;
@@ -38,11 +39,15 @@ mod scaffold;
 #[cfg(feature = "signature")]
 mod signature;
 
+#[cfg(all(feature = "bpsec", feature = "signature"))]
+pub(crate) use arrived::{ArrivedFrame, BundleSignature, NamedBundle};
 pub use install::InstallStep;
 #[cfg(any(feature = "digest", feature = "colony-wire"))]
 pub(crate) use integrity::HeldOctets;
 #[cfg(feature = "digest")]
 pub(crate) use scaffold::FrameIntegrityScaffold;
+#[cfg(feature = "signature")]
+pub(crate) use scaffold::TbsParts;
 pub use sealer::Sealer;
 #[cfg(any(feature = "transport-cms", feature = "transport-hpke"))]
 pub(crate) use signed::ArrivedCertificates;
@@ -289,13 +294,13 @@ pub struct Frame {
 	nonrepudiation: Option<Signed<SignerInfo>>,
 }
 
-wire_sequence!(Frame {
+wire_sequence!(encode Frame {
 	version: plain,
 	metadata: plain,
 	message: octets,
 	integrity: ctx(TagNumber::N0),
 	nonrepudiation: ctx(TagNumber::N1),
-} where Frame::refuse_inadmissible);
+});
 
 /// The frame's identity for error strings and logs: its version and its
 /// message id as hex bytes.

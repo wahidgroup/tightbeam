@@ -265,7 +265,7 @@ pub enum TrustVerification<'a> {
 ///
 /// # Flows
 ///
-/// Each handshake flow admits a certificate through one method:
+/// Each flow admits a certificate through one method:
 ///
 /// - A CMS client, and an HPKE client of `LearnedTrust::anchored`, admit the
 ///   server's signing certificate through [`Self::verify_presented`], with
@@ -276,6 +276,8 @@ pub enum TrustVerification<'a> {
 /// - A mutual server admits its client through
 ///   [`CertificateValidation::evaluate_presented`], with the issuers the client
 ///   Finished presents. Its default reads [`CertificateValidation::evaluate`].
+/// - A check of a frame finds its signer through [`Self::find_by_signer_identifier`].
+///   The check of a frame in a bundle calls no [`Self::verify_frame`].
 ///
 /// A check of the leaf that [`CertificateValidation::evaluate`] runs, such as
 /// a denylist, belongs in each of these methods, because each flow reads its
@@ -533,12 +535,8 @@ pub trait CertificateTrust: CertificateValidation + Debug + Send + Sync {
 	fn find_by_signer_info(&self, signer_info: &crate::SignerInfo) -> Option<&PeerCertificate<ErasedSigning>> {
 		let sid = &signer_info.sid;
 		let signer = self.find_by_signer_identifier(sid)?;
-
-		// A certificate whose identifier fails to decode answers to no `sid`,
-		// so the lookup fails closed.
 		let certificate: &Certificate = signer.certificate();
-		let own = SignerIdentifierRef::try_from(certificate).ok()?;
-		(own == *sid).then_some(signer)
+		SignerIdentifierRef::names(certificate, sid).then_some(signer)
 	}
 
 	/// Returns the verification policy for signature operations.

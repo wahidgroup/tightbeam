@@ -21,32 +21,76 @@ use crate::bundle::security::{
 };
 use crate::bundle::{Bundle, BundleRefusal, ExtensionBlock, NodeId, Preamble};
 
-/// What a security block says about one of its operations.
+#[cfg(feature = "signature")]
+use crate::bundle::security::source::{BlockProof, FrameProof};
+#[cfg(feature = "signature")]
+use crate::bundle::security::SourceCheck;
+
+/// What a claim offers as the proof of its target, or what a demand asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ProofKind {
+	/// An operation of a Block Integrity Block.
+	Integrity,
+	/// An operation of a Block Confidentiality Block.
+	Confidentiality,
+	/// The signature of a frame, under the certificate of its signer.
+	#[cfg(feature = "signature")]
+	Signature,
+}
+
+impl ProofKind {
+	const fn of(service: SecurityService) -> Self {
+		match service {
+			SecurityService::Integrity => Self::Integrity,
+			SecurityService::Confidentiality => Self::Confidentiality,
+		}
+	}
+
+	/// The service that the proof gives its target.
+	pub(super) const fn service(self) -> SecurityService {
+		match self {
+			Self::Integrity => SecurityService::Integrity,
+			Self::Confidentiality => SecurityService::Confidentiality,
+			#[cfg(feature = "signature")]
+			Self::Signature => SecurityService::Integrity,
+		}
+	}
+}
+
+/// What a security block says about one of its operations, or what a frame says
+/// about its signature.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Claim {
-	pub(super) service: SecurityService,
+	pub(super) kind: ProofKind,
 	pub(super) target: u64,
 	pub(super) source: NodeId,
 }
 
 impl Claim {
+	/// The claim of `source` that the signature of a frame in the payload
+	/// makes.
+	#[cfg(feature = "signature")]
+	const fn of_frame(source: NodeId) -> Self {
+		Self { kind: ProofKind::Signature, target: PAYLOAD_NUMBER, source }
+	}
+
 	/// The refusal of a bundle that needs the operation, at a node with no
 	/// context or no key for it.
 	pub(super) const fn unchecked(&self) -> SecurityRefusal {
-		SecurityRefusal::UncheckedOperation { service: self.service, target: self.target }
+		SecurityRefusal::UncheckedOperation { service: self.kind.service(), target: self.target }
 	}
 
 	/// Whether the claim is about `operation`. A service applies once to each
 	/// target of a bundle (RFC 9172 §3.2).
 	fn names(&self, operation: &SecurityOperation<'_>) -> bool {
-		(self.service, self.target) == (operation.service(), operation.target())
+		(self.kind, self.target) == (ProofKind::of(operation.service()), operation.target())
 	}
 }
 
 impl From<&SecurityOperation<'_>> for Claim {
 	fn from(operation: &SecurityOperation<'_>) -> Self {
 		Self {
-			service: operation.service(),
+			kind: ProofKind::of(operation.service()),
 			target: operation.target(),
 			source: operation.source().clone(),
 		}
@@ -64,7 +108,7 @@ impl VerifiedOperation {
 	/// The service that the operation applies.
 	#[must_use]
 	pub const fn service(&self) -> SecurityService {
-		self.claim.service
+		self.claim.kind.service()
 	}
 
 	/// The number of the block that the operation targets.
@@ -91,18 +135,82 @@ impl VerifiedOperation {
 	}
 }
 
+/// What this node does with a bundle that passes its checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Handling {
+	/// The node stores the bundle or sends it on, from [`Bundle::admit`].
+	Hold,
+	/// An application gets the payload, from [`Bundle::open`].
+	Deliver,
+}
+
 /// What one call found about the operations of a bundle.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Proofs {
 	verified: Vec<VerifiedOperation>,
-	/// The operations that this node has no context or no key for.
+	/// The claims that this node cannot check.
 	unchecked: Vec<Claim>,
+	/// What proves the source. A frame stays apart from `verified`, so it
+	/// never stands for the check of a block.
+	#[cfg(feature = "signature")]
+	source: SourceCheck,
 }
 
 impl Proofs {
-	/// The proofs of a bundle whose operations `verified` match.
-	const fn new(verified: Vec<VerifiedOperation>) -> Self {
-		Self { verified, unchecked: Vec::new() }
+	/// The proofs that hold in a later call, whose policy can have more keys.
+	fn into_verified(self) -> Self {
+		Self { unchecked: Vec::new(), ..self }
+	}
+
+	/// Whether one of the proofs meets `demand` in a bundle from the node
+	/// `sender`.
+	fn meet(&self, demand: &Demand, sender: Option<&NodeId>) -> bool {
+		#[cfg(feature = "signature")]
+		if matches!(self.source, SourceCheck::Frame(_)) {
+			let claim = sender.cloned().map(Claim::of_frame);
+			if claim.is_some_and(|claim| demand.is_for(sender, &claim)) {
+				return true;
+			}
+		}
+
+		demand.is_met(sender, &self.verified)
+	}
+
+	/// What the security operations say about the node `sender` of the bundle
+	/// source.
+	#[cfg(feature = "signature")]
+	fn by_block(&self, sender: Option<&NodeId>) -> BlockProof {
+		let of_source = Demand::integrity();
+		if of_source.is_met(sender, &self.verified) {
+			BlockProof::Verified
+		} else if self.unchecked.iter().any(|claim| of_source.is_for(sender, claim)) {
+			BlockProof::Unchecked
+		} else {
+			BlockProof::Absent
+		}
+	}
+
+	/// These proofs with the check of the source of `bundle`.
+	#[cfg(feature = "signature")]
+	fn with_source(
+		mut self,
+		bundle: &Bundle,
+		policy: &(impl SecurityPolicy + ?Sized),
+		handling: Handling,
+	) -> Result<Self, SecurityRefusal> {
+		if matches!(self.source, SourceCheck::Frame(_)) {
+			return Ok(self);
+		}
+
+		let sender = bundle.source().node();
+		let by_block = self.by_block(sender.as_ref());
+		let by_frame = bundle.check_frame(policy.frame_trust())?;
+		if by_frame == FrameProof::Unchecked {
+			self.unchecked.extend(sender.map(Claim::of_frame));
+		}
+
+		self.source = by_block.with_frame(by_frame, handling)?;
+		Ok(self)
 	}
 
 	/// Whether this node verified `operation`.
@@ -129,7 +237,7 @@ impl Proofs {
 	/// The operation that keeps the payload encrypted at this node.
 	fn sealed_payload(&self) -> Option<&Claim> {
 		let mut unchecked = self.unchecked.iter();
-		unchecked.find(|claim| claim.service == SecurityService::Confidentiality && claim.target == PAYLOAD_NUMBER)
+		unchecked.find(|claim| claim.kind == ProofKind::Confidentiality && claim.target == PAYLOAD_NUMBER)
 	}
 }
 
@@ -181,7 +289,7 @@ impl From<RefusedBundle> for SecurityRefusal {
 pub struct Admitted {
 	bundle: Bundle,
 	arrival: Arrival,
-	verified: Vec<VerifiedOperation>,
+	proofs: Proofs,
 }
 
 impl Bundle {
@@ -195,7 +303,10 @@ impl Bundle {
 	///    order of the blocks. One that encrypts the payload decrypts it in the
 	///    buffer that holds it, and an extension block is decrypted apart.
 	/// 3. Each signature that step 2 decrypted is checked.
-	/// 4. The operations that match meet each demand.
+	/// 4. With the feature `signature`, a frame in the payload that is signed
+	///    for a bundle is checked against this one. The frame of another bundle
+	///    passes under an operation of the source that this node verified.
+	/// 5. The operations that match, and that frame, meet each demand.
 	///
 	/// - A bundle in the clear passes step 2 as it is, so one call receives each bundle.
 	/// - An encrypted extension block that this node has no key for leaves the
@@ -238,10 +349,13 @@ impl Bundle {
 	/// # tightbeam::runtime::rt::block_on(async {
 	/// # let arrived = BundleBuilder::new("ipn:20.1".parse()?, birth)
 	/// #     .with_source("ipn:10.1".parse()?)
-	/// #     .build_with_confidentiality(Lifetime::from_millis(3_600_000), b"telemetry", &context)
+	/// #     .with_confidentiality(&context)
+	/// #     .build(Lifetime::from_millis(3_600_000), b"telemetry")
 	/// #     .await?;
 	///
-	/// let policy = RulePolicy::new(Demand::confidentiality()).with_confidentiality_context(context);
+	/// let policy = RulePolicy::new()
+	///     .with_demand(Demand::confidentiality())
+	///     .with_confidentiality_context(context);
 	///
 	/// let opened = arrived.open(&policy, Arrival::Link).await?;
 	/// assert_eq!(opened.bundle().payload(), b"telemetry");
@@ -254,15 +368,20 @@ impl Bundle {
 		policy: &(impl SecurityPolicy + ?Sized),
 		arrival: Arrival,
 	) -> Result<Admitted, SecurityRefusal> {
-		self.release(policy, arrival, Vec::new()).await
+		self.release(policy, arrival, Proofs::default()).await
 	}
 
 	/// Holds the bundle to the demands of `policy`, and leaves it as it
 	/// arrived.
 	///
-	/// The steps are the ones of [`Self::open`] with no decryption. An
-	/// operation that this node cannot check stays in the bundle, and meets no
-	/// demand. A bundle with an [`extent`](Self::extent) takes no check.
+	/// The steps are the ones of [`Self::open`] with no decryption:
+	///
+	/// - An operation that this node cannot check stays in the bundle, and meets no demand.
+	/// - The frame of another bundle passes under such an operation of the
+	///   source, and in a payload that a block calls encrypted.
+	///   [`Admitted::open`] refuses it, unless it verifies an operation of the source.
+	/// - No operation of a bundle with an [`extent`](Self::extent) is checked,
+	///   so a signature there lets no frame of another bundle pass.
 	///
 	/// # Errors
 	///
@@ -275,7 +394,7 @@ impl Bundle {
 	/// - [`SecurityRefusal::Fragment`] -- the policy has a demand on a bundle with an extent.
 	/// - [`SecurityRefusal::KeyProvider`] -- the provider of a key gave no
 	///   answer, and a later call can admit the bundle.
-	/// - Each other refusal says which check an operation fails.
+	/// - Each other refusal says which check an operation or a signed frame fails.
 	///
 	/// # Examples
 	///
@@ -297,9 +416,11 @@ impl Bundle {
 	///
 	/// # tightbeam::runtime::rt::block_on(async {
 	/// let plain = builder.clone().build(hour, b"telemetry")?;
-	/// let signed = builder.build_with_integrity(hour, b"telemetry", &context).await?;
+	/// let signed = builder.with_integrity(&context).build(hour, b"telemetry").await?;
 	///
-	/// let policy = RulePolicy::new(Demand::integrity()).with_integrity_context(context);
+	/// let policy = RulePolicy::new()
+	///     .with_demand(Demand::integrity())
+	///     .with_integrity_context(context);
 	/// let admitted = signed.admit(&policy, Arrival::Link).await?;
 	/// assert_eq!(admitted.bundle().payload(), b"telemetry");
 	///
@@ -317,32 +438,31 @@ impl Bundle {
 		policy: &(impl SecurityPolicy + ?Sized),
 		arrival: Arrival,
 	) -> Result<Admitted, RefusedBundle> {
-		match self.inspect(policy, &arrival, Proofs::default()).await {
-			Ok(proofs) => Ok(Admitted { bundle: self, arrival, verified: proofs.verified }),
+		match self.inspect(policy, &arrival, Proofs::default(), Handling::Hold).await {
+			Ok(proofs) => Ok(Admitted { bundle: self, arrival, proofs }),
 			Err(refusal) => Err(RefusedBundle::new(refusal, self)),
 		}
 	}
 
-	/// Runs the steps of [`Self::open`]. An admission before this call
-	/// `verified` some operations.
+	/// Runs the steps of [`Self::open`]. An admission before this call can have
+	/// some `proofs`.
 	async fn release(
 		self,
 		policy: &(impl SecurityPolicy + ?Sized),
 		arrival: Arrival,
-		verified: Vec<VerifiedOperation>,
+		proofs: Proofs,
 	) -> Result<Admitted, SecurityRefusal> {
 		self.check_endpoints(&arrival)?;
 
 		let is_encrypted = self.security_operations().any(|operation| operation.encrypts());
-		let proofs = Proofs::new(verified);
 		let (bundle, proofs) = if is_encrypted {
 			self.decrypt(policy, proofs).await?
 		} else {
 			(self, proofs)
 		};
 
-		let Proofs { verified, .. } = bundle.inspect(policy, &arrival, proofs).await?;
-		Ok(Admitted { bundle, arrival, verified })
+		let proofs = bundle.inspect(policy, &arrival, proofs, Handling::Deliver).await?;
+		Ok(Admitted { bundle, arrival, proofs })
 	}
 
 	/// Refuses a LocalNode endpoint in a bundle of another node (RFC 9758
@@ -359,25 +479,35 @@ impl Bundle {
 
 	/// Holds the bundle to the demands of `policy`, and returns `proofs` with
 	/// each other operation.
+	#[cfg_attr(not(feature = "signature"), allow(unused_variables))]
 	async fn inspect(
 		&self,
 		policy: &(impl SecurityPolicy + ?Sized),
 		arrival: &Arrival,
 		proofs: Proofs,
+		handling: Handling,
 	) -> Result<Proofs, SecurityRefusal> {
 		// A block that was encrypted can name an endpoint too.
 		self.check_endpoints(arrival)?;
 
 		let demands = policy.demands(self, arrival);
-		if self.extent().is_some() {
-			let has_no_demand = demands.is_empty();
-			return has_no_demand.then_some(proofs).ok_or(SecurityRefusal::Fragment);
+		let has_extent = self.extent().is_some();
+		if has_extent && !demands.is_empty() {
+			return Err(SecurityRefusal::Fragment);
 		}
 
-		let blocks = Blocks::new(&self.preamble, self.octets.head())?;
-		let proofs = blocks.verify(policy, self.payload(), proofs).await?;
+		let proofs = if has_extent {
+			proofs
+		} else {
+			let blocks = Blocks::new(&self.preamble, self.octets.head())?;
+			blocks.verify(policy, self.payload(), proofs).await?
+		};
+
+		#[cfg(feature = "signature")]
+		let proofs = proofs.with_source(self, policy, handling)?;
+
 		let sender = self.source().node();
-		let is_unmet = |demand: &&Demand| !demand.is_met(sender.as_ref(), &proofs.verified);
+		let is_unmet = |demand: &&Demand| !proofs.meet(demand, sender.as_ref());
 		match demands.iter().find(is_unmet) {
 			Some(demand) => Err(demand.refusal(sender.as_ref(), &proofs.unchecked)),
 			None => Ok(proofs),
@@ -434,14 +564,25 @@ impl Admitted {
 	/// bundle still has, the ones that [`Self::open`] ended included.
 	#[must_use]
 	pub fn verified(&self) -> &[VerifiedOperation] {
-		&self.verified
+		&self.proofs.verified
+	}
+
+	/// How this node checked that the source of the bundle made its payload.
+	///
+	/// Under [`Demand::signature`], the result is [`SourceCheck::Frame`]. Under
+	/// each other policy, an application reads it before it acts on a frame,
+	/// because a policy with no demand also admits a bundle that nobody signed.
+	#[cfg(feature = "signature")]
+	#[must_use]
+	pub const fn source_check(&self) -> &SourceCheck {
+		&self.proofs.source
 	}
 
 	/// Whether a verified operation meets `demand`. A signature that is still
 	/// encrypted meets none until [`Self::open`] decrypts it.
 	#[must_use]
 	pub fn meets(&self, demand: &Demand) -> bool {
-		demand.is_met(self.bundle.source().node().as_ref(), &self.verified)
+		self.proofs.meet(demand, self.bundle.source().node().as_ref())
 	}
 
 	/// Decrypts the bundle at its destination, and holds it to the demands of
@@ -477,10 +618,13 @@ impl Admitted {
 	/// # tightbeam::runtime::rt::block_on(async {
 	/// # let arrived = BundleBuilder::new("ipn:20.1".parse()?, birth)
 	/// #     .with_source("ipn:10.1".parse()?)
-	/// #     .build_with_confidentiality(Lifetime::from_millis(3_600_000), b"telemetry", &context)
+	/// #     .with_confidentiality(&context)
+	/// #     .build(Lifetime::from_millis(3_600_000), b"telemetry")
 	/// #     .await?;
 	///
-	/// let policy = RulePolicy::new(Demand::confidentiality()).with_confidentiality_context(context);
+	/// let policy = RulePolicy::new()
+	///     .with_demand(Demand::confidentiality())
+	///     .with_confidentiality_context(context);
 	///
 	/// let admitted = arrived.admit(&policy, Arrival::Link).await?;
 	/// assert!(admitted.bundle().has_encrypted_payload());
@@ -494,8 +638,8 @@ impl Admitted {
 	///
 	/// [`StatusReport`]: crate::bundle::StatusReport
 	pub async fn open(self, policy: &(impl SecurityPolicy + ?Sized)) -> Result<Self, SecurityRefusal> {
-		let Self { bundle, arrival, verified } = self;
-		bundle.release(policy, arrival, verified).await
+		let Self { bundle, arrival, proofs } = self;
+		bundle.release(policy, arrival, proofs.into_verified()).await
 	}
 }
 
@@ -783,11 +927,11 @@ mod tests {
 	const ANOTHER_GATEWAY_CIPHERTEXT: RawBlock = RawBlock { data: "465592ff", ..PAYLOAD };
 
 	fn integrity() -> RulePolicy {
-		RulePolicy::new(Demand::integrity())
+		RulePolicy::new().with_demand(Demand::integrity())
 	}
 
 	fn confidentiality() -> RulePolicy {
-		RulePolicy::new(Demand::confidentiality())
+		RulePolicy::new().with_demand(Demand::confidentiality())
 	}
 
 	/// [`BCB_OF_PAYLOAD`] for a payload block with the replicate flag.
@@ -831,21 +975,21 @@ mod tests {
 			Ok(())
 		}
 		cases {
-			with_no_demand => (&[PAYLOAD], RulePolicy::without_demand()),
+			with_no_demand => (&[PAYLOAD], RulePolicy::new().without_demand()),
 			with_a_signature => (&[BIB_OF_PAYLOAD, PAYLOAD], integrity()),
 			with_encryption => (&[BCB_OF_PAYLOAD, CIPHERTEXT], confidentiality()),
 			with_encryption_in_place_of_a_signature => (&[BCB_OF_PAYLOAD, CIPHERTEXT], integrity()),
 			with_encryption_by_a_gateway => (
 				&[GATEWAY_BCB_OF_PAYLOAD, GATEWAY_CIPHERTEXT],
-				RulePolicy::new(Demand::confidentiality().by(gateway())),
+				RulePolicy::new().with_demand(Demand::confidentiality().with_source(gateway())),
 			),
 			with_a_signature_on_the_primary_block => (
 				&[BIB_OF_PRIMARY, PAYLOAD],
-				RulePolicy::new(Demand::integrity().of_block(0)),
+				RulePolicy::new().with_demand(Demand::integrity().with_target(0)),
 			),
 			with_two_demands => (
 				&[BCB_OF_PAYLOAD, BCB_OF_AGE, ENCRYPTED_AGE, CIPHERTEXT],
-				confidentiality().demanding(Demand::confidentiality().of_block(3)),
+				confidentiality().with_demand(Demand::confidentiality().with_target(3)),
 			),
 		}
 	}
@@ -893,13 +1037,13 @@ mod tests {
 			with_the_second_demand_unmet => (
 				DATA,
 				&[BIB_OF_PAYLOAD, PAYLOAD],
-				integrity().demanding(Demand::integrity().of_block(0)),
+				integrity().with_demand(Demand::integrity().with_target(0)),
 				missing(SecurityService::Integrity, 0),
 			),
 			with_both_demands_unmet => (
 				DATA,
 				&[PAYLOAD],
-				integrity().demanding(Demand::confidentiality()),
+				integrity().with_demand(Demand::confidentiality()),
 				NO_SIGNATURE,
 			),
 			with_encryption_by_another_node => (
@@ -911,7 +1055,7 @@ mod tests {
 			with_a_signature_by_another_node => (
 				DATA,
 				&[BIB_OF_PAYLOAD, PAYLOAD],
-				RulePolicy::new(Demand::integrity().by(gateway())),
+				RulePolicy::new().with_demand(Demand::integrity().with_source(gateway())),
 				NO_SIGNATURE,
 			),
 			with_a_signature_that_binds_no_bundle => (
@@ -951,7 +1095,7 @@ mod tests {
 	}
 
 	fn encrypted_age() -> RulePolicy {
-		RulePolicy::new(Demand::confidentiality().of_block(3))
+		RulePolicy::new().with_demand(Demand::confidentiality().with_target(3))
 	}
 
 	// The operation that a node cannot check is the one of the demand, or
@@ -984,7 +1128,7 @@ mod tests {
 			),
 			with_no_key_for_the_encryption_of_a_gateway => (
 				&[GATEWAY_BCB_OF_PAYLOAD, GATEWAY_CIPHERTEXT],
-				policy(RulePolicy::new(Demand::confidentiality().by(gateway())), KeyRing::default()),
+				policy(RulePolicy::new().with_demand(Demand::confidentiality().with_source(gateway())), KeyRing::default()),
 				unchecked(SecurityService::Confidentiality, 1),
 			),
 			with_no_key_for_an_encrypted_age => (
@@ -1039,7 +1183,7 @@ mod tests {
 		let module = KeyModule { outage: Some(KeyModule::no_answer), ..KeyModule::default() };
 		let key = ConfidentialityKey::wrapping_with_provider(module)?;
 		keys.add_confidentiality_key(source(), Destinations::Each, key)?;
-		Ok(policy(RulePolicy::without_demand(), keys))
+		Ok(policy(RulePolicy::new().without_demand(), keys))
 	}
 
 	// Two operations of each bundle give a refusal of their own. Both calls
@@ -1057,17 +1201,17 @@ mod tests {
 		}
 		cases {
 			of_a_signature_ahead_of_an_age_outside_the_format => (
-				keys().map(|keys| policy(RulePolicy::without_demand(), keys)),
+				keys().map(|keys| policy(RulePolicy::new().without_demand(), keys)),
 				&[BIB_OF_PAYLOAD, GATEWAY_BCB_OF_ANOTHER_FORMAT, CIPHERTEXT_OF_ANOTHER_FORMAT, ANOTHER_PAYLOAD],
 				SecurityRefusal::FailedCheck,
 			),
 			of_a_signature_ahead_of_an_unknown_parameter => (
-				keys().map(|keys| policy(RulePolicy::without_demand(), keys)),
+				keys().map(|keys| policy(RulePolicy::new().without_demand(), keys)),
 				&[BIB_OF_PAYLOAD, UNREADABLE_BCB_OF_AGE, ENCRYPTED_AGE, ANOTHER_PAYLOAD],
 				SecurityRefusal::FailedCheck,
 			),
 			of_an_unknown_parameter_ahead_of_a_signature => (
-				keys().map(|keys| policy(RulePolicy::without_demand(), keys)),
+				keys().map(|keys| policy(RulePolicy::new().without_demand(), keys)),
 				&[UNREADABLE_BCB_OF_AGE, ENCRYPTED_AGE, BIB_OF_PAYLOAD, ANOTHER_PAYLOAD],
 				SecurityRefusal::InvalidOperation,
 			),
@@ -1099,7 +1243,8 @@ mod tests {
 	#[tokio::test]
 	async fn one_call_searches_the_key_of_each_operation_once() -> Result<(), SecurityRefusal> {
 		let keys = Arc::new(NoKeys::default());
-		let policy = RulePolicy::without_demand()
+		let policy = RulePolicy::new()
+			.without_demand()
 			.with_integrity_context(BibHmacSha2::new(Arc::clone(&keys) as Arc<dyn ContextKeys>))
 			.with_confidentiality_context(BcbAesGcm::new(Arc::clone(&keys) as Arc<dyn ContextKeys>));
 
@@ -1118,7 +1263,7 @@ mod tests {
 			let mut keys = KeyRing::default();
 			keys.add_integrity_key(source(), Destinations::Each, IntegrityKey::shared(HMAC_KEY)?)?;
 			keys.add_confidentiality_key(gateway(), Destinations::Each, ConfidentialityKey::shared(GATEWAY_KEY)?)?;
-			let policy = policy(RulePolicy::without_demand(), keys);
+			let policy = policy(RulePolicy::new().without_demand(), keys);
 
 			let octets = raw_bundle(primary, blocks);
 			let refused = decode(octets.clone())?.admit(&policy, Arrival::Link).await;
@@ -1226,7 +1371,7 @@ mod tests {
 		async fn an_outage_of_a_key_provider_refuses_the_bundle(service: SecurityService) -> Result<(), SecurityRefusal> {
 			let octets = protected_in_a_module(service).await?;
 			let (hmac, gcm) = modules(Some(KeyModule::no_answer))?;
-			let policy = RulePolicy::without_demand()
+			let policy = RulePolicy::new().without_demand()
 				.with_integrity_context(hmac)
 				.with_confidentiality_context(gcm);
 
@@ -1263,7 +1408,7 @@ mod tests {
 	#[tokio::test]
 	async fn an_outage_drops_no_encrypted_block() -> Result<(), SecurityRefusal> {
 		let (_, gcm) = modules(Some(KeyModule::no_answer))?;
-		let policy = RulePolicy::without_demand().with_confidentiality_context(gcm);
+		let policy = RulePolicy::new().without_demand().with_confidentiality_context(gcm);
 		let bundle = decode(raw_bundle(DATA, &[BCB_OF_AGE_IN_A_MODULE, ENCRYPTED_AGE, PAYLOAD]))?;
 		assert_eq!(
 			bundle.open(&policy, Arrival::Link).await.err(),
@@ -1279,7 +1424,7 @@ mod tests {
 			(outage, refusal): (Option<fn() -> KeyError>, SecurityRefusal)
 		) -> Result<(), SecurityRefusal> {
 			let (hmac, _) = modules(outage)?;
-			let policy = RulePolicy::without_demand().with_integrity_context(hmac);
+			let policy = RulePolicy::new().without_demand().with_integrity_context(hmac);
 			let bundle = decode(raw_bundle(DATA, &[BCB_OF_PAYLOAD, BIB_OF_PRIMARY_IN_A_MODULE, CIPHERTEXT]))?;
 			assert_eq!(bundle.open(&policy, Arrival::Link).await.err(), Some(refusal));
 			Ok(())
@@ -1299,7 +1444,9 @@ mod tests {
 		let key = ConfidentialityKey::wrapping_with_provider(Arc::clone(&module))?;
 		keys.add_confidentiality_key(source(), Destinations::Each, key)?;
 
-		let policy = RulePolicy::without_demand().with_confidentiality_context(BcbAesGcm::new(Arc::new(keys)));
+		let policy = RulePolicy::new()
+			.without_demand()
+			.with_confidentiality_context(BcbAesGcm::new(Arc::new(keys)));
 		let blocks = [
 			BCB_OF_AGE_IN_A_MODULE,
 			ENCRYPTED_AGE,
@@ -1331,7 +1478,7 @@ mod tests {
 	#[tokio::test]
 	async fn an_unchecked_operation_on_an_anonymous_bundle_has_its_name() -> Result<(), SecurityRefusal> {
 		let (_, octets) = signed_by_the_gateway().await?;
-		let of_gateway = RulePolicy::new(Demand::integrity().by(gateway()));
+		let of_gateway = RulePolicy::new().with_demand(Demand::integrity().with_source(gateway()));
 		let refused = decode(octets)?.open(&of_gateway, Arrival::Link).await;
 		assert_eq!(refused.err(), Some(unchecked(SecurityService::Integrity, 1)));
 		Ok(())
@@ -1346,7 +1493,9 @@ mod tests {
 		let refused = decode(octets.clone())?.admit(&of_source, Arrival::Link).await;
 		assert_eq!(refused.err().map(SecurityRefusal::from), Some(NO_SIGNATURE));
 
-		let of_gateway = RulePolicy::new(Demand::integrity().by(gateway())).with_integrity_context(context);
+		let of_gateway = RulePolicy::new()
+			.with_demand(Demand::integrity().with_source(gateway()))
+			.with_integrity_context(context);
 		assert!(decode(octets)?.admit(&of_gateway, Arrival::Link).await.is_ok());
 		Ok(())
 	}
@@ -1366,12 +1515,12 @@ mod tests {
 		async fn an_operation_outside_its_context_ends_the_bundle_at_a_node_with_its_key(
 			(blocks, refusal): (&[RawBlock], SecurityRefusal)
 		) -> Result<(), SecurityRefusal> {
-			assert_eq!(admit(DATA, blocks, RulePolicy::without_demand()).await.err(), Some(refusal));
+			assert_eq!(admit(DATA, blocks, RulePolicy::new().without_demand()).await.err(), Some(refusal));
 
-			let keyless = policy(RulePolicy::without_demand(), KeyRing::default());
+			let keyless = policy(RulePolicy::new().without_demand(), KeyRing::default());
 			let admitted = decode(raw_bundle(DATA, blocks))?.admit(&keyless, Arrival::Link).await?;
 			assert_eq!(admitted.verified(), []);
-			assert_eq!(admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await.err(), Some(refusal));
+			assert_eq!(admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await.err(), Some(refusal));
 			Ok(())
 		}
 		cases {
@@ -1392,7 +1541,7 @@ mod tests {
 		let key = ConfidentialityKey::shared(unhex(rfc9173::AES_128_KEY))?;
 		keys.add_confidentiality_key(node("ipn:2.0"), Destinations::Each, key)?;
 
-		let policy = policy(RulePolicy::without_demand(), keys);
+		let policy = policy(RulePolicy::new().without_demand(), keys);
 
 		let bundle = decode(unhex(rfc9173::BUNDLES[2]))?;
 		let opened = bundle.admit(&policy, Arrival::Link).await?.open(&policy).await?;
@@ -1413,7 +1562,7 @@ mod tests {
 	// blocks. Each row has a valid operation, and one part of another bundle.
 	tb_cases! {
 		async fn a_signature_on_another_bundle_is_refused((primary, blocks): (RawPrimary, &[RawBlock])) {
-			assert_eq!(admit(primary, blocks, RulePolicy::without_demand()).await.err(), Some(SecurityRefusal::FailedCheck));
+			assert_eq!(admit(primary, blocks, RulePolicy::new().without_demand()).await.err(), Some(SecurityRefusal::FailedCheck));
 		}
 		cases {
 			with_another_payload => (DATA, &[BIB_OF_PAYLOAD, ANOTHER_PAYLOAD]),
@@ -1469,10 +1618,10 @@ mod tests {
 	async fn a_signature_on_a_payload_is_none_on_a_primary_block() -> Result<(), SecurityRefusal> {
 		let another = RawPrimary { timestamp: (820_540_800_000, 6), ..DATA };
 		let chosen = RawBlock { data: PRIMARY_OF_DATA, ..PAYLOAD };
-		let signed = admit(another, &[TAG_OF_A_PAYLOAD, chosen], RulePolicy::without_demand()).await?;
+		let signed = admit(another, &[TAG_OF_A_PAYLOAD, chosen], RulePolicy::new().without_demand()).await?;
 		assert_eq!(verified(&signed), [(SecurityService::Integrity, 1, source())]);
 
-		let of_primary = RulePolicy::new(Demand::integrity().of_block(0));
+		let of_primary = RulePolicy::new().with_demand(Demand::integrity().with_target(0));
 		let moved = admit(DATA, &[TAG_ON_THE_PRIMARY, PAYLOAD], of_primary).await;
 		assert_eq!(moved.err(), Some(missing(SecurityService::Integrity, 0)));
 		Ok(())
@@ -1484,6 +1633,21 @@ mod tests {
 		let with_checksum = admit(DATA, &[BIB_OF_PAYLOAD, RawBlock::PAYLOAD], integrity()).await?;
 		assert_eq!(with_checksum.verified().len(), 1);
 		Ok(())
+	}
+
+	/// The source signed and encrypted the payload, and this node has the
+	/// encryption key alone.
+	#[cfg(feature = "signature")]
+	#[test]
+	fn one_verified_operation_of_the_source_proves_it() {
+		let signed = Claim::of_frame(source());
+		let encrypted = Claim { kind: ProofKind::Confidentiality, ..signed.clone() };
+		let proofs = Proofs {
+			verified: vec![VerifiedOperation { claim: encrypted, coverage: Coverage::Bundle }],
+			unchecked: vec![signed],
+			source: SourceCheck::Unsigned,
+		};
+		assert_eq!(proofs.by_block(Some(&source())), BlockProof::Verified);
 	}
 
 	/// The primary block has an indefinite length, and the tag covers its
@@ -1511,7 +1675,7 @@ mod tests {
 		let context = wrapping_context()?;
 		let sealed = plain.with_confidentiality(&context, &source(), None).await?;
 
-		let policy = RulePolicy::without_demand().with_confidentiality_context(context);
+		let policy = RulePolicy::new().without_demand().with_confidentiality_context(context);
 		let opened = sealed.admit(&policy, Arrival::Link).await?.open(&policy).await?;
 		assert_eq!(opened.bundle().payload(), [1, 2, 3, 4]);
 		assert!(opened.bundle().encoding().to_vec()[1..].starts_with(&unhex(primary)));
@@ -1540,7 +1704,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_verified_operation_gives_its_fields() -> Result<(), SecurityRefusal> {
-		let admitted = admit(DATA, &[BIB_OF_PAYLOAD_ALONE, PAYLOAD], RulePolicy::without_demand()).await?;
+		let admitted = admit(DATA, &[BIB_OF_PAYLOAD_ALONE, PAYLOAD], RulePolicy::new().without_demand()).await?;
 		let [operation] = admitted.verified() else {
 			return Err(NO_SIGNATURE);
 		};
@@ -1564,10 +1728,10 @@ mod tests {
 			Ok(())
 		}
 		cases {
-			under_no_key => (policy(RulePolicy::without_demand(), KeyRing::default()), &[BIB_OF_PAYLOAD, PAYLOAD]),
-			under_no_key_to_decrypt => (policy(RulePolicy::without_demand(), KeyRing::default()), &[BCB_OF_PAYLOAD, CIPHERTEXT]),
-			under_no_context => (RulePolicy::without_demand(), &[BIB_OF_PAYLOAD, PAYLOAD]),
-			under_no_context_to_decrypt => (RulePolicy::without_demand(), &[BCB_OF_PAYLOAD, CIPHERTEXT]),
+			under_no_key => (policy(RulePolicy::new().without_demand(), KeyRing::default()), &[BIB_OF_PAYLOAD, PAYLOAD]),
+			under_no_key_to_decrypt => (policy(RulePolicy::new().without_demand(), KeyRing::default()), &[BCB_OF_PAYLOAD, CIPHERTEXT]),
+			under_no_context => (RulePolicy::new().without_demand(), &[BIB_OF_PAYLOAD, PAYLOAD]),
+			under_no_context_to_decrypt => (RulePolicy::new().without_demand(), &[BCB_OF_PAYLOAD, CIPHERTEXT]),
 		}
 	}
 
@@ -1577,10 +1741,10 @@ mod tests {
 		async fn a_bundle_with_an_extent_takes_no_check(
 			(primary, blocks): (RawPrimary, &[RawBlock])
 		) -> Result<(), SecurityRefusal> {
-			let admitted = admit(primary, blocks, RulePolicy::without_demand()).await?;
+			let admitted = admit(primary, blocks, RulePolicy::new().without_demand()).await?;
 			assert_eq!(admitted.verified(), []);
 
-			let opened = admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await;
+			let opened = admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await;
 			assert_eq!(opened.err(), Some(SecurityRefusal::Fragment));
 			Ok(())
 		}
@@ -1593,8 +1757,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_fragment_in_the_clear_opens_as_it_is() -> Result<(), SecurityRefusal> {
-		let admitted = admit(FRAGMENT, &[PAYLOAD], RulePolicy::without_demand()).await?;
-		let opened = admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await?;
+		let admitted = admit(FRAGMENT, &[PAYLOAD], RulePolicy::new().without_demand()).await?;
+		let opened = admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await?;
 		assert_eq!(opened.bundle().encoding().to_vec(), raw_bundle(FRAGMENT, &[PAYLOAD]));
 		Ok(())
 	}
@@ -1608,7 +1772,7 @@ mod tests {
 			(primary, blocks): (RawPrimary, &[RawBlock])
 		) -> Result<(), SecurityRefusal> {
 			let octets = raw_bundle(primary, blocks);
-			let policy = policy(RulePolicy::without_demand(), KeyRing::default());
+			let policy = policy(RulePolicy::new().without_demand(), KeyRing::default());
 
 			let refused = decode(octets.clone())?.admit(&policy, Arrival::Link).await;
 			assert_eq!(refused.err().map(SecurityRefusal::from), Some(LOCAL_NODE));
@@ -1645,9 +1809,9 @@ mod tests {
 		};
 
 		let record = RawBlock { data: "c135ee928c26c67d7acb051ba570ae93331b8d2237afa276e5", ..PAYLOAD };
-		let admitted = admit(RECORD, &[bcb, record], RulePolicy::without_demand()).await?;
+		let admitted = admit(RECORD, &[bcb, record], RulePolicy::new().without_demand()).await?;
 		assert_eq!(
-			admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await.err(),
+			admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await.err(),
 			Some(LOCAL_NODE)
 		);
 		Ok(())
@@ -1670,7 +1834,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_bundle_of_a_local_application_opens() -> Result<(), SecurityRefusal> {
-		let policy = policy(RulePolicy::without_demand(), KeyRing::default());
+		let policy = policy(RulePolicy::new().without_demand(), KeyRing::default());
 		let octets = raw_bundle(RawPrimary { source: "ipn:!.1", ..DATA }, &[PAYLOAD]);
 		let admitted = decode(octets.clone())?.admit(&policy, Arrival::Local).await?;
 		assert!(admitted.open(&policy).await.is_ok());
@@ -1710,7 +1874,7 @@ mod tests {
 
 	/// Opens the bundle of `blocks` under the keys of the fixtures.
 	async fn open(blocks: &[RawBlock]) -> Result<Admitted, SecurityRefusal> {
-		open_under(RulePolicy::without_demand(), blocks).await
+		open_under(RulePolicy::new().without_demand(), blocks).await
 	}
 
 	const SIGNED_AND_ENCRYPTED: [RawBlock; 4] = [
@@ -1723,7 +1887,9 @@ mod tests {
 	/// Encryption by the gateway, and a signature of the source that the
 	/// gateway encrypted.
 	fn both_nodes() -> RulePolicy {
-		RulePolicy::new(Demand::confidentiality().by(gateway())).demanding(Demand::integrity())
+		RulePolicy::new()
+			.with_demand(Demand::confidentiality().with_source(gateway()))
+			.with_demand(Demand::integrity())
 	}
 
 	tb_cases! {
@@ -1741,7 +1907,7 @@ mod tests {
 			with_a_signature => (integrity(), &[BIB_OF_PAYLOAD, PAYLOAD]),
 			with_a_signature_that_a_gateway_encrypted => (both_nodes(), &SIGNED_AND_ENCRYPTED),
 			with_a_weaker_demand_for_its_source => (
-				confidentiality().for_source(source(), Demand::integrity()),
+				confidentiality().with_source_demand(source(), Demand::integrity()),
 				&[BIB_OF_PAYLOAD, PAYLOAD],
 			),
 		}
@@ -1772,7 +1938,7 @@ mod tests {
 				SecurityRefusal::FailedCheck,
 			),
 			with_a_weaker_demand_for_another_source => (
-				confidentiality().for_source(gateway(), Demand::integrity()),
+				confidentiality().with_source_demand(gateway(), Demand::integrity()),
 				&[BIB_OF_PAYLOAD, PAYLOAD],
 				NO_ENCRYPTION,
 			),
@@ -1832,7 +1998,9 @@ mod tests {
 
 		let plain = decode(raw_bundle(DATA, &[PAYLOAD]))?;
 		let signed = plain.with_integrity(&context, &source(), None).await?;
-		let policy = RulePolicy::new(Demand::integrity()).with_integrity_context(context);
+		let policy = RulePolicy::new()
+			.with_demand(Demand::integrity())
+			.with_integrity_context(context);
 		let admitted = signed.admit(&policy, Arrival::Link).await?;
 		assert_eq!(module.uses.load(Ordering::Relaxed), 2);
 
@@ -1923,7 +2091,7 @@ mod tests {
 			let context = wrapping_context()?;
 			let sealed = decode(raw_bundle(primary, blocks))?.with_confidentiality(&context, &source(), None).await?;
 
-			let policy = RulePolicy::without_demand().with_confidentiality_context(context);
+			let policy = RulePolicy::new().without_demand().with_confidentiality_context(context);
 			let admitted = sealed.admit(&policy, Arrival::Link).await?;
 			assert_eq!(admitted.open(&policy).await?.bundle().encoding().to_vec(), raw_bundle(primary, opened));
 			Ok(())
@@ -1944,12 +2112,12 @@ mod tests {
 
 	#[tokio::test]
 	async fn an_opened_signature_is_checked() -> Result<(), SecurityRefusal> {
-		let admitted = admit(DATA, &SIGNED_AND_ENCRYPTED, RulePolicy::without_demand()).await?;
+		let admitted = admit(DATA, &SIGNED_AND_ENCRYPTED, RulePolicy::new().without_demand()).await?;
 		assert!(!admitted.meets(&Demand::integrity()));
 
-		let opened = admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await?;
+		let opened = admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await?;
 		assert!(opened.meets(&Demand::integrity()));
-		assert!(opened.meets(&Demand::confidentiality().by(gateway())));
+		assert!(opened.meets(&Demand::confidentiality().with_source(gateway())));
 		assert_eq!(
 			verified(&opened),
 			[
@@ -1982,7 +2150,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_policy_reads_a_field_that_was_encrypted() -> Result<(), SecurityRefusal> {
-		let policy = SignedOnceOld(policy(RulePolicy::without_demand(), keys()?));
+		let policy = SignedOnceOld(policy(RulePolicy::new().without_demand(), keys()?));
 		let clear = decode(raw_bundle(DATA, &[AGE, PAYLOAD]))?;
 		let refused = clear.admit(&policy, Arrival::Link).await;
 		assert_eq!(refused.err().map(SecurityRefusal::from), Some(NO_SIGNATURE));
@@ -1999,11 +2167,11 @@ mod tests {
 		async fn an_opening_checks_what_the_admission_could_not(
 			(blocks, opened): (&[RawBlock], Result<Vec<Operation>, SecurityRefusal>)
 		) -> Result<(), SecurityRefusal> {
-			let keyless = policy(RulePolicy::without_demand(), KeyRing::default());
+			let keyless = policy(RulePolicy::new().without_demand(), KeyRing::default());
 			let admitted = decode(raw_bundle(DATA, blocks))?.admit(&keyless, Arrival::Link).await?;
 			assert_eq!(admitted.verified(), []);
 
-			let checked = admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await;
+			let checked = admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await;
 			assert_eq!(checked.map(|admitted| verified(&admitted)), opened);
 			Ok(())
 		}
@@ -2036,7 +2204,7 @@ mod tests {
 			let mut keys = KeyRing::default();
 			keys.add_confidentiality_key(source(), Destinations::Each, ConfidentialityKey::shared(AES_KEY)?)?;
 
-			let demands = RulePolicy::new(demand.clone());
+			let demands = RulePolicy::new().with_demand(demand.clone());
 			let admitted = admit(DATA, &[signature, ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD], demands.clone()).await?;
 			let opened = admitted.open(&policy(demands, keys)).await?;
 			assert!(opened.meets(&demand));
@@ -2045,7 +2213,7 @@ mod tests {
 		}
 		cases {
 			on_the_payload => (BIB_OF_PAYLOAD, Demand::integrity()),
-			on_the_primary_block => (BIB_OF_PRIMARY, Demand::integrity().of_block(0)),
+			on_the_primary_block => (BIB_OF_PRIMARY, Demand::integrity().with_target(0)),
 		}
 	}
 
@@ -2057,11 +2225,11 @@ mod tests {
 
 		let bundle = decode(raw_bundle(DATA, &[BIB_OF_PAYLOAD, ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD]))?;
 		let admitted = bundle
-			.admit(&policy(RulePolicy::without_demand(), of_signature), Arrival::Link)
+			.admit(&policy(RulePolicy::new().without_demand(), of_signature), Arrival::Link)
 			.await?;
 
-		let opened = admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await?;
-		assert!(opened.meets(&Demand::confidentiality().of_block(3)));
+		let opened = admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await?;
+		assert!(opened.meets(&Demand::confidentiality().with_target(3)));
 		Ok(())
 	}
 
@@ -2070,8 +2238,8 @@ mod tests {
 	#[tokio::test]
 	async fn an_operation_counts_once() -> Result<(), SecurityRefusal> {
 		let blocks = [BIB_OF_PAYLOAD, ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD];
-		let admitted = admit(DATA, &blocks, RulePolicy::without_demand()).await?;
-		let opened = admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await?;
+		let admitted = admit(DATA, &blocks, RulePolicy::new().without_demand()).await?;
+		let opened = admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await?;
 		assert_eq!(
 			verified(&opened),
 			[
@@ -2086,10 +2254,12 @@ mod tests {
 	/// age leaves the bundle.
 	#[tokio::test]
 	async fn an_operation_leaves_with_the_block_that_it_covers() -> Result<(), SecurityRefusal> {
-		let admitted = admit(DATA, &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD], RulePolicy::without_demand()).await?;
-		assert!(admitted.meets(&Demand::confidentiality().of_block(3)));
+		let admitted = admit(DATA, &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD], RulePolicy::new().without_demand()).await?;
+		assert!(admitted.meets(&Demand::confidentiality().with_target(3)));
 
-		let opened = admitted.open(&policy(RulePolicy::without_demand(), KeyRing::default())).await?;
+		let opened = admitted
+			.open(&policy(RulePolicy::new().without_demand(), KeyRing::default()))
+			.await?;
 		assert_eq!(opened.bundle().extension_blocks().count(), 0);
 		assert_eq!(opened.verified(), []);
 		Ok(())
@@ -2098,7 +2268,7 @@ mod tests {
 	/// The admission verified the operation, and the opening has no key for it.
 	#[tokio::test]
 	async fn an_operation_that_left_meets_no_demand() -> Result<(), SecurityRefusal> {
-		let admitted = admit(DATA, &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD], RulePolicy::without_demand()).await?;
+		let admitted = admit(DATA, &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD], RulePolicy::new().without_demand()).await?;
 		let demanding = policy(encrypted_age(), KeyRing::default());
 		assert_eq!(
 			admitted.open(&demanding).await.err(),
@@ -2118,10 +2288,10 @@ mod tests {
 			Ok(())
 		}
 		cases {
-			under_no_key => (policy(RulePolicy::without_demand(), KeyRing::default()), &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD]),
-			under_no_context => (RulePolicy::without_demand(), &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD]),
+			under_no_key => (policy(RulePolicy::new().without_demand(), KeyRing::default()), &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD]),
+			under_no_context => (RulePolicy::new().without_demand(), &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD]),
 			and_is_a_signature => (
-				policy(RulePolicy::without_demand(), KeyRing::default()),
+				policy(RulePolicy::new().without_demand(), KeyRing::default()),
 				&[ENCRYPTED_BIB_OF_BOTH, GATEWAY_BCB_OF_BOTH, PAYLOAD],
 			),
 		}
@@ -2134,8 +2304,8 @@ mod tests {
 		let mut others = KeyRing::default();
 		others.add_confidentiality_key(source(), Destinations::Each, ConfidentialityKey::shared([0x5a; 32])?)?;
 
-		let admitted = admit(DATA, &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD], RulePolicy::without_demand()).await?;
-		let opened = admitted.open(&policy(RulePolicy::without_demand(), others)).await;
+		let admitted = admit(DATA, &[ENCRYPTED_AGE, BCB_OF_AGE, PAYLOAD], RulePolicy::new().without_demand()).await?;
+		let opened = admitted.open(&policy(RulePolicy::new().without_demand(), others)).await;
 		assert_eq!(opened.err(), Some(SecurityRefusal::FailedCheck));
 		Ok(())
 	}
@@ -2150,7 +2320,7 @@ mod tests {
 			keys.add_integrity_key(source(), Destinations::Each, IntegrityKey::shared(HMAC_KEY)?)?;
 			keys.add_confidentiality_key(gateway(), Destinations::Each, ConfidentialityKey::shared(GATEWAY_KEY)?)?;
 
-			let policy = policy(RulePolicy::without_demand(), keys);
+			let policy = policy(RulePolicy::new().without_demand(), keys);
 			let [bib, bcb] = signature;
 			let blocks = [bib, bcb, ENCRYPTED_AGE, BCB_OF_AGE, UNKNOWN, PAYLOAD];
 			let admitted = decode(raw_bundle(DATA, &blocks))?.admit(&policy, Arrival::Link).await?;
@@ -2182,7 +2352,7 @@ mod tests {
 		let mut keys = KeyRing::default();
 		keys.add_confidentiality_key(gateway(), Destinations::Each, ConfidentialityKey::shared(GATEWAY_KEY)?)?;
 
-		let policy = policy(RulePolicy::without_demand(), keys);
+		let policy = policy(RulePolicy::new().without_demand(), keys);
 		let blocks = [BCB_OF_AGE, ENCRYPTED_AGE, GATEWAY_BCB_OF_PAYLOAD, GATEWAY_CIPHERTEXT];
 
 		let admitted = decode(raw_bundle(DATA, &blocks))?.admit(&policy, Arrival::Link).await?;
@@ -2196,7 +2366,7 @@ mod tests {
 		async fn an_opened_signature_covers_two_blocks((bib, bcb): (RawBlock, RawBlock)) -> Result<(), SecurityRefusal> {
 			let opened = open(&[bib, bcb, GATEWAY_CIPHERTEXT_OF_AGE, GATEWAY_BCB_OF_AGE, PAYLOAD]).await?;
 			assert!(opened.meets(&Demand::integrity()));
-			assert!(opened.meets(&Demand::integrity().of_block(3)));
+			assert!(opened.meets(&Demand::integrity().with_target(3)));
 			assert_eq!(opened.bundle().birth().age(), Some(Duration::from_millis(300)));
 			Ok(())
 		}
@@ -2286,8 +2456,8 @@ mod tests {
 			Ok(())
 		}
 		cases {
-			under_no_key => policy(RulePolicy::without_demand(), KeyRing::default()),
-			under_no_context => RulePolicy::without_demand(),
+			under_no_key => policy(RulePolicy::new().without_demand(), KeyRing::default()),
+			under_no_context => RulePolicy::new().without_demand(),
 		}
 	}
 
@@ -2302,9 +2472,9 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_payload_opens_in_the_buffer_that_arrived() -> Result<(), SecurityRefusal> {
-		let admitted = admit(DATA, &[BCB_OF_PAYLOAD, CIPHERTEXT], RulePolicy::without_demand()).await?;
+		let admitted = admit(DATA, &[BCB_OF_PAYLOAD, CIPHERTEXT], RulePolicy::new().without_demand()).await?;
 		let address = admitted.bundle().payload().as_ptr();
-		let opened = admitted.open(&policy(RulePolicy::without_demand(), keys()?)).await?;
+		let opened = admitted.open(&policy(RulePolicy::new().without_demand(), keys()?)).await?;
 		assert_eq!(opened.bundle().payload().as_ptr(), address);
 		Ok(())
 	}

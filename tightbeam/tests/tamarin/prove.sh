@@ -144,6 +144,8 @@ FRAME=(
 	"control frame.spthy body_secret attack --defines=UNWRAPPED_KEY"
 	"control frame.spthy signer_sealed_for_receiver attack --defines=UNSIGNED_ENVELOPE"
 	"control frame.spthy signer_knew_body attack --defines=UNBOUND_SIGNER"
+	"control frame.spthy admitted_frame_was_signed_for_its_bundle attack --defines=UNBOUND_BUNDLE"
+	"control frame.spthy admitted_frame_was_signed_for_its_bundle attack --defines=ANY_SIGNER"
 )
 
 COLONY=(

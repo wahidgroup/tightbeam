@@ -8,11 +8,14 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use core::fmt;
 
 use crate::bundle::block::PAYLOAD_NUMBER;
-use crate::bundle::security::admission::Claim;
+use crate::bundle::security::admission::{Claim, ProofKind};
 use crate::bundle::security::{
 	ConfidentialityContext, ContextId, Coverage, IntegrityContext, SecurityRefusal, SecurityService, VerifiedOperation,
 };
 use crate::bundle::{Bundle, NodeId};
+
+#[cfg(feature = "signature")]
+use crate::crypto::x509::store::CertificateTrust;
 
 /// How a bundle came to this node.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -25,9 +28,12 @@ pub enum Arrival {
 
 /// A security operation that a bundle needs for its admission.
 ///
-/// Only an operation that this node verified meets a demand, and only one that
-/// binds its target to this bundle ([`Coverage::Bundle`]). A demand names the
-/// payload and the node of the bundle source by default.
+/// - A demand names the payload and the node of the bundle source by default.
+/// - Only an operation that this node verified meets it, and only one that
+///   binds its target to this bundle ([`Coverage::Bundle`]).
+/// - With the feature `signature`, a frame that the source signed for this
+///   bundle meets a demand for integrity too, and it alone meets
+///   [`Demand::signature`].
 ///
 /// # Examples
 ///
@@ -35,54 +41,79 @@ pub enum Arrival {
 /// use tightbeam::bundle::security::Demand;
 /// # use tightbeam::bundle::BundleRefusal;
 ///
-/// // The source signs or encrypts the payload.
+/// // The source proves the payload, under a shared key or a certificate.
 /// let from_source = Demand::integrity();
 ///
 /// // A gateway encrypts the payload on behalf of the source.
-/// let from_gateway = Demand::confidentiality().by("ipn:15.0".parse()?);
+/// let from_gateway = Demand::confidentiality().with_source("ipn:15.0".parse()?);
 /// # Ok::<(), BundleRefusal>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct Demand {
-	service: SecurityService,
+	proof: ProofKind,
 	target: u64,
 	source: Option<NodeId>,
 }
 
 impl Demand {
-	const fn of(service: SecurityService) -> Self {
-		Self { service, target: PAYLOAD_NUMBER, source: None }
+	const fn of(proof: ProofKind) -> Self {
+		Self { proof, target: PAYLOAD_NUMBER, source: None }
 	}
 
 	/// An operation that proves who made the target. An operation that encrypts
 	/// the target meets the demand too, because it authenticates the target.
 	pub const fn integrity() -> Self {
-		Self::of(SecurityService::Integrity)
+		Self::of(ProofKind::Integrity)
 	}
 
 	/// An operation that encrypts the target.
 	pub const fn confidentiality() -> Self {
-		Self::of(SecurityService::Confidentiality)
+		Self::of(ProofKind::Confidentiality)
 	}
 
-	/// Names the block `number` as the target, in place of the payload.
-	pub const fn of_block(mut self, number: u64) -> Self {
-		self.target = number;
+	/// The signature that the source made for this bundle under its
+	/// certificate.
+	///
+	/// A frame of [`BundleBuilder::with_frame`] meets the demand when it
+	/// verifies under [`SecurityPolicy::frame_trust`]. No operation of a
+	/// security block does, because each holder of a shared key can make one. A
+	/// demand for another block or another node refuses each bundle.
+	///
+	/// # Examples
+	///
+	/// ```
+	/// use tightbeam::bundle::security::{Demand, RulePolicy};
+	///
+	/// // The source signs its frame, and encrypts it.
+	/// let policy = RulePolicy::new()
+	///     .with_demand(Demand::confidentiality())
+	///     .with_demand(Demand::signature());
+	/// ```
+	///
+	/// [`BundleBuilder::with_frame`]: crate::bundle::BundleBuilder::with_frame
+	#[cfg(feature = "signature")]
+	pub const fn signature() -> Self {
+		Self::of(ProofKind::Signature)
+	}
+
+	/// Names the block `target`, in place of the payload.
+	pub const fn with_target(mut self, target: u64) -> Self {
+		self.target = target;
 		self
 	}
 
 	/// Names the node that adds the operation, in place of the node of the
 	/// bundle source.
-	pub fn by(mut self, node: NodeId) -> Self {
-		self.source = Some(node);
+	pub fn with_source(mut self, source: NodeId) -> Self {
+		self.source = Some(source);
 		self
 	}
 
-	/// The service that the bundle needs.
+	/// The service that the bundle needs. A signature gives integrity.
 	#[must_use]
 	pub const fn service(&self) -> SecurityService {
-		self.service
+		self.proof.service()
 	}
 
 	/// The number of the block that needs the service.
@@ -91,15 +122,14 @@ impl Demand {
 		self.target
 	}
 
-	/// Whether the demand is for the operation of `claim` in a bundle from the
-	/// node `sender`. A bundle with no source has no `sender`, so only a demand
-	/// that names a node is for one of its operations.
-	fn is_for(&self, sender: Option<&NodeId>, claim: &Claim) -> bool {
-		let has_service = match self.service {
-			SecurityService::Integrity => true,
-			SecurityService::Confidentiality => claim.service == SecurityService::Confidentiality,
-		};
-		has_service && claim.target == self.target && self.source.as_ref().or(sender) == Some(&claim.source)
+	/// Whether the demand is for the proof of `claim` in a bundle from the node
+	/// `sender`. Each kind of proof gives integrity.
+	///
+	/// A bundle with no source has no `sender`, so only a demand that names a
+	/// node is for one of its operations.
+	pub(super) fn is_for(&self, sender: Option<&NodeId>, claim: &Claim) -> bool {
+		let is_proof = self.proof == ProofKind::Integrity || self.proof == claim.kind;
+		is_proof && claim.target == self.target && self.source.as_ref().or(sender) == Some(&claim.source)
 	}
 
 	/// Whether one of the operations `verified`, of a bundle from the node
@@ -111,12 +141,12 @@ impl Demand {
 	}
 
 	/// Why a bundle from the node `sender` that does not meet the demand is
-	/// refused. `unchecked` gives the operations of the bundle that this node
-	/// has no context or no key for.
+	/// refused. `unchecked` gives the claims of the bundle that this node
+	/// cannot check.
 	pub(super) fn refusal(&self, sender: Option<&NodeId>, unchecked: &[Claim]) -> SecurityRefusal {
 		match unchecked.iter().find(|claim| self.is_for(sender, claim)) {
 			Some(claim) => claim.unchecked(),
-			None => SecurityRefusal::MissingOperation { service: self.service, target: self.target },
+			None => SecurityRefusal::MissingOperation { service: self.service(), target: self.target },
 		}
 	}
 }
@@ -183,10 +213,24 @@ pub trait SecurityPolicy: Send + Sync {
 	/// The confidentiality context `id`, or `None` when this node does not have
 	/// it.
 	fn confidentiality_context(&self, id: ContextId) -> Option<&dyn ConfidentialityContext>;
+
+	/// The trust that names the certificate of each source which signs a frame
+	/// for its bundle, or `None` when this node has none.
+	///
+	/// The certificate must name the node of the bundle source in an other name
+	/// of the form [`BUNDLE_EID`](crate::oids::BUNDLE_EID). A trust that
+	/// admits a certificate therefore lets its holder send as that node.
+	#[cfg(feature = "signature")]
+	fn frame_trust(&self) -> Option<&dyn CertificateTrust> {
+		None
+	}
 }
 
 /// A [`SecurityPolicy`] with the same demands for each bundle, apart from the
 /// sources that have demands of their own.
+///
+/// A bundle must meet each demand. A new policy demands a proof of the source,
+/// [`Demand::integrity`], until a call sets its demands.
 ///
 /// # Examples
 ///
@@ -202,7 +246,8 @@ pub trait SecurityPolicy: Send + Sync {
 /// keys.add_confidentiality_key("ipn:10.0".parse()?, Destinations::Each, key)?;
 ///
 /// // Only bundles that a node of the key ring encrypted.
-/// let policy = RulePolicy::new(Demand::confidentiality())
+/// let policy = RulePolicy::new()
+///     .with_demand(Demand::confidentiality())
 ///     .with_confidentiality_context(BcbAesGcm::new(Arc::new(keys)));
 /// # Ok::<(), SecurityRefusal>(())
 /// ```
@@ -210,39 +255,50 @@ pub trait SecurityPolicy: Send + Sync {
 /// # Key changes
 ///
 /// A clone shares the contexts and keeps the demands. A node that changes a key
-/// replaces the context of that key in a clone, and one that calls
-/// [`KeyRing::remove_source`] replaces both contexts.
+/// replaces the context of that key in a clone. One that bars a node with
+/// [`KeyRing::remove_source`] replaces both contexts, and the trust for frames.
 ///
 /// [`KeyRing::remove_source`]: crate::bundle::security::KeyRing::remove_source
 #[derive(Clone)]
 #[must_use]
 pub struct RulePolicy {
-	common: Vec<Demand>,
+	/// `None` until a call sets the demands.
+	common: Option<Vec<Demand>>,
 	by_source: BTreeMap<NodeId, Vec<Demand>>,
 	integrity: BTreeMap<ContextId, Arc<dyn IntegrityContext>>,
 	confidentiality: BTreeMap<ContextId, Arc<dyn ConfidentialityContext>>,
+	#[cfg(feature = "signature")]
+	frame_trust: Option<Arc<dyn CertificateTrust>>,
 }
 
 impl RulePolicy {
-	/// A policy with `demand` for each bundle, and with no security context.
-	pub fn new(demand: Demand) -> Self {
-		Self::without_demand().demanding(demand)
-	}
+	/// What a policy demands until a call sets its demands.
+	const DEFAULT_DEMANDS: &'static [Demand] = &[Demand::integrity()];
 
-	/// A policy that takes a bundle with no proof, such as the one of a relay
-	/// that has no key.
-	pub const fn without_demand() -> Self {
+	/// A policy that demands a proof of the source from each bundle, and that
+	/// has no security context.
+	pub const fn new() -> Self {
 		Self {
-			common: Vec::new(),
+			common: None,
 			by_source: BTreeMap::new(),
 			integrity: BTreeMap::new(),
 			confidentiality: BTreeMap::new(),
+			#[cfg(feature = "signature")]
+			frame_trust: None,
 		}
 	}
 
-	/// Adds a demand for each bundle whose source has no demand of its own.
-	pub fn demanding(mut self, demand: Demand) -> Self {
-		self.common.push(demand);
+	/// Adds a demand for each bundle whose source has no demand of its own. The
+	/// first call replaces the demand of a new policy.
+	pub fn with_demand(mut self, demand: Demand) -> Self {
+		self.common.get_or_insert_default().push(demand);
+		self
+	}
+
+	/// Takes a bundle with no proof, as a relay that has no key does. The
+	/// demands of [`RulePolicy::with_source_demand`] stay.
+	pub fn without_demand(mut self) -> Self {
+		self.common = Some(Vec::new());
 		self
 	}
 
@@ -251,7 +307,7 @@ impl RulePolicy {
 	/// second demand.
 	///
 	/// Another node can claim this source, and only `demand` refuses it then.
-	pub fn for_source(mut self, node: NodeId, demand: Demand) -> Self {
+	pub fn with_source_demand(mut self, node: NodeId, demand: Demand) -> Self {
 		self.by_source.entry(node).or_default().push(demand);
 		self
 	}
@@ -268,12 +324,31 @@ impl RulePolicy {
 		self.confidentiality.insert(context.id(), Arc::new(context));
 		self
 	}
+
+	/// Checks each frame that its source signed for the bundle under `trust`,
+	/// in place of an earlier one. [`Demand::signature`] demands such a frame.
+	#[cfg(feature = "signature")]
+	pub fn with_frame_trust(mut self, trust: Arc<dyn CertificateTrust>) -> Self {
+		self.frame_trust = Some(trust);
+		self
+	}
+
+	/// The demands for a bundle whose source has none of its own.
+	fn common(&self) -> &[Demand] {
+		self.common.as_deref().unwrap_or(Self::DEFAULT_DEMANDS)
+	}
+}
+
+impl Default for RulePolicy {
+	fn default() -> Self {
+		Self::new()
+	}
 }
 
 impl SecurityPolicy for RulePolicy {
 	fn demands(&self, bundle: &Bundle, _arrival: &Arrival) -> Cow<'_, [Demand]> {
 		let of_source = bundle.source().node().and_then(|node| self.by_source.get(&node));
-		Cow::Borrowed(of_source.unwrap_or(&self.common))
+		Cow::Borrowed(of_source.map_or_else(|| self.common(), Vec::as_slice))
 	}
 
 	fn integrity_context(&self, id: ContextId) -> Option<&dyn IntegrityContext> {
@@ -283,19 +358,28 @@ impl SecurityPolicy for RulePolicy {
 	fn confidentiality_context(&self, id: ContextId) -> Option<&dyn ConfidentialityContext> {
 		self.confidentiality.get(&id).map(|context| &**context)
 	}
+
+	#[cfg(feature = "signature")]
+	fn frame_trust(&self) -> Option<&dyn CertificateTrust> {
+		self.frame_trust.as_deref()
+	}
 }
 
-/// Shows the demands, and the identifier of each context.
+/// Shows the demands, the identifier of each context, and whether the policy
+/// has a trust for frames.
 impl fmt::Debug for RulePolicy {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		let integrity: Vec<&ContextId> = self.integrity.keys().collect();
 		let confidentiality: Vec<&ContextId> = self.confidentiality.keys().collect();
-		f.debug_struct("RulePolicy")
-			.field("common", &self.common)
+		let mut shown = f.debug_struct("RulePolicy");
+		shown
+			.field("common", &self.common())
 			.field("by_source", &self.by_source)
 			.field("integrity", &integrity)
-			.field("confidentiality", &confidentiality)
-			.finish()
+			.field("confidentiality", &confidentiality);
+		#[cfg(feature = "signature")]
+		shown.field("has_frame_trust", &self.frame_trust.is_some());
+		shown.finish()
 	}
 }
 
@@ -314,7 +398,44 @@ mod tests {
 
 	/// A demand for encryption, and another one for the bundles of [`source`].
 	fn with_a_source() -> RulePolicy {
-		RulePolicy::new(Demand::confidentiality()).for_source(source(), Demand::integrity())
+		RulePolicy::new()
+			.with_demand(Demand::confidentiality())
+			.with_source_demand(source(), Demand::integrity())
+	}
+
+	tb_cases! {
+		fn each_call_sets_the_common_demands(
+			(policy, demands): (RulePolicy, &[Demand])
+		) -> Result<(), SecurityRefusal> {
+			let bundle = decode(raw_bundle(ANOTHER, &[RawBlock::PAYLOAD]))?;
+			assert_eq!(&*policy.demands(&bundle, &Arrival::Link), demands);
+			Ok(())
+		}
+		cases {
+			of_a_new_policy => (RulePolicy::new(), &[Demand::integrity()]),
+			of_a_default_policy => (RulePolicy::default(), &[Demand::integrity()]),
+			of_a_new_policy_with_a_source_demand => (
+				RulePolicy::new().with_source_demand(source(), Demand::confidentiality()),
+				&[Demand::integrity()],
+			),
+			with_one_demand => (
+				RulePolicy::new().with_demand(Demand::confidentiality()),
+				&[Demand::confidentiality()],
+			),
+			with_two_demands => (
+				RulePolicy::new().with_demand(Demand::confidentiality()).with_demand(Demand::integrity()),
+				&[Demand::confidentiality(), Demand::integrity()],
+			),
+			without_demand => (RulePolicy::new().without_demand(), &[]),
+			without_demand_after_one => (
+				RulePolicy::new().with_demand(Demand::confidentiality()).without_demand(),
+				&[],
+			),
+			with_a_demand_after_none => (
+				RulePolicy::new().without_demand().with_demand(Demand::confidentiality()),
+				&[Demand::confidentiality()],
+			),
+		}
 	}
 
 	tb_cases! {
@@ -326,17 +447,16 @@ mod tests {
 			Ok(())
 		}
 		cases {
-			and_a_policy_without_demand_has_none => (RawPrimary::DATA, RulePolicy::without_demand(), &[]),
-			and_each_common_demand_joins => (
-				RawPrimary::DATA,
-				RulePolicy::new(Demand::confidentiality()).demanding(Demand::integrity()),
-				&[Demand::confidentiality(), Demand::integrity()],
-			),
 			and_its_bundle_has_its_own => (RawPrimary::DATA, with_a_source(), &[Demand::integrity()]),
 			and_two_calls_for_it_join => (
 				RawPrimary::DATA,
-				with_a_source().for_source(source(), Demand::integrity().of_block(0)),
-				&[Demand::integrity(), Demand::integrity().of_block(0)],
+				with_a_source().with_source_demand(source(), Demand::integrity().with_target(0)),
+				&[Demand::integrity(), Demand::integrity().with_target(0)],
+			),
+			and_a_policy_without_demand_keeps_them => (
+				RawPrimary::DATA,
+				with_a_source().without_demand(),
+				&[Demand::integrity()],
 			),
 			and_another_source_has_the_common_ones => (ANOTHER, with_a_source(), &[Demand::confidentiality()]),
 			and_an_anonymous_bundle_has_the_common_ones => (
@@ -359,15 +479,18 @@ mod tests {
 
 	#[test]
 	fn a_demand_gives_its_service_and_its_target() {
-		let demand = Demand::confidentiality().of_block(9);
+		let demand = Demand::confidentiality().with_target(9);
 		assert_eq!(demand.service(), SecurityService::Confidentiality);
 		assert_eq!(demand.target(), 9);
 		assert_eq!(Demand::integrity().target(), 1);
+
+		#[cfg(feature = "signature")]
+		assert_eq!(Demand::signature().service(), SecurityService::Integrity);
 	}
 
 	#[test]
 	fn a_policy_gives_its_contexts_by_their_identifiers() -> Result<(), SecurityRefusal> {
-		let policy = policy(RulePolicy::without_demand(), keys()?);
+		let policy = policy(RulePolicy::new().without_demand(), keys()?);
 		let integrity = policy.integrity_context(ContextId::BIB_HMAC_SHA2).map(IntegrityContext::id);
 		let confidentiality = policy
 			.confidentiality_context(ContextId::BCB_AES_GCM)
@@ -383,7 +506,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_context_replaces_one_with_the_same_identifier() -> Result<(), SecurityRefusal> {
 		let keys: Arc<dyn ContextKeys> = Arc::new(keys()?);
-		let policy = policy(RulePolicy::without_demand(), KeyRing::default())
+		let policy = policy(RulePolicy::new().without_demand(), KeyRing::default())
 			.with_integrity_context(BibHmacSha2::new(Arc::clone(&keys)))
 			.with_confidentiality_context(BcbAesGcm::new(keys));
 
@@ -412,10 +535,10 @@ mod tests {
 
 	#[test]
 	fn the_debug_text_of_a_policy_has_its_demands_and_contexts() -> Result<(), SecurityRefusal> {
-		let with_sources = with_a_source().for_source(gateway(), Demand::integrity().of_block(9));
+		let with_sources = with_a_source().with_source_demand(gateway(), Demand::integrity().with_target(9));
 		let text = format!("{:?}", policy(with_sources, keys()?));
-		assert!(text.contains("common: [Demand { service: Confidentiality, target: 1"));
-		assert!(text.contains("Demand { service: Integrity, target: 9"));
+		assert!(text.contains("common: [Demand { proof: Confidentiality, target: 1"));
+		assert!(text.contains("Demand { proof: Integrity, target: 9"));
 		assert!(text.contains("integrity: [ContextId(1)], confidentiality: [ContextId(2)]"));
 		Ok(())
 	}

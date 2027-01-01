@@ -66,14 +66,14 @@ mod sign {
 	use crate::crypto::hash::Digest;
 	use crate::crypto::policy::Secp256k1Policy;
 	use crate::crypto::sign::ecdsa::Secp256k1Signature;
-	use crate::crypto::sign::{Signed, SignerError, SigningIdentity};
+	use crate::crypto::sign::{Signed, SignedContent, SignerError, SigningIdentity};
 	use crate::crypto::x509::{ErasedSigning, PeerCertificate};
 	use crate::der::asn1::{ObjectIdentifier, OctetString};
 	use crate::der::oid::AssociatedOid;
 	use crate::der::{Decode, Encode};
 	use crate::error::ReceivedExpectedError;
 	use crate::oids::{ATTR_CMS_ALGORITHM_PROTECTION, ATTR_CONTENT_TYPE, ATTR_MESSAGE_DIGEST, DATA};
-	use crate::oids::{HASH_SHA3_256, HASH_SHA3_512};
+	use crate::oids::{FRAME_BUNDLE, HASH_SHA3_256, HASH_SHA3_512, RECEIPT_ROLE};
 	use crate::runtime::rt;
 	use crate::spki::AlgorithmIdentifierOwned;
 	use crate::testing::fixtures::SignedNote;
@@ -207,6 +207,46 @@ mod sign {
 		let identity = TestIdentity::insecure_fixed();
 		let built = rt::block_on(builder.build_and_sign_with_provider(&identity));
 		assert!(built.is_ok());
+	}
+
+	/// A frame that its signer names a bundle for verifies apart from that
+	/// bundle too, so an application keeps the frame alone as its proof.
+	#[test]
+	fn a_frame_that_names_a_bundle_verifies_on_its_own() -> TestResult {
+		let identity = TestIdentity::insecure_fixed();
+		let mut frame = TestFrame::v1(None, Some("test-sign"));
+		rt::block_on(frame.sign_for(&identity, Some(b"header")))?;
+
+		let named = TestAttributes::value(signer_info(&frame), FRAME_BUNDLE).decode_as::<OctetString>()?;
+		assert_eq!(named.as_bytes(), Sha3_256::digest(b"header").as_slice());
+
+		let arrived = Frame::from_der(&frame.to_der()?)?;
+		assert_eq!(arrived, frame);
+		arrived.verify(&fixed_signer())?;
+		arrived.verify_under(identity.signing_certificate(), &Secp256k1Policy::default())?;
+		Ok(())
+	}
+
+	/// The one signed attribute that a frame can have beside the required ones
+	/// names a bundle.
+	#[test]
+	fn a_frame_with_another_signed_attribute_is_refused() -> TestResult {
+		let identity = TestIdentity::insecure_fixed();
+		let mut frame = TestFrame::v1(None, Some("test-sign"));
+		let tbs = frame.to_tbs()?;
+		let content = SignedContent::data(&tbs).with_digested(RECEIPT_ROLE, [b"header".as_slice()]);
+		frame.attach_signer_info(rt::block_on(identity.sign(content))?)?;
+
+		let refused = [
+			frame.verify(&fixed_signer()).err(),
+			frame
+				.verify_under(identity.signing_certificate(), &Secp256k1Policy::default())
+				.err(),
+		];
+		let is_attribute =
+			|refusal: &Option<_>| matches!(refusal, Some(TightBeamError::Signer(SignerError::SignedAttributes)));
+		assert!(refused.iter().all(is_attribute));
+		Ok(())
 	}
 
 	/// The builder signs the frame's TBS encoding as `id-data` content.

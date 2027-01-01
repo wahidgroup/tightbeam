@@ -120,8 +120,14 @@ pub trait VerificationPolicy: Send + Sync + Debug {
 	///
 	/// # Errors
 	///
-	/// - [`CertificateValidationError`] -- the algorithm is unsupported, or
-	///   the key, the signature, or the verification fails.
+	/// - [`CertificateValidationError::UnsupportedAlgorithm`] -- the policy does not have the algorithm.
+	/// - [`CertificateValidationError::SpkiError`] or
+	///   [`CertificateValidationError::PublicKeyError`] -- the policy cannot read `public_key`.
+	/// - Each other [`CertificateValidationError`] -- the signature or the verification fails.
+	///
+	/// No check ran for the first three, and a bundle admission counts none of
+	/// them as a failed check. A policy MUST NOT return them for a signature
+	/// that fails.
 	///
 	/// [`CanonicalKey`]: crate::crypto::x509::CanonicalKey
 	fn verify_signature(
@@ -148,6 +154,28 @@ pub trait VerificationPolicy: Send + Sync + Debug {
 		digest_oid: &ObjectIdentifier,
 		content: &[u8],
 	) -> Result<Vec<u8>, CertificateValidationError>;
+
+	/// Digest `parts`, one after the other, as [`Self::digest`] digests their
+	/// concatenation.
+	///
+	/// The default copies two parts or more into one buffer. A policy whose
+	/// hash takes its input in steps overrides it, so a large content stays in
+	/// place.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::digest`].
+	fn digest_parts(
+		&self,
+		signature_oid: &ObjectIdentifier,
+		digest_oid: &ObjectIdentifier,
+		parts: &[&[u8]],
+	) -> Result<Vec<u8>, CertificateValidationError> {
+		match parts {
+			[whole] => self.digest(signature_oid, digest_oid, whole),
+			parts => self.digest(signature_oid, digest_oid, &parts.concat()),
+		}
+	}
 }
 
 // ============================================================================
@@ -240,15 +268,24 @@ where
 		Ok(VerifiedSignature::verify::<P::Signature, _>(&verifier, prehash, signature)?)
 	}
 
-	/// The policy holds one pair: its signature algorithm and the digest that
-	/// algorithm names.
 	fn digest(
 		&self,
 		signature_oid: &ObjectIdentifier,
 		digest_oid: &ObjectIdentifier,
 		content: &[u8],
 	) -> Result<Vec<u8>, CertificateValidationError> {
-		use crate::crypto::hash::Digest;
+		self.digest_parts(signature_oid, digest_oid, &[content])
+	}
+
+	/// The policy holds one pair: its signature algorithm and the digest that
+	/// algorithm names. It hashes each part in place.
+	fn digest_parts(
+		&self,
+		signature_oid: &ObjectIdentifier,
+		digest_oid: &ObjectIdentifier,
+		parts: &[&[u8]],
+	) -> Result<Vec<u8>, CertificateValidationError> {
+		use crate::crypto::hash::DigestParts;
 		use crate::crypto::sign::SignatureAlgorithmIdentifier;
 		use crate::der::oid::AssociatedOid;
 
@@ -261,7 +298,7 @@ where
 			return Err(CertificateValidationError::UnsupportedAlgorithm(*digest_oid));
 		}
 
-		Ok(SignatureDigest::<P>::digest(content).to_vec())
+		Ok(SignatureDigest::<P>::digest_parts(parts).to_vec())
 	}
 }
 
@@ -320,6 +357,58 @@ mod tests {
 		let spki = key.tbs_certificate.subject_public_key_info.owned_to_ref();
 		let content = TestKey::HIGH_S_CONTENT;
 		Secp256k1Policy::default().verify_signature(&SIGNER_ECDSA_WITH_SHA3_256, spki, content, signature.as_bytes())
+	}
+
+	/// The house policy with the default digest of parts, as an outside policy
+	/// that overrides nothing has it.
+	#[derive(Debug, Default)]
+	struct JoiningPolicy(Secp256k1Policy);
+
+	impl VerificationPolicy for JoiningPolicy {
+		fn verify_signature(
+			&self,
+			algorithm: &ObjectIdentifier,
+			key: SubjectPublicKeyInfoRef<'_>,
+			message: &[u8],
+			signature: &[u8],
+		) -> Result<VerifiedSignature, CertificateValidationError> {
+			self.0.verify_signature(algorithm, key, message, signature)
+		}
+
+		fn digest(
+			&self,
+			signature_oid: &ObjectIdentifier,
+			digest_oid: &ObjectIdentifier,
+			content: &[u8],
+		) -> Result<Vec<u8>, CertificateValidationError> {
+			self.0.digest(signature_oid, digest_oid, content)
+		}
+	}
+
+	crate::tb_cases! {
+		fn parts_digest_as_their_concatenation(
+			(policy, parts): (Box<dyn VerificationPolicy>, &[&[u8]])
+		) -> TestResult {
+			let (signature, digest) = (SIGNER_ECDSA_WITH_SHA3_256, HASH_SHA3_256);
+			let whole = Sha3_256::digest(parts.concat()).to_vec();
+			assert_eq!(policy.digest_parts(&signature, &digest, parts)?, whole);
+			assert_eq!(policy.digest(&signature, &digest, &parts.concat())?, whole);
+			Ok(())
+		}
+		cases {
+			of_no_part => (Box::new(Secp256k1Policy::default()), &[]),
+			of_one_part => (Box::new(Secp256k1Policy::default()), &[b"content"]),
+			of_several_parts => (
+				Box::new(Secp256k1Policy::default()),
+				&[b"head", b"", b"body", b"tail"],
+			),
+			of_no_part_that_a_policy_joins => (Box::new(JoiningPolicy::default()), &[]),
+			of_one_part_that_a_policy_joins => (Box::new(JoiningPolicy::default()), &[b"content"]),
+			of_several_parts_that_a_policy_joins => (
+				Box::new(JoiningPolicy::default()),
+				&[b"head", b"", b"body", b"tail"],
+			),
+		}
 	}
 
 	/// Interop: a signature from the `ecdsa` crate's own prehash signer over

@@ -262,7 +262,7 @@ tightbeam implements high-fidelity information transmission through the followin
 - **INTEGRITY**: Message Integrity (MI) and Frame Integrity (FI) ([§5.7.3 Integrity Semantics](#573-integrity-semantics-order-of-operations)).
 - **CONFIDENTIALITY**: A Frame MAY protect the body with AEAD encryption ([§5.7.3](#573-integrity-semantics-order-of-operations)).
 - **PRIORITY**: A Frame MAY carry one of six `MessagePriority` levels ([§5.1 Enumerated Types](#51-enumerated-types)).
-- **LIFETIME**: A Frame MAY carry a 64-bit TTL in `lifetime` ([§4.3 Metadata Specification](#43-metadata-specification)).
+- **LIFETIME**: A Frame MAY carry a 64-bit TTL in `lifetime`, in seconds ([§4.3 Metadata Specification](#43-metadata-specification)). In a bundle, the time starts when the bundle is created ([§8.9 Delay-Tolerant Bundles](#89-delay-tolerant-bundles)). In a gossip rumor, the field holds the reach ([Colony Gossip](#colony-gossip)).
 - **STATE**: Previous Frame chaining links snapshots across time ([§5.7.4 Previous Frame Chaining](#574-previous-frame-chaining)).
 - **MATRIX**: Matrix carries dense application control state ([§5.8 What is the Matrix?](#58-what-is-the-matrix)).
 - **NONREPUDIATION**: A signature MAY bind a signed Frame ([§5.7.5 Nonrepudiation Coverage and Binding](#575-nonrepudiation-coverage-and-binding)).
@@ -684,17 +684,19 @@ Any change to those fields invalidates the signature. The resulting binding is t
 
 The `SignerInfo` signs those bytes as CMS content of type `id-data` ([RFC 5652][rfc5652] §5.4). Every field has one value:
 
-| Field             | Value                                                                                                                            |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `version`         | 3 when `sid` is a `subjectKeyIdentifier`, 1 when it is an `issuerAndSerialNumber` (RFC 5652 §5.3)                                |
-| `sid`             | The subjectKeyIdentifier extension of the signer certificate, or its issuer and serial number when it carries none               |
-| `digestAlgorithm` | The digest the signature algorithm names ([RFC 5753][rfc5753] §2.1.1), so the signature type fixes both                          |
-| `signedAttrs`     | Exactly three: content type `id-data`, the message digest of the bytes above, and `CMSAlgorithmProtection` ([RFC 6211][rfc6211]) |
-| `signature`       | The DER `ECDSA-Sig-Value` ([RFC 3279][rfc3279] §2.2.3) over the digest of the DER signed attributes, with `s` in the low half    |
+| Field             | Value                                                                                                                         |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `version`         | 3 when `sid` is a `subjectKeyIdentifier`, 1 when it is an `issuerAndSerialNumber` (RFC 5652 §5.3)                             |
+| `sid`             | The subjectKeyIdentifier extension of the signer certificate, or its issuer and serial number when it carries none            |
+| `digestAlgorithm` | The digest the signature algorithm names ([RFC 5753][rfc5753] §2.1.1), so the signature type fixes both                       |
+| `signedAttrs`     | Content type `id-data`, the message digest of the bytes above, and `CMSAlgorithmProtection` ([RFC 6211][rfc6211])             |
+| `signature`       | The DER `ECDSA-Sig-Value` ([RFC 3279][rfc3279] §2.2.3) over the digest of the DER signed attributes, with `s` in the low half |
 
 - A signer brings every value a key or a key provider returns to that DER low-`s` form before it attaches it, and refuses a value that is not DER.
-- A verifier MUST refuse a raw `r‖s` signature, a digest the signature algorithm does not name, a missing or extra signed attribute, an algorithm protection that names other algorithms, and a version that breaks the `sid` rule.
-- A verifier MUST accept a DER signature whose `s` is in the high half, because ECDSA verifies both values ([SEC 1][secg-sec1] v2.0 §4.1.4). It normalizes `s` to the low half before it verifies.
+- A Frame that is signed for the bundle that carries it ([§8.9](#89-delay-tolerant-bundles)) has one more signed attribute, under `1.3.6.1.4.1.64586.1.31`. Its one value is an OCTET STRING: the digest of [the header of that bundle](docs/bundle-security.md#what-the-signature-covers) under `digestAlgorithm`. A verifier that reads the Frame alone MUST accept the attribute.
+- A verifier that reads the Frame alone MUST refuse a raw `r‖s` signature, a digest the signature algorithm does not name, a missing signed attribute, each further signed attribute, an algorithm protection that names other algorithms, and a version that breaks the `sid` rule.
+- A node that checks a Frame for its bundle MUST take no proof from a Frame that breaks the rule above. It also MUST take none from a Frame with an unsigned attribute, a `sid` in another form than the table gives, or an `s` in the high half.
+- A verifier that reads the Frame alone MUST accept a DER signature whose `s` is in the high half, because ECDSA verifies both values ([SEC 1][secg-sec1] v2.0 §4.1.4). It normalizes `s` to the low half before it verifies.
 - The signature in that low-`s` form is the replay key of every ledger: the hive command guard, the gateway registration guard, and the gossip digest and journal. A capture with `s` flipped to `n - s` therefore finds the slot its original spent.
 - A key that signs in place travels beside its certificate. The key is checked against the certificate when the two are paired, and the `sid` is read from the certificate ([§7.3](#73-cryptographic-key-management)).
 
@@ -2834,7 +2836,8 @@ The `bundle` feature is the codec of these bundles. The `bpsec` feature adds Bun
 - A node refuses each bundle that breaks a format rule of RFC 9171 § 4 or RFC 9172 § 3 in the fields that it reads.
 - A node that sends a bundle on keeps the octets of its addresses and its lifetime. It also keeps the octets of the payload, unless it encrypts or decrypts it.
 - A Frame that is signed or encrypted keeps that protection from its source to its destination.
-- With `bpsec`, the policy of a node decides which bundles it admits. Only an operation that the node verified, and that binds its target to the bundle, meets a demand of that policy.
+- With `bpsec`, a source can sign a Frame and its bundle with one signature. The signature proves the source when the certificate of the signer names the node of the source ([RFC 9174][rfc9174] § 4.4.1). The bundle then has the lifetime of the Frame.
+- With `bpsec`, the policy of a node decides which bundles it admits. Only a signature or an operation that the node verified, and that binds its target to the bundle, meets a demand of that policy. A demand for a signature takes a signed Frame alone, because each holder of a shared key can protect a bundle in the name of its source.
 - Without `bpsec`, each field of a bundle is an unproven claim.
 
 ## 9. Network Theory
@@ -7558,6 +7561,7 @@ tb_scenario! {
 - [RFC 8439][rfc8439]: ChaCha20 and Poly1305 for IETF Protocols
 - [RFC 9171][rfc9171]: Bundle Protocol Version 7
 - [RFC 9172][rfc9172]: Bundle Protocol Security (BPSec)
+- [RFC 9174][rfc9174]: Delay-Tolerant Networking TCP Convergence-Layer Protocol Version 4
 - [RFC 9180][rfc9180]: Hybrid Public Key Encryption
 - [RFC 9629][rfc9629]: Using Key Encapsulation Mechanism (KEM) Algorithms in the Cryptographic Message Syntax (CMS)
 - [RFC 9688][rfc9688]: Use of the SHA3 One-Way Hash Functions in the Cryptographic Message Syntax (CMS)
@@ -7678,6 +7682,7 @@ The official tightbeam extensions live in [tightbeam-ext](https://github.com/wah
 [rfc9113-8.1]: https://datatracker.ietf.org/doc/html/rfc9113#section-8.1
 [rfc9171]: https://datatracker.ietf.org/doc/html/rfc9171
 [rfc9172]: https://datatracker.ietf.org/doc/html/rfc9172
+[rfc9174]: https://datatracker.ietf.org/doc/html/rfc9174
 [rfc9180]: https://datatracker.ietf.org/doc/html/rfc9180
 [rfc9629]: https://datatracker.ietf.org/doc/html/rfc9629
 [rfc9688]: https://datatracker.ietf.org/doc/html/rfc9688

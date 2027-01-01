@@ -9,6 +9,9 @@
 //! - The message digest of the content (RFC 5652 §11.2).
 //! - The algorithm protection of RFC 6211, which binds the digest and signature algorithms.
 //! - The attributes of the caller's profile, such as the role of a receipt signer.
+//!   One of them can be the digest of other octets under the digest of the signature.
+//!
+//! The content can lie in several parts, and each digest reads them in place.
 //!
 //! ## Identifier and version
 //!
@@ -42,7 +45,7 @@ use crate::cms::signed_data::{
 	UnsignedAttributes,
 };
 use crate::crypto::cms::AttributesExt;
-use crate::crypto::hash::{Digest, DigestWriter};
+use crate::crypto::hash::{Digest, DigestParts, DigestWriter};
 use crate::crypto::policy::{CanonicalForm, ProviderPolicy, VerificationPolicy, VerifiedSignature};
 use crate::crypto::profiles::SigningProvider;
 use crate::crypto::sign::{
@@ -204,19 +207,65 @@ impl<'a> RequiredValues<'a> {
 /// The content one `SignerInfo` signs: its type, its octets, and the signed
 /// attributes the caller's profile adds.
 ///
-/// A signer takes the content by value, so each attribute moves into the
-/// signed set.
+/// The octets lie in one part or in several, which the signature covers one
+/// after the other. A signer takes the content by value, so each attribute
+/// moves into the signed set.
 #[derive(Clone, Debug)]
 pub struct SignedContent<'a> {
 	content_type: ObjectIdentifier,
-	content: &'a [u8],
+	parts: Vec<&'a [u8]>,
 	attributes: Vec<Attribute>,
+	digested: Vec<DigestedValue<'a>>,
+	/// The attribute that an arrived set can hold beside the required ones and
+	/// those of the profile.
+	tolerated: Option<ObjectIdentifier>,
+}
+
+/// A signed attribute whose value is the digest of octets, under the digest
+/// algorithm of the signature.
+#[derive(Clone, Debug)]
+struct DigestedValue<'a> {
+	oid: ObjectIdentifier,
+	parts: Vec<&'a [u8]>,
 }
 
 impl<'a> SignedContent<'a> {
 	/// Content of `content_type`, to which a profile adds its attributes.
 	pub fn new(content_type: ObjectIdentifier, content: &'a (impl AsRef<[u8]> + ?Sized)) -> Self {
-		Self { content_type, content: content.as_ref(), attributes: Vec::new() }
+		Self::of_parts(content_type, [content.as_ref()])
+	}
+
+	/// Content of `content_type` whose octets are `parts`, one after the other.
+	/// The signature is the one over their concatenation, and no part is
+	/// copied.
+	///
+	/// # Examples
+	///
+	/// ```
+	/// use tightbeam::crypto::sign::ecdsa::Secp256k1Signature;
+	/// use tightbeam::crypto::sign::{CertifiedKey, CmsSigner, SignedContent};
+	/// use tightbeam::oids::DATA;
+	/// use tightbeam::testing::{TestCertificate, TestKey};
+	///
+	/// let key = TestKey::insecure_fixed_signing();
+	/// let verifier = *key.verifying_key();
+	/// let signer = CertifiedKey::new(&TestCertificate::self_signed(&key), key)?;
+	///
+	/// let parts = SignedContent::of_parts(DATA, [b"head".as_slice(), b"body"]);
+	/// let signer_info = CmsSigner::sign_with::<Secp256k1Signature, _>(&signer, parts)?;
+	///
+	/// let whole = SignedContent::data(b"headbody");
+	/// CmsSigner::verify::<Secp256k1Signature, _>(&signer_info, &verifier, whole)?;
+	/// # Ok::<(), Box<dyn core::error::Error>>(())
+	/// ```
+	pub fn of_parts(content_type: ObjectIdentifier, parts: impl IntoIterator<Item = &'a [u8]>) -> Self {
+		Self {
+			content_type,
+			parts: parts.into_iter().collect(),
+			attributes: Vec::new(),
+			digested: Vec::new(),
+			tolerated: None,
+		}
 	}
 
 	/// Opaque octets of `id-data` (RFC 5652 §4).
@@ -243,19 +292,79 @@ impl<'a> SignedContent<'a> {
 		Ok(self)
 	}
 
+	/// Add a signed attribute under `oid` whose one value is an OCTET STRING:
+	/// the digest of `parts`, one after the other, under the digest algorithm
+	/// of the signature.
+	///
+	/// The signer and the verifier each compute the value, so a verifier that
+	/// holds other octets refuses the signature.
+	#[must_use]
+	pub fn with_digested(mut self, oid: ObjectIdentifier, parts: impl IntoIterator<Item = &'a [u8]>) -> Self {
+		self.digested.push(DigestedValue { oid, parts: parts.into_iter().collect() });
+		self
+	}
+
+	/// Let a verified set hold the attribute `oid` once, as
+	/// [`Self::with_digested`] writes it. The verifier holds no octets to
+	/// compare the value with, so it checks the form of the value alone.
+	#[must_use]
+	pub(crate) fn with_tolerated(mut self, oid: ObjectIdentifier) -> Self {
+		self.tolerated = Some(oid);
+		self
+	}
+
 	/// The content type the content-type attribute names.
 	pub fn content_type(&self) -> ObjectIdentifier {
 		self.content_type
 	}
 
-	/// The octets the message-digest attribute covers.
-	pub fn content(&self) -> &'a [u8] {
-		self.content
+	/// The octets the message-digest attribute covers, one part after the
+	/// other.
+	pub fn parts(&self) -> &[&'a [u8]] {
+		&self.parts
 	}
 
+	/// This content under `digest`, the digest of its signature, which gives
+	/// the message digest and the value of each digested attribute.
+	///
+	/// # Errors
+	///
+	/// - [`SignerError::Encoding`] -- the value of an attribute fails to build.
+	/// - The errors of `digest`.
+	fn digested(
+		self,
+		digest: impl Fn(&[&[u8]]) -> Result<Vec<u8>, SignerError>,
+	) -> Result<DigestedContent, SignerError> {
+		let message_digest = digest(&self.parts)?;
+		let mut attributes = self.attributes;
+		for DigestedValue { oid, parts } in self.digested {
+			let value = Any::new(Tag::OctetString, digest(&parts)?)?;
+			attributes.push(Attribute { oid, values: SetOfVec::try_from(vec![value])? });
+		}
+
+		Ok(DigestedContent {
+			content_type: self.content_type,
+			message_digest,
+			attributes,
+			tolerated: self.tolerated,
+		})
+	}
+}
+
+/// A [`SignedContent`] under the digest of one signature.
+#[derive(Debug)]
+struct DigestedContent {
+	content_type: ObjectIdentifier,
+	message_digest: Vec<u8>,
+	/// The attributes of the profile, the digested ones included.
+	attributes: Vec<Attribute>,
+	tolerated: Option<ObjectIdentifier>,
+}
+
+impl DigestedContent {
 	/// The signed attributes of this content under the two algorithms.
 	///
-	/// The set holds each [`RequiredAttribute`] of `message_digest` and the
+	/// The set holds each [`RequiredAttribute`] of the message digest and the
 	/// two algorithms, and the attributes of the profile, which move into it.
 	/// Each OID occurs once (RFC 5652 §11.1, §11.2, RFC 6211 §2). `SetOfVec`
 	/// sorts the set into DER order.
@@ -266,28 +375,40 @@ impl<'a> SignedContent<'a> {
 	/// - [`SignerError::DuplicateAttribute`] -- a profile attribute repeats an OID of the set.
 	fn signed_attributes(
 		self,
-		message_digest: &[u8],
 		digest_algorithm: &AlgorithmIdentifierOwned,
 		signature_algorithm: &AlgorithmIdentifierOwned,
 	) -> Result<SignedAttributes, SignerError> {
-		let values = RequiredValues::new(self.content_type, message_digest, digest_algorithm, signature_algorithm)?;
-
-		let mut required = Self::new(self.content_type, self.content);
-		for attribute in RequiredAttribute::ALL {
-			required = required.with_single_valued(attribute.oid(), values.encoded(attribute)?)?;
-		}
-
 		self.refuse_repeated()?;
 
-		let mut attributes = required.attributes;
+		let values = self.required_values(digest_algorithm, signature_algorithm)?;
+		let required = RequiredAttribute::ALL.into_iter().map(|attribute| {
+			let values = SetOfVec::try_from(vec![values.encoded(attribute)?])?;
+			Ok(Attribute { oid: attribute.oid(), values })
+		});
+
+		let mut attributes = required.collect::<Result<Vec<_>, SignerError>>()?;
 		attributes.extend(self.attributes);
 
 		Ok(SignedAttributes::try_from(attributes)?)
 	}
 
+	/// The values of the required attributes of this content under the two
+	/// algorithms.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`RequiredValues::new`].
+	fn required_values<'v>(
+		&'v self,
+		digest_algorithm: &'v AlgorithmIdentifierOwned,
+		signature_algorithm: &'v AlgorithmIdentifierOwned,
+	) -> Result<RequiredValues<'v>, SignerError> {
+		RequiredValues::new(self.content_type, &self.message_digest, digest_algorithm, signature_algorithm)
+	}
+
 	/// Refuse `received` unless it is the set that [`Self::signed_attributes`]
-	/// builds for this content under `message_digest` and the two algorithms.
-	/// Each attribute reads where it arrived.
+	/// builds for this content under the two algorithms, beside the tolerated
+	/// attribute. Each attribute reads where it arrived.
 	///
 	/// # Errors
 	///
@@ -297,22 +418,24 @@ impl<'a> SignedContent<'a> {
 	fn expect_signed_attributes(
 		&self,
 		received: &SignedAttributes,
-		message_digest: &[u8],
 		digest_algorithm: &AlgorithmIdentifierOwned,
 		signature_algorithm: &AlgorithmIdentifierOwned,
 	) -> Result<(), SignerError> {
-		let values = RequiredValues::new(self.content_type, message_digest, digest_algorithm, signature_algorithm)?;
+		let values = self.required_values(digest_algorithm, signature_algorithm)?;
 		self.refuse_repeated()?;
 
-		// 1. The set holds the required attributes and those of the profile,
-		//    and no other.
-		if received.len().checked_sub(RequiredAttribute::ALL.len()) != Some(self.attributes.len()) {
+		// 1. The set holds the required attributes, those of the profile, the
+		//    tolerated one or not, and no other.
+		let tolerated = self.has_tolerated(received)?;
+		let beside_required = self.attributes.len().saturating_add(usize::from(tolerated));
+		if received.len().checked_sub(RequiredAttribute::ALL.len()) != Some(beside_required) {
 			return Err(SignerError::SignedAttributes);
 		}
 
 		// 2. Each required attribute holds the one value of this content.
 		for attribute in RequiredAttribute::ALL {
-			let arrived = sole_value(received, attribute.oid())?;
+			let arrived = received.single(attribute.oid(), SignerError::SignedAttributes)?;
+			let arrived = sole_value(arrived.ok_or(SignerError::SignedAttributes)?)?;
 			if !values.is_value(attribute, arrived)? {
 				return Err(SignerError::SignedAttributes);
 			}
@@ -327,6 +450,25 @@ impl<'a> SignedContent<'a> {
 		}
 
 		Ok(())
+	}
+
+	/// Whether `received` holds the tolerated attribute.
+	///
+	/// # Errors
+	///
+	/// - [`SignerError::SignedAttributes`] -- `received` holds it twice, or its
+	///   value is not one OCTET STRING of the length of the digest.
+	fn has_tolerated(&self, received: &SignedAttributes) -> Result<bool, SignerError> {
+		let Some(oid) = self.tolerated else {
+			return Ok(false);
+		};
+		let Some(attribute) = received.single(oid, SignerError::SignedAttributes)? else {
+			return Ok(false);
+		};
+
+		let value = sole_value(attribute)?;
+		let is_digest = value.tag() == Tag::OctetString && value.value().len() == self.message_digest.len();
+		is_digest.then_some(true).ok_or(SignerError::SignedAttributes)
 	}
 
 	/// Refuse a profile attribute under the OID of a required attribute or of
@@ -349,15 +491,12 @@ impl<'a> SignedContent<'a> {
 	}
 }
 
-/// The one value of the one attribute of `oid` in `attributes`.
+/// The one value of `attribute`.
 ///
 /// # Errors
 ///
-/// - [`SignerError::SignedAttributes`] -- the set carries no such attribute,
-///   two, or one of another number of values.
-fn sole_value(attributes: &SignedAttributes, oid: ObjectIdentifier) -> Result<&Any, SignerError> {
-	let named = attributes.single(oid, SignerError::SignedAttributes)?;
-	let attribute = named.ok_or(SignerError::SignedAttributes)?;
+/// - [`SignerError::SignedAttributes`] -- it holds another number of values.
+fn sole_value(attribute: &Attribute) -> Result<&Any, SignerError> {
 	let [value] = attribute.values.as_slice() else {
 		return Err(SignerError::SignedAttributes);
 	};
@@ -709,8 +848,8 @@ impl CmsSigner {
 	{
 		let digest_algorithm = AlgorithmIdentifierOwned { oid: <S::Digest as AssociatedOid>::OID, parameters: None };
 		let signature_algorithm = AlgorithmIdentifierOwned { oid: S::ALGORITHM_OID, parameters: None };
-		let message_digest = S::Digest::digest(content.content);
-		let signed_attrs = content.signed_attributes(&message_digest, &digest_algorithm, &signature_algorithm)?;
+		let content = content.digested(|parts| Ok(S::Digest::digest_parts(parts).to_vec()))?;
+		let signed_attrs = content.signed_attributes(&digest_algorithm, &signature_algorithm)?;
 		let mut writer = DigestWriter(S::Digest::new());
 
 		signed_attrs.encode(&mut writer)?;
@@ -770,8 +909,8 @@ impl CmsSigner {
 		expect_algorithm(&signer_info.digest_alg, <S::Digest as AssociatedOid>::OID)?;
 		expect_algorithm(&signer_info.signature_algorithm, S::ALGORITHM_OID)?;
 
-		let message_digest = S::Digest::digest(content.content);
-		let signed_attrs = Self::required_attributes(signer_info, content, &message_digest)?;
+		let content = content.digested(|parts| Ok(S::Digest::digest_parts(parts).to_vec()))?;
+		let signed_attrs = Self::required_attributes(signer_info, &content)?;
 		let mut writer = DigestWriter(S::Digest::new());
 
 		signed_attrs.encode(&mut writer)?;
@@ -859,8 +998,8 @@ impl CmsSigner {
 
 		let signature_oid = signer_info.signature_algorithm.oid;
 		let digest_oid = signer_info.digest_alg.oid;
-		let message_digest = policy.digest(&signature_oid, &digest_oid, content.content)?;
-		let signed_attrs = Self::required_attributes(signer_info, content, &message_digest)?;
+		let content = content.digested(|parts| Ok(policy.digest_parts(&signature_oid, &digest_oid, parts)?))?;
+		let signed_attrs = Self::required_attributes(signer_info, &content)?;
 		let message = signed_attrs.to_der()?;
 		let public_key = certificate.tbs_certificate.subject_public_key_info.owned_to_ref();
 		let signature = signer_info.signature.as_bytes();
@@ -880,7 +1019,7 @@ impl CmsSigner {
 	) -> Result<Signed<SignedData>, SignerError> {
 		let signer = signer.into_inner();
 		let digest_algorithms = SetOfVec::try_from(vec![signer.digest_alg.clone()])?;
-		let econtent = Any::new(Tag::OctetString, content.content)?;
+		let econtent = Any::new(Tag::OctetString, content.parts.concat())?;
 		let encap_content_info =
 			EncapsulatedContentInfo { econtent_type: content.content_type, econtent: Some(econtent) };
 
@@ -913,7 +1052,7 @@ impl CmsSigner {
 	}
 
 	/// The signed attributes of `signer_info`, once they equal the set that
-	/// `content` requires under `message_digest`.
+	/// `content` requires.
 	///
 	/// # Errors
 	///
@@ -923,8 +1062,7 @@ impl CmsSigner {
 	/// - [`SignerError::DuplicateAttribute`] -- a profile attribute repeats an OID of the set.
 	fn required_attributes<'s>(
 		signer_info: &'s SignerInfo,
-		content: SignedContent<'_>,
-		message_digest: &[u8],
+		content: &DigestedContent,
 	) -> Result<&'s SignedAttributes, SignerError> {
 		let expected_version = signer_version(&signer_info.sid);
 		if signer_info.version != expected_version {
@@ -936,7 +1074,7 @@ impl CmsSigner {
 		let received = received.ok_or(SignerError::SignedAttributes)?;
 		let digest_algorithm = &signer_info.digest_alg;
 		let signature_algorithm = &signer_info.signature_algorithm;
-		content.expect_signed_attributes(received, message_digest, digest_algorithm, signature_algorithm)?;
+		content.expect_signed_attributes(received, digest_algorithm, signature_algorithm)?;
 
 		Ok(received)
 	}

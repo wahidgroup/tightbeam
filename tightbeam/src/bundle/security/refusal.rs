@@ -21,6 +21,8 @@ pub enum SecurityRefusal {
 	///
 	/// - The block of the demand has no operation of the node that the demand names.
 	/// - The operation signs the block, and the demand is for encryption.
+	/// - An operation protects the block, and the demand is for a signature
+	///   under a certificate.
 	/// - The operation does not bind the block to the bundle.
 	/// - The operation is still encrypted, as a signature is until
 	///   [`Bundle::open`](crate::bundle::Bundle::open) decrypts it.
@@ -35,7 +37,13 @@ pub enum SecurityRefusal {
 	/// The bundle has the security operation that the policy demands, or that
 	/// encrypts the payload to open, and this node has no context or no key for
 	/// it.
-	#[error("This node has no context or no key for the {service:?} operation on block {target}")]
+	///
+	/// The signature of a frame that names this bundle counts as an integrity
+	/// operation on the payload. It needs a certificate and an algorithm of the
+	/// trust in place of a context and a key.
+	#[error(
+		"This node lacks the context, key, certificate, or algorithm for the {service:?} operation on block {target}"
+	)]
 	UncheckedOperation {
 		/// The service that the operation applies.
 		service: SecurityService,
@@ -47,8 +55,27 @@ pub enum SecurityRefusal {
 	/// the key that this node has, or its wrapped key is false. Somebody
 	/// changed the bundle, or it is under another key, such as one that this
 	/// key replaced.
+	///
+	/// The signature of a frame that names this bundle fails with this refusal
+	/// too, when somebody changed the frame.
 	#[error("A security operation fails its check")]
 	FailedCheck,
+
+	/// The signature of the frame in the payload names another bundle, and no
+	/// operation of the source binds the payload to this one. Somebody put the
+	/// frame of one bundle in another one. An opening gives this refusal too
+	/// when this node cannot check the operation.
+	#[error("The frame in the payload is signed for another bundle")]
+	ForeignFrame,
+
+	/// The certificate of the signer does not name the node of the bundle
+	/// source (RFC 9174 §4.4.1).
+	#[error("The certificate of the signer does not name the node of the source")]
+	ForeignSigner,
+
+	/// The frame in the payload states another lifetime than its bundle.
+	#[error("The frame in the payload has another lifetime than its bundle")]
+	FrameLifetime,
 
 	/// A parameter or a result is missing, occurs twice, or has a type or a
 	/// value that its security context does not define.
@@ -116,7 +143,9 @@ impl SecurityRefusal {
 		match self {
 			Self::MissingOperation { .. } => ReasonCode::MissingSecurityOperation,
 			Self::UncheckedOperation { .. } | Self::InvalidOperation => ReasonCode::UnknownSecurityOperation,
-			Self::FailedCheck | Self::RepeatedIv => ReasonCode::FailedSecurityOperation,
+			Self::FailedCheck | Self::RepeatedIv | Self::ForeignFrame | Self::ForeignSigner | Self::FrameLifetime => {
+				ReasonCode::FailedSecurityOperation
+			}
 			Self::Bundle(
 				BundleRefusal::NoTarget
 				| BundleRefusal::UnknownTarget(_)
@@ -142,7 +171,11 @@ impl From<SecurityRefusal> for TransitStatus {
 		match refusal {
 			SecurityRefusal::Bundle(refusal) => refusal.into(),
 			SecurityRefusal::MissingOperation { .. } => Self::Unauthenticated,
-			SecurityRefusal::UncheckedOperation { .. } | SecurityRefusal::FailedCheck => Self::PermissionDenied,
+			SecurityRefusal::UncheckedOperation { .. }
+			| SecurityRefusal::FailedCheck
+			| SecurityRefusal::ForeignFrame
+			| SecurityRefusal::ForeignSigner
+			| SecurityRefusal::FrameLifetime => Self::PermissionDenied,
 			SecurityRefusal::InvalidOperation | SecurityRefusal::RepeatedIv | SecurityRefusal::Fragment => {
 				Self::InvalidArgument
 			}
@@ -179,6 +212,9 @@ mod tests {
 			of_a_missing_operation => (MISSING, TransitStatus::Unauthenticated),
 			of_an_operation_with_no_context_or_key => (UNCHECKED, TransitStatus::PermissionDenied),
 			of_a_check_that_fails => (SecurityRefusal::FailedCheck, TransitStatus::PermissionDenied),
+			of_a_frame_of_another_bundle => (SecurityRefusal::ForeignFrame, TransitStatus::PermissionDenied),
+			of_a_signer_of_another_node => (SecurityRefusal::ForeignSigner, TransitStatus::PermissionDenied),
+			of_a_frame_with_another_lifetime => (SecurityRefusal::FrameLifetime, TransitStatus::PermissionDenied),
 			of_an_operation_that_nobody_can_read => (
 				SecurityRefusal::InvalidOperation,
 				TransitStatus::InvalidArgument,
@@ -216,6 +252,12 @@ mod tests {
 				ReasonCode::UnknownSecurityOperation,
 			),
 			of_a_check_that_fails => (SecurityRefusal::FailedCheck, ReasonCode::FailedSecurityOperation),
+			of_a_frame_of_another_bundle => (SecurityRefusal::ForeignFrame, ReasonCode::FailedSecurityOperation),
+			of_a_signer_of_another_node => (SecurityRefusal::ForeignSigner, ReasonCode::FailedSecurityOperation),
+			of_a_frame_with_another_lifetime => (
+				SecurityRefusal::FrameLifetime,
+				ReasonCode::FailedSecurityOperation,
+			),
 			of_a_repeated_vector => (SecurityRefusal::RepeatedIv, ReasonCode::FailedSecurityOperation),
 			of_an_operation_with_no_target => (
 				BundleRefusal::NoTarget.into(),

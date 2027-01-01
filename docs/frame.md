@@ -427,14 +427,15 @@ assert_eq!(child.metadata().previous_frame(), Some(&parent.compute_hash::<Sha3_2
 
 [README §5.7.5](../README.md#575-nonrepudiation-coverage-and-binding) states the coverage and the value of each `SignerInfo` field.
 
-`Frame::to_tbs()` returns the bytes the signature covers: the DER of the frame with `nonrepudiation` absent, from a view that borrows the first four fields. A frame takes its signature through one of four paths:
+`Frame::to_tbs()` returns the bytes the signature covers: the DER of the frame with `nonrepudiation` absent. The signer and the verifier read these bytes in parts, so neither copies the message. A frame takes its signature through one of five paths:
 
-| Path                                                                                                        | Key                                                                                       |
-| ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `with_signer::<S, X>(CertifiedKey<X>)`, the `nonrepudiation<S, _>` key                                      | An `X: PrehashSigner<S>` beside its certificate, which signs as the last stage of `build` |
-| `Frame::sign_with_provider(&SigningIdentity)`                                                               | A key provider, such as an HSM or a KMS                                                   |
-| `FrameBuilder::build_and_sign_with_provider(&SigningIdentity)`                                              | A key provider, which signs after the other stages of the build                           |
-| `Frame::signing_draft::<S>(&Certificate)`, then `SignerInfoDraft::complete` and `Frame::attach_signer_info` | An external backend that signs `SignerInfoDraft::prehash`                                 |
+| Path                                                                                                        | Key                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `with_signer::<S, X>(CertifiedKey<X>)`, the `nonrepudiation<S, _>` key                                      | An `X: PrehashSigner<S>` beside its certificate, which signs as the last stage of `build`                                           |
+| `Frame::sign_with_provider(&SigningIdentity)`                                                               | A key provider, such as an HSM or a KMS                                                                                             |
+| `FrameBuilder::build_and_sign_with_provider(&SigningIdentity)`                                              | A key provider, which signs after the other stages of the build                                                                     |
+| `Frame::signing_draft::<S>(&Certificate)`, then `SignerInfoDraft::complete` and `Frame::attach_signer_info` | An external backend that signs `SignerInfoDraft::prehash`                                                                           |
+| `BundleBuilder::with_frame(FrameBuilder)`, then `build(&SigningIdentity)`                                   | A key provider, which signs the frame and [the bundle that carries it](bundle-security.md#one-signature-for-a-frame-and-its-bundle) |
 
 `CertifiedKey::new` admits the certificate for signing, refuses a key whose public half differs from it, and reads the `sid` from it ([README §7.3](../README.md#73-cryptographic-key-management)). Each path brings the signature value to its canonical form through `CanonicalForm` before it attaches it. `sign_with_provider` and `attach_signer_info` refuse with `TightBeamError::SealerMismatch` a sealed frame whose envelope names another signer, or names none.
 
@@ -445,7 +446,11 @@ A receiver verifies through one of two methods:
 | `Frame::verify::<P>(&PeerCertificate<Signing<P>>)`                              | Admitted for signing under the provider `P`        | The signature algorithm of `P` and the digest it names |
 | `Frame::verify_under(&PeerCertificate<ErasedSigning>, &dyn VerificationPolicy)` | Admitted for signing, as a trust store resolves it | Those the policy admits                                |
 
-`verify` checks that the `sid` names the signer, then that the signed attributes match the TBS, then that the signature verifies over the attributes (RFC 5652 §5.4). Both methods return a `VerifiedSignature`, the signature in canonical form, which every replay ledger keys on. Their errors:
+`verify` checks that the `sid` names the signer, then that the signed attributes match the TBS, then that the signature verifies over the attributes (RFC 5652 §5.4). Both methods return a `VerifiedSignature`, the signature in canonical form, which every replay ledger keys on.
+
+Both methods also accept the signed attribute that names a bundle, and check the form of its value alone. `Bundle::admit` and `Bundle::open` compare the value with [the bundle](bundle-security.md#one-signature-for-a-frame-and-its-bundle).
+
+Their errors:
 
 | Error                        | `verify` | `verify_under` | Cause                                                                                             |
 | ---------------------------- | -------- | -------------- | ------------------------------------------------------------------------------------------------- |

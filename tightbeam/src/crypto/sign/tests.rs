@@ -11,7 +11,7 @@ use crate::cms::cert::{CertificateChoices, IssuerAndSerialNumber, OtherCertifica
 use crate::cms::content_info::CmsVersion;
 use crate::cms::revocation::{OtherRevocationInfoFormat, RevocationInfoChoice, RevocationInfoChoices};
 use crate::cms::signed_data::{CertificateSet, SignedAttributes, SignedData, SignerIdentifier, SignerInfo};
-use crate::crypto::hash::Sha3_256;
+use crate::crypto::hash::{Digest, Sha3_256};
 use crate::crypto::key::{KeyBackend, KeyError, Secp256k1KeyProvider, SigningKeyProvider};
 use crate::crypto::policy::Secp256k1Policy;
 use crate::crypto::profiles::DefaultCryptoProvider;
@@ -28,8 +28,8 @@ use crate::der::{Any, AnyRef, Decode, Encode, ErrorKind, Tag};
 use crate::error::ReceivedExpectedError;
 use crate::marker::MaybeSendFuture;
 use crate::oids::{
-	ATTR_CMS_ALGORITHM_PROTECTION, ATTR_CONTENT_TYPE, ATTR_MESSAGE_DIGEST, DATA, HASH_SHA3_256, HASH_SHA3_512,
-	RECEIPT_ROLE, SESSION_RECEIPT_CONTENT, SIGNER_ECDSA_WITH_SHA256,
+	ATTR_CMS_ALGORITHM_PROTECTION, ATTR_CONTENT_TYPE, ATTR_MESSAGE_DIGEST, DATA, FRAME_BUNDLE, HASH_SHA3_256,
+	HASH_SHA3_512, RECEIPT_ROLE, SESSION_RECEIPT_CONTENT, SIGNER_ECDSA_WITH_SHA256,
 };
 use crate::runtime::rt;
 use crate::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
@@ -558,6 +558,89 @@ fn a_signer_info_read_under_another_profile_value_is_refused() {
 	assert!(matches!(refused, Err(SignerError::SignedAttributes)));
 }
 
+/// The content of a bundle whose header is `header`, one part after the
+/// other.
+fn digested<'a>(header: impl IntoIterator<Item = &'a [u8]>) -> SignedContent<'a> {
+	SignedContent::data(CONTENT).with_digested(FRAME_BUNDLE, header)
+}
+
+/// The signer and the verifier each digest the octets, so the parts that they
+/// lie in make no difference.
+#[test]
+fn a_digested_attribute_holds_the_digest_of_its_parts() -> TestResult {
+	let key = TestKey::insecure_fixed_signing();
+	let signer_info = signed_by(&certified_fixed_key(), digested([b"head".as_slice(), b"er"]));
+
+	let value = TestAttributes::value(&signer_info, FRAME_BUNDLE).decode_as::<OctetString>()?;
+	assert_eq!(value.as_bytes(), Sha3_256::digest(b"header").as_slice());
+
+	let whole = digested([b"header".as_slice()]);
+	CmsSigner::verify::<Secp256k1Signature, _>(&signer_info, key.verifying_key(), whole)?;
+	Ok(())
+}
+
+// The attribute is a part of the profile, so a verifier refuses other octets, a
+// set without it, and a set with it that the profile does not name.
+crate::tb_cases! {
+	fn a_digested_attribute_of_another_content_is_refused(
+		(signed, read): (SignedContent<'static>, SignedContent<'static>)
+	) {
+		let key = TestKey::insecure_fixed_signing();
+		let signer_info = signed_by(&certified_fixed_key(), signed);
+
+		let refused = CmsSigner::verify::<Secp256k1Signature, _>(&signer_info, key.verifying_key(), read);
+		assert!(matches!(refused, Err(SignerError::SignedAttributes)));
+	}
+	cases {
+		over_other_octets => (digested([b"header".as_slice()]), digested([b"headed".as_slice()])),
+		that_the_signer_left_out => (SignedContent::data(CONTENT), digested([b"header".as_slice()])),
+		that_the_verifier_does_not_expect => (digested([b"header".as_slice()]), SignedContent::data(CONTENT)),
+	}
+}
+
+/// The attribute [`FRAME_BUNDLE`] with `values`.
+fn named(values: impl IntoIterator<Item = Any>) -> Attribute {
+	let values = SetOfVec::try_from(values.into_iter().collect::<Vec<_>>()).expect("the values form a SET");
+	Attribute { oid: FRAME_BUNDLE, values }
+}
+
+/// A value of `length` octets of `octet` under `tag`.
+fn value_of(tag: Tag, octet: u8, length: usize) -> Any {
+	Any::new(tag, vec![octet; length]).expect("the octets fit a value")
+}
+
+// A verifier that has no octets to compare still holds the attribute to the one
+// form that a signer writes: one OCTET STRING of the length of the digest.
+crate::tb_cases! {
+	fn a_tolerated_attribute_occurs_once_as_one_digest((added, verifies): (Vec<Attribute>, bool)) {
+		let key = TestKey::insecure_fixed_signing();
+		let signer_info = resigned(&signed(), [attributes_of(&signed()), added].concat());
+		let content = SignedContent::data(CONTENT).with_tolerated(FRAME_BUNDLE);
+
+		let read = CmsSigner::verify::<Secp256k1Signature, _>(&signer_info, key.verifying_key(), content);
+		let refused = matches!(read, Err(SignerError::SignedAttributes));
+		assert_eq!((read.is_ok(), refused), (verifies, !verifies));
+	}
+	cases {
+		or_not_at_all => (Vec::new(), true),
+		with_a_digest => (vec![named([value_of(Tag::OctetString, 7, 32)])], true),
+		with_an_octet_too_few => (vec![named([value_of(Tag::OctetString, 7, 31)])], false),
+		with_an_octet_too_many => (vec![named([value_of(Tag::OctetString, 7, 33)])], false),
+		with_another_type => (vec![named([value_of(Tag::Ia5String, 7, 32)])], false),
+		with_no_value => (vec![named([])], false),
+		with_two_values => (
+			vec![named([value_of(Tag::OctetString, 7, 32), value_of(Tag::OctetString, 8, 32)])],
+			false,
+		),
+		or_twice => (
+			vec![named([value_of(Tag::OctetString, 7, 32)]), named([value_of(Tag::OctetString, 8, 32)])],
+			false,
+		),
+		or_another_in_its_place => (vec![receipt_role(1)], false),
+		or_another_beside_it => (vec![named([value_of(Tag::OctetString, 7, 32)]), receipt_role(1)], false),
+	}
+}
+
 /// A verify under a profile attribute of a required OID is refused, as
 /// [`CmsSigner::draft`] refuses it.
 #[test]
@@ -612,6 +695,16 @@ crate::tb_cases! {
 		),
 		the_oid_of_another => (
 			SignedContent::data(CONTENT).with_attribute(receipt_role(1)).with_attribute(receipt_role(2)),
+			RECEIPT_ROLE,
+		),
+		a_required_oid_for_a_digest => (
+			SignedContent::data(CONTENT).with_digested(ATTR_MESSAGE_DIGEST, [b"header".as_slice()]),
+			ATTR_MESSAGE_DIGEST,
+		),
+		the_oid_of_another_for_a_digest => (
+			SignedContent::data(CONTENT)
+				.with_attribute(receipt_role(1))
+				.with_digested(RECEIPT_ROLE, [b"header".as_slice()]),
 			RECEIPT_ROLE,
 		),
 	}
@@ -821,6 +914,18 @@ crate::tb_cases! {
 			CmsVersion::V5,
 		),
 	}
+}
+
+/// A `SignedData` holds each part of its content, one after the other.
+#[test]
+fn a_signed_data_holds_each_part_of_its_content() -> TestResult {
+	let content = || SignedContent::of_parts(DATA, [b"head".as_slice(), b"body"]);
+	let signer = signed_by(&certified_fixed_key(), content());
+
+	let signed_data = CmsSigner::signed_data(content(), signer, None)?;
+	let held = signed_data.encap_content_info.econtent.as_ref().map(Any::value);
+	assert_eq!(held, Some(b"headbody".as_slice()));
+	Ok(())
 }
 
 // The version rule of RFC 5652 §5.1 reads four parts, and each of their 16

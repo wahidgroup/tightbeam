@@ -3,11 +3,18 @@ extern crate alloc;
 
 #[cfg(all(
 	not(feature = "std"),
-	any(feature = "aead", feature = "signature", feature = "compress")
+	any(
+		feature = "aead",
+		feature = "digest",
+		feature = "signature",
+		feature = "compress"
+	)
 ))]
 use alloc::boxed::Box;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+#[cfg(feature = "signature")]
+use core::marker::PhantomData;
 #[cfg(host_clock)]
 use core::time::Duration;
 
@@ -108,15 +115,15 @@ trait TbsSigner {
 	#[cfg(feature = "aead")]
 	fn sid(&self) -> &SignerIdentifier;
 
-	/// The `SignerInfo` of the signature over `tbs`.
-	fn sign(self: Box<Self>, tbs: &[u8]) -> Result<Signed<crate::SignerInfo>>;
+	/// The `SignerInfo` of the signature over `content`.
+	fn sign(self: Box<Self>, content: SignedContent<'_>) -> Result<Signed<crate::SignerInfo>>;
 }
 
 /// A certified key beside the signature step of its signature type.
 #[cfg(feature = "signature")]
 struct KeySigner<X> {
 	key: CertifiedKey<X>,
-	sign: fn(&CertifiedKey<X>, &[u8]) -> Result<Signed<crate::SignerInfo>>,
+	sign: fn(&CertifiedKey<X>, SignedContent<'_>) -> Result<Signed<crate::SignerInfo>>,
 }
 
 #[cfg(feature = "signature")]
@@ -126,8 +133,38 @@ impl<X> TbsSigner for KeySigner<X> {
 		self.key.signer_identifier()
 	}
 
-	fn sign(self: Box<Self>, tbs: &[u8]) -> Result<Signed<crate::SignerInfo>> {
-		(self.sign)(&self.key, tbs)
+	fn sign(self: Box<Self>, content: SignedContent<'_>) -> Result<Signed<crate::SignerInfo>> {
+		(self.sign)(&self.key, content)
+	}
+}
+
+/// A frame that is complete up to the signature of `identity`.
+#[cfg(feature = "signature")]
+pub(crate) struct UnsignedFrame<'i, T> {
+	frame: Frame,
+	identity: &'i SigningIdentity,
+	message: PhantomData<fn() -> T>,
+}
+
+#[cfg(feature = "signature")]
+impl<T: Message> UnsignedFrame<'_, T> {
+	/// The metadata that the signature covers.
+	#[cfg(feature = "bpsec")]
+	pub(crate) fn metadata(&self) -> &Metadata {
+		self.frame.metadata()
+	}
+
+	/// Signs the frame for the bundle whose header is `bundle`, or for no
+	/// bundle, and holds it to the requirements of its message type.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Frame::sign_with_provider`].
+	/// - The unmet requirement of `T`.
+	pub(crate) async fn sign(mut self, bundle: Option<&[u8]>) -> Result<Frame> {
+		self.frame.sign_for(self.identity, bundle).await?;
+		self.frame.validate_for::<T>()?;
+		Ok(self.frame)
 	}
 }
 
@@ -606,8 +643,7 @@ impl<T: Message> FrameBuilder<T> {
 			return self;
 		}
 
-		let sign = |key: &CertifiedKey<X>, tbs: &[u8]| -> Result<Signed<crate::SignerInfo>> {
-			let content = SignedContent::data(tbs);
+		let sign = |key: &CertifiedKey<X>, content: SignedContent<'_>| -> Result<Signed<crate::SignerInfo>> {
 			Ok(CmsSigner::sign_with::<S, X>(key, content)?)
 		};
 
@@ -627,18 +663,25 @@ impl<T: Message> FrameBuilder<T> {
 	/// - The errors of [`FrameBuilder::build`].
 	/// - The errors of [`Frame::sign_with_provider`].
 	/// - [`TightBeamError::SerializationError`] -- the `SignerIdentifier` of `identity` fails to encode.
-	pub async fn build_and_sign_with_provider(mut self, identity: &SigningIdentity) -> Result<Frame> {
+	pub async fn build_and_sign_with_provider(self, identity: &SigningIdentity) -> Result<Frame> {
+		self.build_unsigned(identity)?.sign(None).await
+	}
+
+	/// Build the frame up to its signature, which `identity` makes in place of
+	/// the key of [`Self::with_signer`].
+	///
+	/// # Errors
+	///
+	/// - The errors of [`FrameBuilder::build`].
+	/// - [`TightBeamError::SerializationError`] -- the `SignerIdentifier` of `identity` fails to encode.
+	pub(crate) fn build_unsigned(mut self, identity: &SigningIdentity) -> Result<UnsignedFrame<'_, T>> {
 		self.signer = Some(BuildSigner::Provider);
 
-		let mut frame = self.build_stages(
+		let frame = self.build_stages(
 			#[cfg(feature = "aead")]
 			Some(Sealer::new(identity.signer_identifier())),
 		)?;
-		frame.sign_with_provider(identity).await?;
-		// 6. Hold the signed frame to the requirements of the message type.
-		frame.validate_for::<T>()?;
-
-		Ok(frame)
+		Ok(UnsignedFrame { frame, identity, message: PhantomData })
 	}
 }
 
@@ -897,8 +940,8 @@ impl<T: Message> FrameBuilder<T> {
 			return Ok(tbs);
 		};
 
-		let tbs_der = tbs.to_tbs()?;
-		let signer_info = signer.sign(&tbs_der)?;
+		let parts = tbs.tbs_parts()?;
+		let signer_info = signer.sign(parts.content())?;
 
 		tbs.attach_signer_info(signer_info)?;
 
@@ -1516,6 +1559,31 @@ mod tests {
 
 			assert!(matches!(built, Err(TightBeamError::Requirement(error)) if error == WRAP_OUTSIDE_THE_PROFILE));
 			Ok(())
+		}
+
+		// A frame that an identity signs, for a bundle or for none, meets the
+		// profile too.
+		crate::tb_cases! {
+			async fn a_signed_frame_whose_key_wrap_is_outside_the_profile_is_refused(
+				bundle: Option<&[u8]>
+			) -> TestResult {
+				let (_, cipher) = TestKey::insecure_fixed_cipher();
+				let identity = TestIdentity::insecure_fixed();
+				let message = WrappedNote { content: OctetString::new(b"wrapped".as_slice())? };
+				let builder = FrameBuilder::<WrappedNote>::from(Version::V1)
+					.with_message(message)
+					.with_id("wrapped")
+					.with_order(1)
+					.with_encryptor(cipher);
+
+				let signed = builder.build_unsigned(&identity)?.sign(bundle).await;
+				assert!(matches!(signed, Err(TightBeamError::Requirement(error)) if error == WRAP_OUTSIDE_THE_PROFILE));
+				Ok(())
+			}
+			cases {
+				for_no_bundle => None,
+				for_a_bundle => Some(b"header"),
+			}
 		}
 
 		/// A `KEKRecipientInfo` names its wrap in `keyEncryptionAlgorithm`, so

@@ -241,10 +241,10 @@ impl<T> FixedTag for SequenceOfRef<'_, T> {
 /// - `default($value)`: trailing `T DEFAULT $value` for `Copy` scalars.
 ///   The field is omitted when equal to `$value`.
 ///
-/// A trailing `where $check` names a `fn(&Self) -> der::Result<()>`:
+/// One more form:
 ///
-/// - The decoder runs it on the assembled value, in the same pass that reads the fields.
-/// - It rejects a cross-field constraint, so no decoded value skips it.
+/// - `encode $name { .. }` writes the encoder alone, for a type that has a
+///   [`DecodeValue`](der::DecodeValue) of its own.
 ///
 /// # Sources
 ///
@@ -309,15 +309,20 @@ macro_rules! wire_sequence {
 	(@encodable $self:ident, $field:ident, default($value:expr)) => {
 		&$crate::wire::default_field(&$self.$field, $value)
 	};
-	($name:ident { $($fields:tt)+ } $(where $check:path)?) => {
-		wire_sequence!(@impl ['wire] [] [$name] { $($fields)+ } $(where $check)?);
+	(encode $name:ident { $($fields:tt)+ }) => {
+		wire_sequence!(@encoder ['wire] [] [$name] { $($fields)+ });
 	};
-	($name:ident<$lt:lifetime> { $($fields:tt)+ } $(where $check:path)?) => {
-		wire_sequence!(@impl [$lt] [<$lt>] [$name<$lt>] { $($fields)+ } $(where $check)?);
+	($name:ident { $($fields:tt)+ }) => {
+		wire_sequence!(@decoder ['wire] [$name] { $($fields)+ });
+		wire_sequence!(@encoder ['wire] [] [$name] { $($fields)+ });
+	};
+	($name:ident<$lt:lifetime> { $($fields:tt)+ }) => {
+		wire_sequence!(@decoder [$lt] [$name<$lt>] { $($fields)+ });
+		wire_sequence!(@encoder [$lt] [<$lt>] [$name<$lt>] { $($fields)+ });
 	};
 	(
-		@impl [$lt:lifetime] [$($generics:tt)*] [$($ty:tt)+]
-		{ $($field:ident : $kind:tt $(($tag:expr))?),+ $(,)? } $(where $check:path)?
+		@decoder [$lt:lifetime] [$($ty:tt)+]
+		{ $($field:ident : $kind:tt $(($tag:expr))?),+ $(,)? }
 	) => {
 		impl<$lt> ::der::DecodeValue<$lt> for $($ty)+ {
 			fn decode_value<R: ::der::Reader<$lt>>(
@@ -326,17 +331,22 @@ macro_rules! wire_sequence {
 			) -> ::der::Result<Self> {
 				reader.read_nested(header.length, |reader| {
 					$(let $field = wire_sequence!(@decode reader, $kind $(($tag))?);)+
-					let value = Self { $($field),+ };
-					$($check(&value)?;)?
 
-					::core::result::Result::Ok(value)
+					::core::result::Result::Ok(Self { $($field),+ })
 				})
 			}
 		}
-
+	};
+	(
+		@encoder [$lt:lifetime] [$($generics:tt)*] [$($ty:tt)+]
+		{ $($field:ident : $kind:tt $(($tag:expr))?),+ $(,)? }
+	) => {
 		impl $($generics)* ::der::EncodeValue for $($ty)+ {
 			fn value_len(&self) -> ::der::Result<::der::Length> {
 				use ::der::Encode as _;
+
+				// A field that the list leaves out does not compile.
+				let Self { $($field: _),+ } = self;
 
 				let mut length = ::der::Length::ZERO;
 				$(length = (length + wire_sequence!(@encodable self, $field, $kind $(($tag))?).encoded_len()?)?;)+

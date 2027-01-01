@@ -573,6 +573,8 @@ The `colony-wire` feature exposes `tightbeam::colony::work` on every target with
 - `ClusterWorkResponse::served_reply` unwraps the gateway reply down to the servlet's frame.
 - `ClusterWorkResponse::into_served_der` returns the servlet's frame beside the exact bytes it arrived as.
 
+A Frame that arrives in a bundle takes the same way to a servlet, as [Hand a Frame to a colony](bundle-security.md#hand-a-frame-to-a-colony) shows.
+
 ### Cluster scenarios
 
 `environment Cluster` takes these keys:

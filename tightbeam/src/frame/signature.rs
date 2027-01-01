@@ -4,14 +4,14 @@ use alloc::vec::Vec;
 use crate::crypto::policy::VerificationPolicy;
 use crate::crypto::profiles::SigningProvider;
 use crate::crypto::sign::{
-	CanonicalForm, CmsSigner, SignatureAlgorithmIdentifier, SignatureEncoding, Signed, SignedContent, SignerInfoDraft,
+	CanonicalForm, CmsSigner, SignatureAlgorithmIdentifier, SignatureEncoding, Signed, SignerInfoDraft,
 	SigningIdentity, VerifiedSignature,
 };
 use crate::crypto::x509::utils::CertificateExt;
 use crate::crypto::x509::{ErasedSigning, PeerCertificate, Signing};
-use crate::der::Encode;
 use crate::error::Result;
-use crate::frame::scaffold::TbsScaffold;
+use crate::frame::TbsParts;
+use crate::oids::FRAME_BUNDLE;
 use crate::spki::SubjectPublicKeyInfoRef;
 use crate::version::GatedField;
 use crate::x509::Certificate;
@@ -21,19 +21,17 @@ impl Frame {
 	/// Encode the frame as its to-be-signed (TBS) bytes for signature
 	/// verification.
 	///
-	/// The encoding excludes `nonrepudiation` without cloning the frame. The
-	/// borrowing `TbsScaffold` reuses the derived field encoders, so these
-	/// bytes are bit-identical to the DER encoding of the frame with
-	/// `nonrepudiation` set to `None`.
+	/// These bytes are the DER encoding of the frame with `nonrepudiation` set
+	/// to `None`. The signer and the verifier read them in parts, so neither
+	/// copies the message.
 	pub fn to_tbs(&self) -> Result<Vec<u8>> {
-		let scaffold = TbsScaffold {
-			version: &self.version,
-			metadata: &self.metadata,
-			message: &self.message,
-			integrity: self.integrity.as_ref(),
-		};
+		Ok(self.tbs_parts()?.as_slices().concat())
+	}
 
-		Ok(scaffold.to_der()?)
+	/// The bytes of [`Self::to_tbs`] in parts, one of which is the message in
+	/// place.
+	pub(crate) fn tbs_parts(&self) -> Result<TbsParts<'_>> {
+		Ok(TbsParts::of(self)?)
 	}
 
 	/// Verify the signature of the TightBeam message under `signer`, a
@@ -43,7 +41,8 @@ impl Frame {
 	/// the CMS signer checks it in this order (RFC 5652 §5.4):
 	///
 	/// 1. Its `sid` names `signer`.
-	/// 2. Its signed attributes match those bytes.
+	/// 2. Its signed attributes match those bytes. One [`FRAME_BUNDLE`] can stand
+	///    beside them, with the digest of a bundle that this check does not read.
 	/// 3. The signature verifies over the attributes.
 	///
 	/// It returns the signature in its canonical form, the replay key of the
@@ -71,8 +70,8 @@ impl Frame {
 		P::VerifyingKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = crate::spki::Error>,
 	{
 		let signer_info = self.nonrepudiation.as_ref().ok_or(TightBeamError::MissingSignature)?;
-		let tbs = self.to_tbs()?;
-		let content = SignedContent::data(&tbs);
+		let tbs = self.tbs_parts()?;
+		let content = tbs.content().with_tolerated(FRAME_BUNDLE);
 		Ok(CmsSigner::verify_signer::<P>(signer_info, signer, content)?)
 	}
 
@@ -80,7 +79,8 @@ impl Frame {
 	/// certificate admitted for signing, with the algorithms of `policy`.
 	///
 	/// A trust store verifies a frame this way once it resolved the signer's
-	/// certificate. The `sid` must name `signer`.
+	/// certificate. The `sid` must name `signer`. The signed attributes follow
+	/// the rule of [`Self::verify`].
 	///
 	/// # Errors
 	///
@@ -95,8 +95,8 @@ impl Frame {
 		policy: &dyn VerificationPolicy,
 	) -> Result<VerifiedSignature> {
 		let signer_info = self.nonrepudiation.as_ref().ok_or(TightBeamError::MissingSignature)?;
-		let tbs = self.to_tbs()?;
-		let content = SignedContent::data(&tbs);
+		let tbs = self.tbs_parts()?;
+		let content = tbs.content().with_tolerated(FRAME_BUNDLE);
 		Ok(CmsSigner::verify_with_policy(signer_info, signer, policy, content)?)
 	}
 
@@ -122,16 +122,29 @@ impl Frame {
 	///
 	/// - [`Frame::verify`]: the verification counterpart under the same convention
 	pub async fn sign_with_provider(&mut self, identity: &SigningIdentity) -> Result<()> {
+		self.sign_for(identity, None).await
+	}
+
+	/// Sign the frame as [`Self::sign_with_provider`] does, for the bundle
+	/// whose header is `bundle`, or for no bundle.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Self::sign_with_provider`].
+	pub(crate) async fn sign_for(&mut self, identity: &SigningIdentity, bundle: Option<&[u8]>) -> Result<()> {
 		self.ensure_allows(GatedField::Nonrepudiation)?;
 
 		// The provider may be an HSM or a KMS, so a frame that the signature
 		// step refuses never reaches it.
 		self.ensure_sealed_by(Some(identity.signer_identifier()))?;
 
-		let tbs = self.to_tbs()?;
-		let content = SignedContent::data(&tbs);
-		let signer_info = identity.sign(content).await?;
+		let tbs = self.tbs_parts()?;
+		let content = match bundle {
+			Some(header) => tbs.content().with_digested(FRAME_BUNDLE, [header]),
+			None => tbs.content(),
+		};
 
+		let signer_info = identity.sign(content).await?;
 		self.attach_signer_info(signer_info)
 	}
 
@@ -153,9 +166,8 @@ impl Frame {
 		S: CanonicalForm + SignatureEncoding + SignatureAlgorithmIdentifier,
 	{
 		let sid = certificate.signer_identifier()?;
-		let tbs = self.to_tbs()?;
-		let content = SignedContent::data(&tbs);
-		Ok(CmsSigner::draft::<S>(sid, content)?)
+		let tbs = self.tbs_parts()?;
+		Ok(CmsSigner::draft::<S>(sid, tbs.content())?)
 	}
 
 	/// Attach a signer's `SignerInfo` to the frame's `nonrepudiation` field.
